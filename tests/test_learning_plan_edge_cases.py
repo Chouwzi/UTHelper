@@ -8,6 +8,7 @@ Run from the repo root:  python -m pytest tests/test_learning_plan_edge_cases.py
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from datetime import date
@@ -179,7 +180,14 @@ class PlanStoreEdgeTests(unittest.TestCase):
         store = PlanStore(self.dir, owner="sv")
         self.assertTrue(store.save(PlanState(target="2027-2")))
         self.assertTrue(store.save(PlanState(target="2027-1")))
-        self.assertEqual([p.name for p in self.dir.iterdir()], [PLAN_FILE_NAME])
+        # POSIX ``filelock`` keeps a sibling ``.lock`` file by design while its
+        # Windows backend unlinks it on release (same asymmetry as
+        # ``test_diagnostic_spool.py``), so that companion is the only other
+        # entry allowed here - and a leftover ``.tmp`` scratch file never is.
+        expected = {PLAN_FILE_NAME}
+        if os.name != "nt":
+            expected.add(Path(PLAN_FILE_NAME).with_suffix(".lock").name)
+        self.assertEqual({p.name for p in self.dir.iterdir()}, expected)
         self.assertEqual(store.load().target, "2027-1")
 
     def test_saved_file_records_owner_lowercased_and_trimmed(self):
