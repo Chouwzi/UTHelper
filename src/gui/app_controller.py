@@ -1959,10 +1959,39 @@ class AppController:
                 except Exception:
                     logger.debug("Settings autostart UI sync skipped", exc_info=True)
 
+    _CLOSED_SESSION_RUNTIME_TOKENS: tuple[str, ...] = (
+        "destroyed session",
+        "session closed",
+        "event loop is closed",
+        "cannot schedule new futures",
+    )
+
+    @classmethod
+    def _is_closed_session_runtime_error(cls, exc: RuntimeError) -> bool:
+        msg = str(exc).casefold()
+        return any(token in msg for token in cls._CLOSED_SESSION_RUNTIME_TOKENS)
+
+    def _safe_page_update(self) -> bool:
+        page = getattr(self, "page", None)
+        if page is None:
+            return False
+        try:
+            page.update()
+            return True
+        except RuntimeError as exc:
+            if not self._is_closed_session_runtime_error(exc):
+                raise
+            logger.debug("Page update skipped on closed session", exc_info=True)
+            return False
+
     def _safe_run_task(self, handler, *args, **kwargs):
-        if not hasattr(self.page, "session") or self.page.session is None:
+        try:
+            session = getattr(self.page, "session", None)
+        except RuntimeError as exc:
+            if not self._is_closed_session_runtime_error(exc):
+                raise
             return None
-        if not hasattr(self.page.session, "connection") or self.page.session.connection is None:
+        if session is None or getattr(session, "connection", None) is None:
             return None
 
         async def guarded_task():
@@ -1986,12 +2015,21 @@ class AppController:
                 )
                 return None
 
-        return self.page.run_task(guarded_task)
+        try:
+            return self.page.run_task(guarded_task)
+        except RuntimeError as exc:
+            if not self._is_closed_session_runtime_error(exc):
+                raise
+            return None
 
     def _run_page_task(self, handler, *args, **kwargs) -> Future | None:
-        if not hasattr(self.page, "session") or self.page.session is None:
+        try:
+            session = getattr(self.page, "session", None)
+        except RuntimeError as exc:
+            if not self._is_closed_session_runtime_error(exc):
+                raise
             return None
-        if not hasattr(self.page.session, "connection") or self.page.session.connection is None:
+        if session is None or getattr(session, "connection", None) is None:
             return None
 
         result_future: Future = Future()
@@ -2011,7 +2049,12 @@ class AppController:
                 result_future.set_result(value)
             return value
 
-        task_future = self.page.run_task(_runner)
+        try:
+            task_future = self.page.run_task(_runner)
+        except RuntimeError as exc:
+            if not self._is_closed_session_runtime_error(exc):
+                raise
+            return None
         if task_future is None:
             return None
         cancel_task = getattr(task_future, "cancel", None)
@@ -4883,7 +4926,7 @@ class AppController:
         host.opacity = 1
         host.scale = 1
         host.offset = ft.Offset(0, 0)
-        self.page.update()
+        self._safe_page_update()
 
     def _dismiss_desktop_filter_menu(self, menu=None) -> None:
         active = getattr(self, "_active_desktop_filter_menu", None)
@@ -5222,7 +5265,7 @@ class AppController:
         
         self.cards_column.controls = render_cards
         if update_page:
-            self.page.update()
+            self._safe_page_update()
 
     def _fetch_schedule_week(self, week_anchor):
         """Blocking Portal ``lichTuan`` fetch; runs in a worker thread."""
@@ -5424,7 +5467,7 @@ class AppController:
             self.active_cards = render_cards
 
         self.cards_column.controls = render_cards
-        self.page.update()
+        self._safe_page_update()
 
     async def _set_urgency(self, key: str):
         self.active_urgency = key
@@ -6107,7 +6150,7 @@ class AppController:
                         f"Dữ liệu nền đã lưu · {len(native_data)} hoạt động",
                     )
                     self._update_footer()
-                    self.page.update()
+                    self._safe_page_update()
         except Exception as exc:
             logger.warning("Cannot initialize Android background sync: %s", exc)
         return True
@@ -6199,7 +6242,7 @@ class AppController:
         self._set_sync_status("busy", status_text)
         self.empty_state.visible  = False
         self.error_state.visible  = False
-        self.page.update()
+        self._safe_page_update()
 
         # Hiển thị cache cũ ngay lập tức (nếu có) trong khi chờ server
         if not self.all_data:  # Chỉ load cache khi chưa có data
@@ -6222,7 +6265,7 @@ class AppController:
                         item["_course_lower"] = str(item.get("course", "")).lower()
                 self._set_sync_status("busy", "Dữ liệu cache · Đang cập nhật...")
                 self._update_footer()
-                self.page.update()
+                self._safe_page_update()
 
         import time as _sync_time
 
@@ -6371,7 +6414,7 @@ class AppController:
                     "error", "Lỗi lưu cập nhật · dữ liệu mới chưa được lưu"
                 )
             # Commit state is user-visible before optional native/notification work.
-            self.page.update()
+            self._safe_page_update()
             if not _epoch_is_current():
                 return
             demo_mode = is_demo_account(settings.UTH_USERNAME)
@@ -6641,7 +6684,7 @@ class AppController:
                 self._is_loading = False
                 self._active_sync_epoch = None
                 self._active_sync_generation = None
-                self.page.update()
+                self._safe_page_update()
 
     async def _close_detail(self):
         # asyncio.to_thread cannot cancel blocking HTTP. Invalidate its UI
@@ -7774,6 +7817,9 @@ class AppController:
                 self.page.show_dialog(sb)
             except (AttributeError, TypeError):
                 pass
+            except RuntimeError as exc:
+                if not self._is_closed_session_runtime_error(exc):
+                    raise
 
     def _test_notification_base(self, mock_type="critical"):
         import random
@@ -8128,7 +8174,7 @@ class AppController:
                 status_setter("Bạn đang dùng phiên bản mới nhất")
             elif event.kind is UpdateEventKind.FAILED:
                 status_setter("Không thể kiểm tra cập nhật. Hãy kiểm tra mạng và thử lại.")
-        self.page.update()
+        self._safe_page_update()
         if event.kind is UpdateEventKind.INSTALL_LAUNCHED and platform_utils.IS_WINDOWS:
             # Close asyncio coordinators and Flet UI hosts on the event loop
             # BEFORE offloading blocking thread/socket teardown via to_thread.
@@ -8410,11 +8456,17 @@ class AppController:
             mobile_bridge is not None and getattr(mobile_bridge, "available", False)
         )
         if has_mobile_bridge:
-            run_task(
-                mobile_bridge.import_activities,
-                data_copy,
-                authoritative=True,
-            )
+            async def _import_mobile_snapshot(
+                bridge=mobile_bridge, payload=data_copy
+            ):
+                try:
+                    await bridge.import_activities(payload, authoritative=True)
+                except Exception as exc:
+                    logger.warning(
+                        "Mobile native snapshot reconcile skipped: %s", exc
+                    )
+
+            run_task(_import_mobile_snapshot)
 
         notifier = getattr(self, "notifier", None)
         if notifier is None:
@@ -8669,12 +8721,12 @@ class AppController:
             if callable(update_countdown) and update_countdown():
                 changed = True
         if changed:
-            self.page.update()
+            self._safe_page_update()
 
     def _refresh_visible_countdown_views(self, changed: bool = False):
         if self.detail_view.visible:
             if self.detail_view.refresh_countdown():
-                self.page.update()
+                self._safe_page_update()
             with self._cards_lock:
                 cards_snapshot = list(self.active_cards)
             for card in cards_snapshot:
@@ -8685,7 +8737,7 @@ class AppController:
             with self._data_lock:
                 calendar_snapshot = list(self.all_data)
             self.calendar_view.update_data(calendar_snapshot)
-            self.page.update()
+            self._safe_page_update()
         elif self.dashboard.visible:
             schedule_changed = self._today_schedule_component.refresh_time_state()
             if changed:
@@ -8695,7 +8747,7 @@ class AppController:
                 cards_snapshot = list(self.active_cards)
             self._countdown_cards_once(cards_snapshot)
             if schedule_changed:
-                self.page.update()
+                self._safe_page_update()
 
     async def _countdown_loop_async(self):
         while self._page_alive.is_set():
