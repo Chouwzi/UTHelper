@@ -4,12 +4,106 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 from collections.abc import Iterable, Mapping
-from datetime import datetime
+from datetime import date, datetime, time
+from enum import Enum
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_ACTIVITY_DROP_KEYS: frozenset[str] = frozenset({"description_html"})
+
+
+def sanitize_method_channel_payload(
+    value: Any,
+    *,
+    drop_private_keys: bool = True,
+    drop_keys: frozenset[str] = frozenset(),
+    _seen: set[int] | None = None,
+) -> Any:
+    """Convert nested Python objects into StandardMessageCodec-compatible values."""
+    if value is None:
+        return None
+    if isinstance(value, Enum):
+        return sanitize_method_channel_payload(
+            value.value,
+            drop_private_keys=drop_private_keys,
+            drop_keys=drop_keys,
+            _seen=_seen,
+        )
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return None
+        return value
+    if isinstance(value, (int, str, bytes)):
+        return value
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if not isinstance(value, type):
+        model_dump = getattr(value, "model_dump", None)
+        if callable(model_dump):
+            obj_id = id(value)
+            active_seen = set() if _seen is None else _seen
+            if obj_id in active_seen:
+                return None
+            active_seen.add(obj_id)
+            try:
+                return sanitize_method_channel_payload(
+                    model_dump(),
+                    drop_private_keys=drop_private_keys,
+                    drop_keys=drop_keys,
+                    _seen=active_seen,
+                )
+            finally:
+                active_seen.discard(obj_id)
+    if isinstance(value, Mapping):
+        obj_id = id(value)
+        active_seen = set() if _seen is None else _seen
+        if obj_id in active_seen:
+            return None
+        active_seen.add(obj_id)
+        try:
+            sanitized_map: dict[str, Any] = {}
+            for raw_key, item_value in value.items():
+                key = str(raw_key)
+                if drop_private_keys and key.startswith("_"):
+                    continue
+                if key in drop_keys:
+                    continue
+                sanitized_map[key] = sanitize_method_channel_payload(
+                    item_value,
+                    drop_private_keys=drop_private_keys,
+                    drop_keys=drop_keys,
+                    _seen=active_seen,
+                )
+            return sanitized_map
+        finally:
+            active_seen.discard(obj_id)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        obj_id = id(value)
+        active_seen = set() if _seen is None else _seen
+        if obj_id in active_seen:
+            return None
+        active_seen.add(obj_id)
+        try:
+            return [
+                sanitize_method_channel_payload(
+                    item,
+                    drop_private_keys=drop_private_keys,
+                    drop_keys=drop_keys,
+                    _seen=active_seen,
+                )
+                for item in value
+            ]
+        finally:
+            active_seen.discard(obj_id)
+    return str(value)
 
 
 class AndroidBackgroundBridge:
@@ -75,7 +169,11 @@ class AndroidBackgroundBridge:
             await self.service.set_credentials(configured_site.origin, token)
         else:
             await self.service.logout()
-        return await self.service.configure(self.settings_payload())
+        sanitized_settings = sanitize_method_channel_payload(
+            self.settings_payload(),
+            drop_private_keys=True,
+        )
+        return await self.service.configure(sanitized_settings)
 
     async def import_activities(
         self, activities: list[dict[str, Any]], *, authoritative: bool = True
@@ -87,7 +185,14 @@ class AndroidBackgroundBridge:
 
         if is_demo_account(getattr(settings, "UTH_USERNAME", "")):
             return {"imported": 0, "scheduled": 0, "cancelled": 0}
-        return await self.service.import_activities(activities, authoritative)
+        sanitized_activities = sanitize_method_channel_payload(
+            activities,
+            drop_private_keys=True,
+            drop_keys=_ACTIVITY_DROP_KEYS,
+        )
+        return await self.service.import_activities(
+            sanitized_activities, bool(authoritative)
+        )
 
     async def schedule_class_sessions(
         self, sessions: list[dict[str, Any]], *, enabled: bool
@@ -100,7 +205,13 @@ class AndroidBackgroundBridge:
 
         if is_demo_account(getattr(settings, "UTH_USERNAME", "")):
             return await self.service.schedule_class_sessions([], False)
-        return await self.service.schedule_class_sessions(sessions, enabled)
+        sanitized_sessions = sanitize_method_channel_payload(
+            sessions,
+            drop_private_keys=True,
+        )
+        return await self.service.schedule_class_sessions(
+            sanitized_sessions, bool(enabled)
+        )
 
     async def cached_activities(self) -> list[dict[str, Any]]:
         if not self.service:
