@@ -18,7 +18,7 @@ dependencies = [
     "flet==0.86.5",
     "python-dateutil>=2.8.2",
     "packaging>=24.2",
-    "sentry-sdk>=2,<3",
+    "sentry-sdk>=2,<4",
     "pypdf>=7.1.1",
     "pillow>=13.0.0",
     "xlrd>=2.0.2",
