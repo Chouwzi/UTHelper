@@ -115,9 +115,13 @@ UTHelper's multi-channel distribution architecture ([ADR 0004](../adr/0004-multi
   `app.posthog.com`/`us.posthog.com`/`eu.posthog.com`), enable **Discard client
   IP data = ON** under **PostHog Project Settings → Privacy**. Both
   `POSTHOG_PROJECT_API_KEY` and `POSTHOG_HOST` must be configured together as a
-  pair (or both left unset/empty); asymmetric Schema v3 configs with only one of
-  the two variables set are rejected fail-closed by `generate_public_config` and
-  all release verifiers.
+  pair (or both left unset/empty) in GitHub Actions **Repository Variables**
+  (*Settings → Secrets and variables → Actions → Variables → Repository
+  variables*, and mirrored into the `release` GitHub Environment if
+  environment-scoped variables are maintained alongside `SENTRY_DSN` — never
+  GitHub Secrets); asymmetric Schema v3 configs with only one of the two
+  variables set are rejected fail-closed by `generate_public_config` and all
+  release verifiers.
 - **Data Safety form**: use the flow inventory below; it is not a completed
   Play Console declaration. Provide local data, credential, and analytics
   `distinct_id` deletion instructions matching [docs/PRIVACY.md](../PRIVACY.md)

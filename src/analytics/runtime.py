@@ -619,6 +619,7 @@ class AnalyticsRuntime:
                 authenticated=authenticated,
                 is_demo=is_demo,
                 account_changed=account_changed,
+                defer_activation_until_wipe=True,
             )
             if pre_wipe_events:
                 self._enqueue_ram_events(
@@ -628,9 +629,6 @@ class AnalyticsRuntime:
                 )
             if should_wipe:
                 self.flush_ram_to_spool(fsync=False)
-                with self._buffer_lock:
-                    self._ram_buffer.clear()
-                    self._immediate_spool_needed = False
                 with self._spool_io_lock:
                     self.identity_store.wipe()
             elif pre_wipe_events:
@@ -639,7 +637,15 @@ class AnalyticsRuntime:
             _, post_epoch = self.consent_gate.snapshot()
             post_events: list[AnalyticsEvent] = []
             if self.consent_gate.is_enabled_at(post_epoch):
-                post_events = self.tracker.start_after_account_ready()
+                post_events = self.tracker.start_after_account_ready(
+                    authenticated=authenticated,
+                    is_demo=is_demo,
+                )
+            elif should_wipe:
+                self.tracker.start_after_account_ready(
+                    authenticated=authenticated,
+                    is_demo=is_demo,
+                )
             if post_events:
                 self._enqueue_ram_events(
                     post_events,

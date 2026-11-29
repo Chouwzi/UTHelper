@@ -258,6 +258,7 @@ class ForegroundSessionTracker:
         authenticated: bool,
         is_demo: bool = False,
         account_changed: bool = False,
+        defer_activation_until_wipe: bool = False,
     ) -> tuple[list[AnalyticsEvent], bool]:
         """Update login/demo status.
 
@@ -294,10 +295,15 @@ class ForegroundSessionTracker:
                     self._session = None
                     self._pending_screen = None
                     self._pending_filter = None
+                self.identity_store.invalidate_memory()
                 should_wipe_identity = True
 
-            self._authenticated = bool(authenticated)
-            self._is_demo = bool(is_demo)
+            if should_wipe_identity and defer_activation_until_wipe:
+                self._authenticated = False
+                self._is_demo = bool(is_demo)
+            else:
+                self._authenticated = bool(authenticated)
+                self._is_demo = bool(is_demo)
             if not new_eligible:
                 self._session = None
                 self._pending_screen = None
@@ -305,9 +311,23 @@ class ForegroundSessionTracker:
 
             return pre_wipe_events, should_wipe_identity
 
-    def start_after_account_ready(self) -> list[AnalyticsEvent]:
+    def start_after_account_ready(
+        self,
+        *,
+        authenticated: bool | None = None,
+        is_demo: bool | None = None,
+    ) -> list[AnalyticsEvent]:
         """Start a new session with ``login_completed`` if already foreground-visible."""
         with self._lock:
+            if authenticated is not None:
+                self._authenticated = bool(authenticated)
+            if is_demo is not None:
+                self._is_demo = bool(is_demo)
+            if not (self._authenticated and not self._is_demo):
+                self._session = None
+                self._pending_screen = None
+                self._pending_filter = None
+                return []
             out: list[AnalyticsEvent] = []
             if self._can_emit_foreground_locked() and self._session is None:
                 now_mono = self._monotonic()

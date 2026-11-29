@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 _FOREGROUND_LIFECYCLE_STATES = frozenset({"show", "resume"})
 _BACKGROUND_LIFECYCLE_STATES = frozenset(
-    {"hide", "hidden", "inactive", "pause", "paused", "detach", "detached"}
+    {"hide", "hidden", "pause", "paused", "detach", "detached"}
 )
 
 
@@ -255,9 +255,11 @@ class TelemetryBridge:
         self,
         page: Any,
         screen_getter: Callable[[], str],
+        *,
+        is_mobile: bool = True,
     ) -> None:
         """Chain-safely attach ``page.on_app_lifecycle_state_change`` on Flet/mobile."""
-        if page is None:
+        if page is None or not is_mobile:
             return
         previous = getattr(page, "on_app_lifecycle_state_change", None)
 
@@ -796,39 +798,48 @@ class TelemetryBridge:
                     else "startup_fg"
                 )
                 seq_before = getattr(courses_view, "_catalog_request_seq", None)
-                t0 = self._monotonic()
+                try:
+                    t0 = self._monotonic()
+                except Exception:
+                    t0 = 0.0
                 res = await orig_refresh_async(*args, **kwargs)
-                seq_after = getattr(courses_view, "_catalog_request_seq", None)
-                if seq_before is not None and seq_after is not None:
-                    expected_seq = (
-                        seq_before + 1 if uses_native_seq else seq_before
-                    )
-                    if seq_after != expected_seq:
+                try:
+                    seq_after = getattr(courses_view, "_catalog_request_seq", None)
+                    if seq_before is not None and seq_after is not None:
+                        expected_seq = (
+                            seq_before + 1 if uses_native_seq else seq_before
+                        )
+                        if seq_after != expected_seq:
+                            return res
+                    if getattr(courses_view, "_svc", None) is None:
                         return res
-                if getattr(courses_view, "_svc", None) is None:
-                    return res
-                state_holder["seen_completed"] = True
-                if state_holder["next_trigger"] == "startup_fg":
-                    state_holder["next_trigger"] = "foreground_poll"
-                elapsed = max(0.0, self._monotonic() - t0)
-                st = getattr(courses_view, "_state", None)
-                courses = list(getattr(st, "courses", ()) or ())
-                notice = str(getattr(st, "offline_notice", "") or "").casefold()
-                if "bảo trì" in notice or "maintenance" in notice:
-                    outcome = "maintenance"
-                elif notice and courses:
-                    outcome = "offline_cached"
-                elif notice and not courses:
-                    outcome = "failed"
-                else:
-                    outcome = "succeeded"
-                self.record_sync_completed(
-                    provider="courses_catalog",
-                    trigger=trigger,
-                    outcome=outcome,
-                    duration_seconds=elapsed,
-                    item_count=len(courses),
-                )
+                    state_holder["seen_completed"] = True
+                    if state_holder["next_trigger"] == "startup_fg":
+                        state_holder["next_trigger"] = "foreground_poll"
+                    elapsed = max(0.0, self._monotonic() - t0)
+                    st = getattr(courses_view, "_state", None)
+                    courses = list(getattr(st, "courses", ()) or ())
+                    notice = str(getattr(st, "offline_notice", "") or "").casefold()
+                    if "bảo trì" in notice or "maintenance" in notice:
+                        outcome = "maintenance"
+                    elif notice and courses:
+                        outcome = "offline_cached"
+                    elif notice and not courses:
+                        outcome = "failed"
+                    else:
+                        outcome = "succeeded"
+                    self.record_sync_completed(
+                        provider="courses_catalog",
+                        trigger=trigger,
+                        outcome=outcome,
+                        duration_seconds=elapsed,
+                        item_count=len(courses),
+                    )
+                except Exception:
+                    logger.debug(
+                        "TelemetryBridge courses refresh wrapper suppressed error",
+                        exc_info=True,
+                    )
                 return res
 
             courses_view.refresh_catalog_async = _wrapped_refresh_async

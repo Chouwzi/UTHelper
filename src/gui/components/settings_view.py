@@ -1684,9 +1684,6 @@ class SettingsView(ft.Container):
         self._sw_dnd_enable.value = False
         self._dnd_start_field.value = "22"
         self._dnd_end_field.value = "7"
-        dd_analytics = getattr(self, "_dd_analytics_consent", None)
-        if dd_analytics is not None:
-            dd_analytics.value = "enabled"
         self._update_profile_summary()
         self._update_dnd_summary()
         if hasattr(self, "_unsaved_dot"):

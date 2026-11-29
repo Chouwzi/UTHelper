@@ -311,3 +311,42 @@ def test_identity_store_rejects_reparse_parent_and_normalizes_relative_lock_key(
     abs_store = InstallationIdentityStore((real_parent / "analytics").resolve())
     assert rel_store._lock is abs_store._lock
 
+
+def test_exclusive_directory_lock_skips_posix_flock_on_mobile_and_survives_enosys_during_purge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import errno
+    import sys
+    import analytics._fs_safety as fs_mod
+
+    analytics_dir = tmp_path / "analytics"
+    store = InstallationIdentityStore(analytics_dir)
+    minted = store.get_or_create(allow_create=True)
+    assert minted is not None
+    assert (analytics_dir / "installation.json").is_file()
+
+    # 1. On iOS/Android single-process sandbox, exclusive_directory_lock must skip _posix_process_lock
+    flock_calls: list[str] = []
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _boom_posix_lock(*_a, **_kw):
+        flock_calls.append("called")
+        raise OSError(errno.EPERM, "iOS 0xdead10cc / seccomp blocked flock")
+        yield
+
+    monkeypatch.setattr(fs_mod, "os", type("FakePosixOs", (), {
+        **{k: getattr(__import__("os"), k) for k in dir(__import__("os"))},
+        "name": "posix",
+    }))
+    monkeypatch.setattr(fs_mod, "_posix_process_lock", _boom_posix_lock)
+    monkeypatch.setattr(sys, "platform", "ios")
+
+    # Mobile wipe must succeed without touching _posix_process_lock!
+    store.wipe()
+    assert flock_calls == []
+    assert not (analytics_dir / "installation.json").exists()
+
+

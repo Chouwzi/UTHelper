@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 from hashlib import sha256
 import os
 from pathlib import Path
 import secrets
 import stat
+import sys
 import threading
 import time
 from typing import BinaryIO
@@ -548,12 +550,37 @@ def _windows_process_lock(root: Path, *, lock_prefix: str, timeout_seconds: floa
         _kernel32.CloseHandle(handle)
 
 
+def _is_mobile_sandbox_runtime() -> bool:
+    """Return True on single-process iOS/Android sandboxes where OS flock risks 0xdead10cc/seccomp."""
+    platform_lower = sys.platform.lower()
+    return (
+        hasattr(sys, "_IOS_")
+        or platform_lower == "ios"
+        or hasattr(sys, "_ANDROID_")
+        or "android" in platform_lower
+        or hasattr(sys, "getandroidapilevel")
+        or bool(os.environ.get("ANDROID_ARGUMENT") or os.environ.get("ANDROID_BOOTLOGO"))
+    )
+
+
+_UNSUPPORTED_FLOCK_ERRNOS = frozenset(
+    {
+        errno.ENOSYS,
+        errno.ENOLCK,
+        errno.EOPNOTSUPP,
+        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+        errno.EPERM,
+    }
+)
+
+
 @contextmanager
 def _posix_process_lock(root: Path, *, lock_filename: str, timeout_seconds: float):
     lock_path = root / lock_filename
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(lock_path, flags, 0o600)
+    locked = False
     try:
         identity = os.fstat(descriptor)
         if not stat.S_ISREG(identity.st_mode):
@@ -562,8 +589,11 @@ def _posix_process_lock(root: Path, *, lock_filename: str, timeout_seconds: floa
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
                 break
             except OSError as exc:
+                if exc.errno in _UNSUPPORTED_FLOCK_ERRNOS:
+                    break
                 if exc.errno not in {errno.EACCES, errno.EAGAIN}:
                     raise
                 if time.monotonic() >= deadline:
@@ -572,7 +602,8 @@ def _posix_process_lock(root: Path, *, lock_filename: str, timeout_seconds: floa
         try:
             yield
         finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            if locked:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
     finally:
         os.close(descriptor)
 
@@ -601,6 +632,13 @@ def exclusive_directory_lock(
                     guard_filename=guard_filename,
                 ):
                     yield
+        elif _is_mobile_sandbox_runtime():
+            with pin_verified_directory(
+                root,
+                expected=expected,
+                guard_filename=guard_filename,
+            ):
+                yield
         else:
             with pin_verified_directory(
                 root,

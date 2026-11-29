@@ -1003,14 +1003,14 @@ def test_analytics_consent_dirty_state_save_reset_and_theme_callbacks(
     assert view._baseline_snapshot == draft
     assert consent_calls == ["disabled"]
 
-    # 2. _reset_to_defaults restores analytics_consent to "enabled"
+    # 2. _reset_to_defaults (theme/color reset) must preserve explicit privacy opt-out ("disabled")
     monkeypatch.setattr(settings_view_module, "apply_theme", lambda *_a, **_k: None)
     monkeypatch.setattr("gui.core.theme.set_page_theme", lambda *_a, **_k: None)
     view._apply_theme_colors = Mock()
     view._refresh_section_colors = Mock()
     view._notify_min_field = _control()
     asyncio.run(SettingsView._reset_to_defaults(view, None))
-    assert view._dd_analytics_consent.value == "enabled"
+    assert view._dd_analytics_consent.value == "disabled"
 
     # 3. _refresh_section_colors refreshes _dd_analytics_consent palette
     original_theme = config.settings.THEME

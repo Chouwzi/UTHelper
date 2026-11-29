@@ -2215,4 +2215,53 @@ def test_verdict_m07_and_l03_detail_view_passive_quiz_no_telemetry_and_partial_d
     ]
 
 
+def test_desktop_skips_page_lifecycle_hook_and_mobile_handles_inactive_and_app_visible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import gui.app_controller as app_ctrl_mod
+
+    clock = _DeterministicClock()
+    runtime = _make_runtime(tmp_path, clock)
+    runtime.start()
+    try:
+        # 1. Desktop install_page_lifecycle_hook(is_mobile=False) is a no-op so Win32 WebView2/focus loss never backgrounds
+        desktop_page = _FakePage(visible=True, minimized=False)
+        bridge = TelemetryBridge(runtime, monotonic=clock.monotonic)
+        bridge.install_page_lifecycle_hook(
+            desktop_page, lambda: "courses", is_mobile=False
+        )
+        assert desktop_page.on_app_lifecycle_state_change is None
+
+        # 2. Mobile install_page_lifecycle_hook ignores transient "inactive" (e.g. iOS permission dialog)
+        #    while honoring "pause" / "hide"
+        ctrl = _build_lightweight_controller(runtime, clock)
+        ctrl._telemetry.sync_account_state(
+            username="2251120001", has_credentials=True, account_changed=False
+        )
+        ctrl._telemetry.on_startup_visibility(
+            is_autostart=False,
+            force_visible=False,
+            window_hidden_or_minimized=False,
+            screen="home",
+        )
+        assert ctrl._telemetry.foreground_visible is True
+        ctrl.page.on_app_lifecycle_state_change(SimpleNamespace(data="inactive"))
+        assert ctrl._telemetry.foreground_visible is True
+        ctrl.page.on_app_lifecycle_state_change(SimpleNamespace(data="pause"))
+        assert ctrl._telemetry.foreground_visible is False
+        ctrl.page.on_app_lifecycle_state_change(SimpleNamespace(data="resume"))
+        assert ctrl._telemetry.foreground_visible is True
+
+        # 3. Mobile _is_window_hidden_or_minimized honors page.app_visible == False
+        monkeypatch.setattr(app_ctrl_mod.platform_utils, "IS_MOBILE", True)
+        ctrl.page.app_visible = False
+        assert ctrl._is_window_hidden_or_minimized() is True
+        ctrl.page.app_visible = True
+        assert ctrl._is_window_hidden_or_minimized() is False
+    finally:
+        runtime.close()
+
+
+
 

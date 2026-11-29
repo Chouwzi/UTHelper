@@ -974,3 +974,71 @@ def test_m02_reset_local_state_blocked_on_spool_io_lock_invalidates_id_and_block
     rt.close()
 
 
+def test_concurrent_interaction_during_account_switch_never_reuses_previous_distinct_id(
+    tmp_path: Path,
+):
+    clk = _ManualClock(datetime(2026, 11, 28, 18, 0, 0, tzinfo=UTC))
+    rt = AnalyticsRuntime(
+        data_dir=tmp_path,
+        config=_cfg(),
+        clock=clk.now_utc,
+        monotonic=clk.now_mono,
+    )
+    rt.set_account_state(authenticated=True, is_demo=False)
+    rt.on_foreground("cold_foreground", "home")
+    id_a = rt.identity_store.peek_cached()
+    assert id_a is not None
+    rt.flush_ram_to_spool(fsync=False)
+    rt.spool.clear()
+
+    spool_lock_held = threading.Event()
+    release_spool_lock = threading.Event()
+
+    def _hold_spool_io_lock() -> None:
+        with rt._spool_io_lock:
+            spool_lock_held.set()
+            assert release_spool_lock.wait(timeout=3.0)
+
+    holder = threading.Thread(target=_hold_spool_io_lock, daemon=True)
+    holder.start()
+    assert spool_lock_held.wait(timeout=2.0)
+
+    # Start switching from Student A to Student B while _spool_io_lock is busy
+    switcher = threading.Thread(
+        target=lambda: rt.set_account_state(
+            authenticated=True, is_demo=False, account_changed=True
+        ),
+        daemon=True,
+    )
+    switcher.start()
+
+    # Wait until tracker ended Student A's session (paused waiting for _spool_io_lock)
+    deadline = time.perf_counter() + 2.0
+    while rt.active_session_id is not None and time.perf_counter() < deadline:
+        time.sleep(0.005)
+
+    # Concurrent UI interaction during the account-switch I/O window must NOT resurrect UUID_A!
+    rt.record_interaction("home")
+
+    release_spool_lock.set()
+    holder.join(timeout=2.0)
+    switcher.join(timeout=2.0)
+
+    id_b = rt.identity_store.peek_cached()
+    assert id_b is not None and id_b != id_a
+    rt.flush_ram_to_spool()
+    events = _spooled_events(rt)
+    post_switch_starts = [
+        ev for ev in events if ev.event == EventName.SESSION_STARTED.value
+    ]
+    assert len(post_switch_starts) >= 1
+    assert post_switch_starts[-1].distinct_id == id_b
+    assert all(
+        ev.distinct_id == id_b
+        for ev in events
+        if ev.event != EventName.SESSION_ENDED.value
+    )
+    rt.close()
+
+
+

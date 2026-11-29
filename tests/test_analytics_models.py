@@ -489,3 +489,20 @@ def test_dead_session_end_reason_opt_out_removed_while_shortcut_nav_source_kept(
     props = ScreenViewedProperties(screen="courses", nav_source=NavSource.SHORTCUT)
     assert props.nav_source is NavSource.SHORTCUT
 
+
+@pytest.mark.parametrize(
+    "dotted_hex_host",
+    [
+        "https://127.0.0.0x1",
+        "https://0x7f.0x1",
+        "https://169.254.169.0xfe",
+        "https://example.0abc",
+    ],
+)
+def test_validate_posthog_host_rejects_numeric_leading_and_dotted_hex_tlds(
+    dotted_hex_host: str,
+):
+    with pytest.raises(AnalyticsConfigError):
+        validate_posthog_host(dotted_hex_host, allow_private_dev=False)
+
+

@@ -612,7 +612,9 @@ class AppController:
         self.page.on_keyboard_event = self._on_keyboard_event
         self.page.on_resize = self._on_page_resize
         self._telemetry.install_page_lifecycle_hook(
-            self.page, self._telemetry_current_screen
+            self.page,
+            self._telemetry_current_screen,
+            is_mobile=bool(platform_utils.IS_MOBILE),
         )
         
         # Intercept the native root-view pop on Android/iOS. This app swaps
@@ -8624,8 +8626,13 @@ class AppController:
                 pass
 
     def _is_window_hidden_or_minimized(self) -> bool:
-        """Return True when the desktop window is hidden in tray or minimized."""
-        window = getattr(getattr(self, "page", None), "window", None)
+        """Return True when the desktop window is hidden/minimized or mobile app is backgrounded."""
+        page = getattr(self, "page", None)
+        if page is None:
+            return False
+        if platform_utils.IS_MOBILE and getattr(page, "app_visible", True) is False:
+            return True
+        window = getattr(page, "window", None)
         if window is None:
             return False
         if getattr(window, "visible", True) is False:

@@ -2818,4 +2818,14 @@ rg -n "Wait-Process" scripts/test_windows_single_instance_e2e.ps1
 - **Verification**:
   - `pytest tests/test_diagnostic_release_config.py tests/test_public_config_packaging.py tests/test_release_hardening.py tests/test_main_single_instance.py -q --tb=short`, `ruff check`, and PowerShell AST parser check (`pwsh` + `powershell.exe`): **All checks passed!**.
 
+## PostHog Cross-Platform Lifecycle, Mobile Sandbox Lock & Privacy Reset Hardening (2026-11-29)
+
+- **Branch & Scope**: `feature/posthog-analytics` — `src/analytics/{_fs_safety,models,runtime,session}.py`, `src/gui/{app_controller,components/settings_view,controllers/telemetry_bridge}.py`, `docs/{TERMS.md,guides/store-distribution-submission.md,releases/2.7.0.md,architecture/refactoring-log.md}`, `tests/{test_analytics_models,test_analytics_session_and_runtime,test_analytics_spool,test_settings_view_state,test_telemetry_bridge_integration}.py`.
+- **Changes**:
+  - **Desktop `AppLifecycleListener` Isolation & Mobile `app_visible` Guard**: Scoped `TelemetryBridge.install_page_lifecycle_hook(..., is_mobile=bool(platform_utils.IS_MOBILE))` to mobile runtimes so Win32 focus transfers into docked `WindowsWebView2Dock` viewers or adjacent desktop windows never emit false `mobile_background` transitions or preempt `tray_restore`/`window_restore`, removed transient `"inactive"` from `_BACKGROUND_LIFECYCLE_STATES`, and honored `page.app_visible is False` in `AppController._is_window_hidden_or_minimized()` on iOS/Android.
+  - **iOS/Android Sandbox Lock Safety & Account-Switch Race Closure**: Skipped POSIX `fcntl.flock` on single-process iOS/Android sandboxes in `exclusive_directory_lock` (preventing iOS `0xdead10cc` termination on background spool flushes and gracefully degrading on `ENOSYS`/`EOPNOTSUPP`/`EPERM` so opt-out purges always unlink local files), invalidated cached `distinct_id` and deferred tracker eligibility across the `identity_store.wipe()` I/O window in `AnalyticsRuntime.set_account_state`, preserved explicit `ANALYTICS_CONSENT` opt-outs across `SettingsView._handle_reset_defaults`, rejected numeric-leading/dotted-hex TLDs in `validate_posthog_host`, and updated `docs/TERMS.md`, `docs/guides/store-distribution-submission.md`, and `docs/releases/2.7.0.md`.
+- **Verification**:
+  - `ruff check src tests scripts` and full analytics, packaging, settings, release metadata, and telemetry integration suites: **All checks passed!**.
+
+
 

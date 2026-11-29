@@ -245,7 +245,7 @@ def validate_posthog_host(
         if (
             len(labels) < 2
             or any(not _HOSTNAME_LABEL_RE.fullmatch(label) for label in labels)
-            or labels[-1].isdigit()
+            or labels[-1][0].isdigit()
         ):
             raise AnalyticsConfigError("PostHog hostname is invalid")
 
