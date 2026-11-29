@@ -12,6 +12,10 @@ dependencies:
     sdk: flutter
   flet: 0.86.5
 
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
 flutter:
   plugin:
     platforms:
