@@ -2827,5 +2827,11 @@ rg -n "Wait-Process" scripts/test_windows_single_instance_e2e.ps1
 - **Verification**:
   - `ruff check src tests scripts` and full analytics, packaging, settings, release metadata, and telemetry integration suites: **All checks passed!**.
 
+## CH Play Upload Signing Verifier Dependencies (2026-11-29)
 
+- **Branch & Scope**: `ci/fix-chplay-upload-sign-deps` — `.github/workflows/build-android.yml`, `tests/test_public_config_packaging.py`, `docs/architecture/refactoring-log.md`.
+- **Changes**:
+  - Added `pip install -e .` to the `sign-chplay-upload` job in `.github/workflows/build-android.yml` before invoking `scripts/verify_android_release.py` so `diagnostics.release_config` / `pydantic` runtime validation dependencies are available on the isolated `chplay-upload` runner, locked by a regression assertion in `tests/test_public_config_packaging.py`.
+- **Verification**:
+  - `pytest tests/test_public_config_packaging.py tests/test_release_hardening.py -q --tb=short` and `ruff check tests/test_public_config_packaging.py`: **All checks passed!**.
 
