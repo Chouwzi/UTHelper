@@ -141,12 +141,16 @@ def test_workflows_and_android_script_forward_posthog_public_vars_safely():
 
     # Ensure build-android.yml `build` job embeds PostHog vars so `sign-chplay-upload` inherits it
     android_wf = _read(".github/workflows/build-android.yml")
-    build_job = android_wf.split("\n  build:\n", 1)[1].split(
+    build_job, sign_job = android_wf.split("\n  build:\n", 1)[1].split(
         "\n  sign-chplay-upload:\n", 1
-    )[0]
+    )
     assert "POSTHOG_PROJECT_API_KEY: ${{ vars.POSTHOG_PROJECT_API_KEY }}" in build_job
     assert "POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}" in build_job
     assert "src/diagnostics/release_config.py" in android_wf
+    assert "pip install -e ." in sign_job
+    assert sign_job.index("pip install -e .") < sign_job.index(
+        "scripts/verify_android_release.py"
+    )
 
     msstore_wf = _read(".github/workflows/build-msstore.yml")
     assert "src/diagnostics/release_config.py" in msstore_wf
