@@ -514,6 +514,9 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
+      - name: 📦 Install verification dependencies
+        run: pip install -e .
+
       - name: ☕ Setup Java
         uses: actions/setup-java@d7793b545071e98d581d3bf084a51c3213318a07
         with:
