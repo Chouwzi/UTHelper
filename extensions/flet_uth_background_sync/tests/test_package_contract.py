@@ -465,3 +465,14 @@ def test_external_intent_launcher_sanitizes_browsable_intents_and_blocks_redirec
     assert "parsed.replaceExtras(null" in plugin
     assert "VIEW_DYNAMIC_LINK" in plugin
     assert 'case "launch_external_intent":' in swift
+
+
+def test_flutter_service_normalizes_method_channel_payloads_before_invoke():
+    service_dart = (FLUTTER / "lib/src/service.dart").read_text(encoding="utf-8")
+    assert "_normalizeForMethodChannel" in service_dart
+    assert "toIso8601String()" in service_dart
+    assert "inMicroseconds" in service_dart
+    assert "isNaN || value.isInfinite" in service_dart
+    assert "dropPrivateKeys:" in service_dart
+    assert "'write_app_secrets'" in service_dart
+    assert "'read_app_secrets'" in service_dart

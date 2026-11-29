@@ -754,18 +754,35 @@ def test_android_background_sync_disables_worker_logs_out_and_skips_room_import_
     notifier_mock.dispatch_with_native_local.assert_not_awaited()
     notifier_mock.reconcile_schedules.assert_awaited_once_with([])
 
-    # `_on_activity_status_changed` skips `mobile_bridge.import_activities` in Demo Mode.
+    # `_on_activity_status_changed` skips `mobile_bridge.import_activities` in Demo Mode,
+    # whereas the exact same helper executes `_import_mobile_snapshot` for a real account.
+    def _drain_scheduled_tasks() -> None:
+        for call in list(controller._safe_run_task.call_args_list):
+            if not call.args:
+                continue
+            res = call.args[0](*call.args[1:], **call.kwargs)
+            if asyncio.iscoroutine(res):
+                asyncio.run(res)
+
     controller._safe_run_task.reset_mock()
+    mock_bridge.import_activities.reset_mock()
     controller._on_activity_status_changed(
         "https://courses.ut.edu.vn/mod/assign/view.php?id=101",
         "submitted",
     )
-    import_tasks = [
-        call.args[0]
-        for call in controller._safe_run_task.call_args_list
-        if call.args and call.args[0] == mock_bridge.import_activities
-    ]
-    assert import_tasks == []
+    _drain_scheduled_tasks()
+    mock_bridge.import_activities.assert_not_awaited()
+
+    monkeypatch.setattr(settings, "UTH_USERNAME", "2251120001")
+    controller._safe_run_task.reset_mock()
+    controller._on_activity_status_changed(
+        "https://courses.ut.edu.vn/mod/assign/view.php?id=101",
+        "not_submitted",
+    )
+    _drain_scheduled_tasks()
+    mock_bridge.import_activities.assert_awaited_once()
+    mock_bridge.import_activities.reset_mock()
+    monkeypatch.setattr(settings, "UTH_USERNAME", DEMO_USERNAME)
 
     # `_reconcile_class_schedule_notifications` forces `clear_only=True` and empty sessions in Demo Mode.
     controller._fetch_tomorrow_sessions = Mock()
