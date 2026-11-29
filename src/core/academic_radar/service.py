@@ -18,6 +18,7 @@ from core.academic_radar.models import (
 )
 from core.academic_radar.normalizer import SemesterNormalizer
 from core.demo_sandbox import is_demo_account, normalize_demo_username
+from core.maintenance import MaintenanceNotice, UthMaintenanceError
 from core.portal_client import PortalAuthenticationError, PortalClient
 from core.safe_file_io import SafeFileIO
 
@@ -79,9 +80,13 @@ class AcademicGradeService:
         self._portal_client = portal_client or PortalClient(settings.PORTAL_API_BASE)
         self._cache_dir = cache_dir or get_data_dir()
         self._normalizer = normalizer or SemesterNormalizer()
+        self.last_maintenance_notice: MaintenanceNotice | None = None
+        self.last_load_source: str = "empty"
 
     def clear_session(self) -> None:
         """Clear cached Portal authentication token/session on account switch or logout."""
+        self.last_maintenance_notice = None
+        self.last_load_source = "empty"
         clear_token = getattr(self._portal_client, "clear_token", None)
         if callable(clear_token):
             clear_token()
@@ -132,12 +137,14 @@ class AcademicGradeService:
 
         Uses daily cache if available (fetched once per day) unless force_refresh is True.
         """
+        self.last_load_source = "empty"
         username, password = _resolve_credentials(username, password)
 
         if is_demo_account(username):
             raw_transcript = self._portal_client.fetch_full_transcript(
                 username, password
             )
+            self.last_load_source = "demo"
             return (
                 self._normalizer.normalize_transcript(raw_transcript)
                 if raw_transcript
@@ -145,6 +152,7 @@ class AcademicGradeService:
             )
 
         if not username or not password:
+            self.last_load_source = "empty"
             return []
 
         today_str = date.today().isoformat()
@@ -154,15 +162,33 @@ class AcademicGradeService:
             transcript = cache.get("transcript")
             if isinstance(transcript, list) and transcript:
                 logger.info("Using cached academic transcript for today (%s)", today_str)
-                return self._normalizer.normalize_transcript(transcript)
+                normalized_cached = self._normalizer.normalize_transcript(transcript)
+                if normalized_cached:
+                    self.last_load_source = "daily_cache"
+                    return normalized_cached
 
+        live_completed_empty = False
         try:
             logger.info("Fetching full academic transcript from Portal...")
             raw_transcript = self._portal_client.fetch_full_transcript(username, password)
+            self.last_maintenance_notice = None
             if raw_transcript:
                 logger.info("Successfully fetched %d semesters from Portal", len(raw_transcript))
                 self._write_cache(raw_transcript, username)
-                return self._normalizer.normalize_transcript(raw_transcript)
+                normalized_live = self._normalizer.normalize_transcript(raw_transcript)
+                self.last_load_source = "live" if normalized_live else "live_empty"
+                return normalized_live
+            live_completed_empty = True
+        except UthMaintenanceError as exc:
+            self.last_maintenance_notice = exc.notice
+            logger.info(
+                "Portal academic transcript unavailable due to UTH maintenance; checking cached transcript"
+            )
+            if cache and isinstance(cache.get("transcript"), list):
+                normalized_maint = self._normalizer.normalize_transcript(cache["transcript"])
+                self.last_load_source = "stale_cache" if normalized_maint else "failed"
+                return normalized_maint
+            raise
         except PortalAuthenticationError:
             self.clear_session()
             raise
@@ -170,10 +196,14 @@ class AcademicGradeService:
             logger.warning("Portal academic fetch failed: %s; checking stale cache", exc)
 
         # Fallback to stale cache if network failed
-        if cache and isinstance(cache.get("transcript"), list):
+        if not live_completed_empty and cache and isinstance(cache.get("transcript"), list):
             logger.info("Falling back to stale academic transcript cache")
-            return self._normalizer.normalize_transcript(cache["transcript"])
+            normalized_stale = self._normalizer.normalize_transcript(cache["transcript"])
+            if normalized_stale:
+                self.last_load_source = "stale_cache"
+                return normalized_stale
 
+        self.last_load_source = "live_empty" if live_completed_empty else "failed"
         return []
 
     def load_credit_progress(
@@ -209,6 +239,7 @@ class AcademicGradeService:
 
         try:
             body = self._portal_client.fetch_credit_progress(username, password)
+            self.last_maintenance_notice = None
             progress = parse_credit_progress(body)
             if progress:
                 try:
@@ -220,6 +251,9 @@ class AcademicGradeService:
                 except Exception as exc:
                     logger.warning("Failed to write credit progress cache: %s", exc)
                 return progress
+        except UthMaintenanceError as exc:
+            self.last_maintenance_notice = exc.notice
+            logger.info("Portal credit progress unavailable due to UTH maintenance")
         except PortalAuthenticationError:
             self.clear_session()
             raise
