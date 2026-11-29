@@ -8,6 +8,10 @@
     <application
         android:allowBackup="false"
         android:usesCleartextTraffic="false">
+        <!-- PostHog is configured once from Dart in lib/src/posthog.dart. -->
+        <meta-data
+            android:name="com.posthog.posthog.AUTO_INIT"
+            android:value="false" />
         <provider
             android:name=".update.UthUpdateFileProvider"
             android:authorities="${applicationId}.uthupdates"

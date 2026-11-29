@@ -11,6 +11,7 @@ dependencies:
   flutter:
     sdk: flutter
   flet: 0.86.5
+  posthog_flutter: ^5.27.0
 
 flutter:
   plugin:
