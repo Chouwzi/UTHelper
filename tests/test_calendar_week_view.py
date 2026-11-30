@@ -1032,6 +1032,7 @@ def test_shift_bars_and_compact_room_badge_handle_cancelled_only_vs_mixed_shifts
     # Switch to week mode and inspect shift_bars (morning=active, afternoon=mixed->ACCENT, evening=cancelled-only->CRITICAL 0.45)
     cal._toggle_view_mode("week")
     cal._on_absolute_date_click(monday)
+    assert cal._period_pages[1].anchor == monday
     mon_week_cell = cal._period_pages[1].week_cells[0]
     wed_week_cell = cal._period_pages[1].week_cells[2]
     assert set(mon_week_cell.data.keys()) >= {

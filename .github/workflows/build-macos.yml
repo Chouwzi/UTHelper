@@ -62,7 +62,7 @@ jobs:
           hdiutil verify "UTHelper-${GITHUB_SHA}-macos.dmg"
       - name: Test macOS-related contracts
         run: |
-          python -m pytest tests/test_macos_support.py tests/test_distribution.py tests/test_notification_policy.py -q
+          python -m pytest tests/test_macos_support.py tests/test_distribution.py tests/test_notification_policy.py tests/test_calendar_week_view.py tests/test_release_hardening.py tests/test_sentry_distribution_channels.py -q
       - name: Upload macOS DMG
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

@@ -460,6 +460,7 @@ def test_every_release_flet_build_generates_packaged_runtime_assets_first():
     assert set(build_files) == {
         ".github/workflows/release.yml",
         ".github/workflows/build-ios.yml",
+        ".github/workflows/build-macos.yml",
         ".github/workflows/build-android.yml",
         ".github/workflows/build-msstore.yml",
         ".github/workflows/package-benchmark.yml",
