@@ -2,7 +2,7 @@
 
 import subprocess
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -42,6 +42,31 @@ def test_macos_logs_share_settings_location_after_app_relocation(tmp_path):
         platform_name='darwin', home_dir=tmp_path,
         environ={'FLET_APP_STORAGE_DATA': '/temporary/build/path'},
     ) == expected
+
+
+def test_legacy_ios_darwin_runtime_cannot_activate_mac_desktop_hooks(tmp_path, monkeypatch):
+    import src.main as application
+    from platform_utils.autostart import create_autostart_service, UnavailableAutostartBackend
+
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    monkeypatch.setattr(sys, '_IOS_', True, raising=False)
+    monkeypatch.setattr(application, '_TEST_MODE', False)
+    monkeypatch.setattr(application, '_is_source_checkout', lambda _path: False)
+    exit_process = Mock(side_effect=AssertionError('Mac process exit used on iOS'))
+    monkeypatch.setattr(application.os, '_exit', exit_process)
+    native_startup = Mock(side_effect=AssertionError('Mac LaunchAgent used on iOS'))
+    monkeypatch.setattr('platform_utils.macos_autostart.MacAutostartBackend', native_startup)
+    sandbox = tmp_path / 'iOS sandbox'
+    assert not application._is_macos_runtime()
+    assert application._resolve_appdata_dir(
+        environ={'FLET_APP_STORAGE_DATA': str(sandbox)}, home_dir=tmp_path,
+    ) == sandbox
+    assert isinstance(create_autostart_service(), UnavailableAutostartBackend)
+    with pytest.raises(SystemExit) as exited:
+        application._exit_main_process(0)
+    assert exited.value.code == 0
+    exit_process.assert_not_called()
+    native_startup.assert_not_called()
 
 
 def test_macos_distribution_uses_own_update_channel(tmp_path):

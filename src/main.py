@@ -188,6 +188,11 @@ _boot_log(
 )
 
 # Platform-aware data directories
+def _is_macos_runtime(platform_name: str | None = None) -> bool:
+    # Older embedded iOS runtimes also report darwin, with sys._IOS_ set.
+    return (platform_name or sys.platform) == 'darwin' and not bool(getattr(sys, '_IOS_', False))
+
+
 def _resolve_appdata_dir(
     *,
     platform_name: str | None = None,
@@ -196,7 +201,7 @@ def _resolve_appdata_dir(
 ) -> Path:
     resolved_platform = sys.platform if platform_name is None else platform_name
     resolved_home = Path.home() if home_dir is None else home_dir
-    if resolved_platform == "darwin":
+    if _is_macos_runtime(resolved_platform):
         # Match config.get_data_dir(): logs and persistent settings must use
         # the same application-owned location after relocating the .app.
         return resolved_home / "Library" / "Application Support" / "UTHelper"
@@ -456,7 +461,7 @@ def _exit_main_process(exit_code: int) -> None:
     if _is_embedded_windows_runner():
         _terminate_embedded_windows_process(exit_code)
         return
-    if (sys.platform == 'darwin' and not _TEST_MODE
+    if (_is_macos_runtime() and not _TEST_MODE
             and not _is_source_checkout(Path(__file__))):
         # Ending embedded Python alone leaves the Cocoa host running. This is
         # especially visible for a rejected second instance with a blank host.
@@ -613,7 +618,7 @@ def main() -> int:
             development=development,
             test_mode=_TEST_MODE,
         )
-    autostart_launch = (desktop_windows or (sys.platform == 'darwin' and not web_mode)) and is_autostart_launch()
+    autostart_launch = (desktop_windows or (_is_macos_runtime() and not web_mode)) and is_autostart_launch()
     if desktop_windows:
         result = bootstrap_windows_instance(
             autostart_launch=autostart_launch,
@@ -622,7 +627,7 @@ def main() -> int:
         )
         if result.exit_code is not None:
             return result.exit_code
-    elif sys.platform == 'darwin' and not web_mode and not development and not _TEST_MODE:
+    elif _is_macos_runtime() and not web_mode and not development and not _TEST_MODE:
         from platform_utils.macos_instance import bootstrap_macos_instance
         result = bootstrap_macos_instance(_APPDATA_DIR, autostart_launch=autostart_launch)
         if result.exit_code is not None:
@@ -893,7 +898,7 @@ def main() -> int:
             if "analytics_runtime" in app_main_params:
                 app_options["analytics_runtime"] = analytics_runtime
             active_controller = app_main(page, **app_options)
-            if sys.platform == 'darwin' and os.environ.get('UTHELPER_MACOS_NATIVE_CHECK') == '1':
+            if _is_macos_runtime() and os.environ.get('UTHELPER_MACOS_NATIVE_CHECK') == '1':
                 from platform_utils.macos_runtime_check import verify_native_dependencies, verify_desktop_ui
                 await asyncio.wait_for(asyncio.to_thread(verify_native_dependencies), timeout=20)
                 await asyncio.wait_for(verify_desktop_ui(active_controller), timeout=150)

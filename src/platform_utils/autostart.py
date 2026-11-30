@@ -370,7 +370,7 @@ def create_autostart_service(
     *, platform_name: str | None = None
 ) -> AutostartServiceProtocol:
     platform_name = platform_name or sys.platform
-    if platform_name == 'darwin':
+    if platform_name == 'darwin' and not bool(getattr(sys, '_IOS_', False)):
         from platform_utils.macos_autostart import MacAutostartBackend
         try:
             service = MacAutostartBackend()
