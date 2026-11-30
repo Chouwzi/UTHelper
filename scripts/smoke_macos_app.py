@@ -44,13 +44,14 @@ def main() -> None:
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(installed)], check=True)
         info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
         executable = installed / "Contents/MacOS" / info["CFBundleExecutable"]
+        assert executable.is_file(), "Missing application executable"
         env = dict(os.environ)
         # Exercise the production startup, without inheriting host Python paths.
         for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UTH_TEST_MODE"):
             env.pop(key, None)
         try:
             with (args.evidence / "launcher.log").open("wb") as output:
-                process = subprocess.Popen([str(executable)], cwd=root, env=env,
+                process = subprocess.Popen(["/usr/bin/open", "-n", "-W", str(installed)], cwd=root, env=env,
                                            stdout=output, stderr=subprocess.STDOUT,
                                            start_new_session=True)
                 deadline = time.monotonic() + 90
@@ -73,6 +74,17 @@ def main() -> None:
         finally:
             if log.exists():
                 (args.evidence / "app.log").write_bytes(log.read_bytes()[offset:])
+            # LaunchServices owns the app process; it is not a child of open.
+            # Stop only the binary copied by this smoke test, never another app.
+            listing = subprocess.run(["ps", "-axo", "pid=,comm="], check=True,
+                                     capture_output=True, text=True).stdout
+            for line in listing.splitlines():
+                fields = line.strip().split(maxsplit=1)
+                if len(fields) == 2 and fields[1] == str(executable):
+                    try:
+                        os.kill(int(fields[0]), signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
             if process is not None and process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
                 try:

@@ -1,7 +1,10 @@
 ﻿from __future__ import annotations
 
 import subprocess
+import sys
 from unittest.mock import patch
+
+import pytest
 
 from core.distribution import DistributionChannel, resolve_distribution_channel
 from notifiers.macos import MacOSNotifier, _NOTIFICATION_SCRIPT
@@ -53,8 +56,24 @@ def test_notification_values_are_arguments_not_applescript():
         run.return_value.returncode = 0
         assert MacOSNotifier().notify([{'title': '" & do shell script "bad', 'body': 'hello'}])
         args = run.call_args.args[0]
-        assert args == ['/usr/bin/osascript', '-e', _NOTIFICATION_SCRIPT,
+        assert args == ['/usr/bin/osascript', '-e', _NOTIFICATION_SCRIPT, '--',
                         '" & do shell script "bad', 'hello']
+
+
+def test_notification_title_cannot_be_an_osascript_option():
+    with patch('notifiers.macos.subprocess.run') as run:
+        run.return_value.returncode = 0
+        assert MacOSNotifier().notify([{'title': '-e', 'body': 'plain text'}])
+        assert run.call_args.args[0][-3:] == ['--', '-e', 'plain text']
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Requires native AppleScript')
+def test_native_osascript_preserves_leading_dash_argument():
+    result = subprocess.run(
+        ['/usr/bin/osascript', '-e', 'on run argv\nreturn item 1 of argv\nend run', '--', '-e'],
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    assert result.stdout.strip() == '-e'
 
 
 def test_notification_failure_and_timeout():

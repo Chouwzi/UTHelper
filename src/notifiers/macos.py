@@ -40,7 +40,7 @@ class MacOSNotifier(BaseNotifier):
                 body = f"{body} · Còn {remaining}" if body else f"Còn {remaining}"
             try:
                 result = subprocess.run(
-                    ["/usr/bin/osascript", "-e", _NOTIFICATION_SCRIPT, title, body],
+                    ["/usr/bin/osascript", "-e", _NOTIFICATION_SCRIPT, "--", title, body],
                     check=False,
                     capture_output=True,
                     timeout=10,
