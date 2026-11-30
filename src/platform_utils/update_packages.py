@@ -101,6 +101,9 @@ def detect_runtime_target(
         return RuntimeTarget("android", "arm64" if arm64 else "universal", install_channel)
     if platform_utils.IS_IOS:
         return RuntimeTarget("ios", "arm64", "sideload")
+    if platform_utils.IS_MACOS:
+        architecture = 'arm64' if platform.machine().lower() in {'arm64', 'aarch64'} else 'x64'
+        return RuntimeTarget('macos', architecture, 'disk-image')
     return RuntimeTarget("other", "unknown", "source")
 
 

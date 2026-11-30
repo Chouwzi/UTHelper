@@ -2,7 +2,7 @@ name: Build macOS app and DMG
 
 on:
   push:
-    branches: [feature/macos-app]
+    branches: [develop]
   pull_request:
     branches: [develop, main]
     paths:
@@ -10,18 +10,36 @@ on:
       - 'pyproject.toml'
       - 'src/**'
       - 'extensions/flet_uth_quiz/**'
+      - 'scripts/*macos*.py'
+      - 'tests/test_macos*.py'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_version:
+        type: string
+        default: ''
+      build_environment:
+        type: string
+        default: develop
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-macos-${{ github.ref }}
+  group: build-macos-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            architecture: arm64
+          - runner: macos-15-intel
+            architecture: x64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -42,13 +60,16 @@ jobs:
           SENTRY_DSN: ${{ vars.SENTRY_DSN }}
           POSTHOG_PROJECT_API_KEY: ${{ vars.POSTHOG_PROJECT_API_KEY }}
           POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
+          BUILD_ENVIRONMENT: ${{ inputs.build_environment || 'develop' }}
+          PACKAGE_ID: ${{ inputs.release_version || github.sha }}
         run: |
           set -euo pipefail
           VERSION=$(python scripts/release_metadata.py --pyproject pyproject.toml --print-version)
+          if [ "$PACKAGE_ID" != "$GITHUB_SHA" ] && [ "$PACKAGE_ID" != "$VERSION" ]; then exit 1; fi
           BUILD_NUMBER=$(python -c "from pathlib import Path; from scripts.release_metadata import read_project_version, release_build_number; print(release_build_number(read_project_version(Path('pyproject.toml'))))")
           python scripts/release_metadata.py --pyproject pyproject.toml --runtime-output src/assets/release-version
-          python scripts/generate_public_runtime_config.py --sentry-dsn "$SENTRY_DSN" --posthog-key "$POSTHOG_PROJECT_API_KEY" --posthog-host "$POSTHOG_HOST" --output src/assets/diagnostics-config.json --build-environment develop --package-format macos_app --distribution-channel macos --distribution-output src/assets/distribution-channel.json
-          flet build macos --build-version "$VERSION" --build-number "$BUILD_NUMBER" --yes --verbose
+          python scripts/generate_public_runtime_config.py --sentry-dsn "$SENTRY_DSN" --posthog-key "$POSTHOG_PROJECT_API_KEY" --posthog-host "$POSTHOG_HOST" --output src/assets/diagnostics-config.json --build-environment "$BUILD_ENVIRONMENT" --package-format macos_app --distribution-channel macos --distribution-output src/assets/distribution-channel.json
+          flet build macos --arch "${{ matrix.architecture }}" --build-version "$VERSION" --build-number "$BUILD_NUMBER" --yes --verbose
           find build/macos -type d -name '*.app' -prune -print | sort > "$RUNNER_TEMP/macos-apps.txt"
           test "$(wc -l < "$RUNNER_TEMP/macos-apps.txt" | tr -d ' ')" -eq 1
           APP=$(sed -n '1p' "$RUNNER_TEMP/macos-apps.txt")
@@ -58,24 +79,30 @@ jobs:
           mkdir -p "$STAGING"
           ditto "$APP" "$STAGING/UTHelper.app"
           ln -s /Applications "$STAGING/Applications"
-          hdiutil create -volname UTHelper -srcfolder "$STAGING" -format UDZO -ov "UTHelper-${GITHUB_SHA}-macos.dmg"
-          hdiutil verify "UTHelper-${GITHUB_SHA}-macos.dmg"
+          hdiutil create -volname UTHelper -srcfolder "$STAGING" -format UDZO -ov "UTHelper-${PACKAGE_ID}-macos-${{ matrix.architecture }}.dmg"
+          hdiutil verify "UTHelper-${PACKAGE_ID}-macos-${{ matrix.architecture }}.dmg"
       - name: Test macOS-related contracts
         run: |
-          python -m pytest tests/test_macos_support.py tests/test_macos_desktop.py tests/test_windows_notifier.py tests/test_distribution.py tests/test_notification_policy.py tests/test_calendar_week_view.py tests/test_release_hardening.py tests/test_sentry_distribution_channels.py -q
+          python -m pytest tests/test_macos_support.py tests/test_macos_desktop.py tests/test_macos_updates.py tests/test_windows_notifier.py tests/test_distribution.py tests/test_notification_policy.py tests/test_calendar_week_view.py tests/test_release_hardening.py tests/test_sentry_distribution_channels.py -q
       - name: Launch application installed from DMG
-        run: python scripts/smoke_macos_app.py "UTHelper-${GITHUB_SHA}-macos.dmg" --evidence "$RUNNER_TEMP/macos-smoke"
+        env:
+          PACKAGE_ID: ${{ inputs.release_version || github.sha }}
+        run: |
+          VERSION=$(python scripts/release_metadata.py --pyproject pyproject.toml --print-version)
+          python scripts/smoke_macos_app.py "UTHelper-${PACKAGE_ID}-macos-${{ matrix.architecture }}.dmg" --evidence "$RUNNER_TEMP/macos-smoke" --expected-version "$VERSION" --architecture "${{ matrix.architecture }}"
       - name: Upload macOS startup evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: macos-startup-${{ github.sha }}
+          name: macos-startup-${{ matrix.architecture }}-${{ github.sha }}
           path: ${{ runner.temp }}/macos-smoke
           if-no-files-found: ignore
       - name: Upload macOS DMG
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: macos-dmg-${{ github.sha }}
-          path: UTHelper-${{ github.sha }}-macos.dmg
+          name: macos-dmg-${{ matrix.architecture }}-${{ github.sha }}
+          path: |
+            UTHelper-${{ inputs.release_version || github.sha }}-macos-${{ matrix.architecture }}.dmg
+            UTHelper-${{ inputs.release_version || github.sha }}-macos-${{ matrix.architecture }}.dmg.verification.json
           retention-days: 30
           if-no-files-found: error

@@ -2141,6 +2141,10 @@ class AppController:
                 self._run_page_task,
                 self._current_update_release_version,
             )
+        elif target.platform == 'macos':
+            from platform_utils.macos_update import MacPackageLauncher, MacPackageVerifier
+            verifier = MacPackageVerifier()
+            launcher = MacPackageLauncher()
         else:
             verifier = DownloadedPackageVerifier()
             launcher = _UnavailablePackageLauncher()
@@ -8182,7 +8186,7 @@ class AppController:
             elif event.kind is UpdateEventKind.FAILED:
                 status_setter("Không thể kiểm tra cập nhật. Hãy kiểm tra mạng và thử lại.")
         self._safe_page_update()
-        if event.kind is UpdateEventKind.INSTALL_LAUNCHED and platform_utils.IS_WINDOWS:
+        if event.kind is UpdateEventKind.INSTALL_LAUNCHED and (platform_utils.IS_WINDOWS or platform_utils.IS_MACOS):
             # Close asyncio coordinators and Flet UI hosts on the event loop
             # BEFORE offloading blocking thread/socket teardown via to_thread.
             self._prepare_async_shutdown()
@@ -8199,6 +8203,9 @@ class AppController:
         if platform_utils.IS_WINDOWS:
             affirmative = "Cài đặt và thoát"
             content = "Ứng dụng sẽ đóng để cài bản cập nhật."
+        elif platform_utils.IS_MACOS:
+            affirmative = 'Mở bộ cài và thoát'
+            content = 'UTHelper sẽ đóng và mở DMG đã kiểm tra. Kéo UTHelper vào Applications để thay bản cũ.'
         elif platform_utils.IS_ANDROID and getattr(
             self, "_update_manual_download", False
         ):

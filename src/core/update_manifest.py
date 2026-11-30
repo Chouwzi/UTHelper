@@ -63,6 +63,7 @@ _ALLOWED_TARGETS = frozenset(
     }
 )
 _SCHEMA3_TARGETS = {
+    ('macos', 'dmg', 'disk-image'): ('mount_dmg', 'dmg-checksum'),
     ("ios", "ipa", "sideload"): (
         "manual_sideload",
         "unsigned-resign-required",
@@ -78,9 +79,10 @@ _SCHEMA3_TARGETS = {
     ),
 }
 _SCHEMA3_SIGNATURES = frozenset(
-    {"unsigned-resign-required", "apk-pinned", "self-signed-pinned"}
+    {"unsigned-resign-required", "apk-pinned", "self-signed-pinned", "dmg-checksum"}
 )
 _ALLOWED_STRATEGIES = {
+    'macos': frozenset({'mount_dmg'}),
     "windows": frozenset({"launch_msi", "launch_bootstrapper"}),
     "android": frozenset({"android_package_installer"}),
     "ios": frozenset({"app_store", "manual_sideload"}),
@@ -219,7 +221,7 @@ def _validated_package(raw: object, *, schema_version: int = 2) -> ReleasePackag
             raise ManifestError("signature kind does not match package target")
         raw_signer = raw.get("signer_identity")
         raw_fingerprint = raw.get("certificate_fingerprint")
-        if signature_kind == "unsigned-resign-required":
+        if signature_kind in {'unsigned-resign-required', 'dmg-checksum'}:
             if raw_signer != "" or raw_fingerprint != "":
                 raise ManifestError("unsigned package identity must be empty")
             signer_identity = ""

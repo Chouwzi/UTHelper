@@ -44,11 +44,11 @@ def test_macos_logs_share_settings_location_after_app_relocation(tmp_path):
     ) == expected
 
 
-def test_macos_distribution_disables_windows_updater(tmp_path):
+def test_macos_distribution_uses_own_update_channel(tmp_path):
     profile = resolve_distribution_channel(config_path=tmp_path / 'missing', is_windows=False,
                                            is_android=False, is_ios=False, is_macos=True)
     assert profile.channel is DistributionChannel.MACOS
-    assert not profile.supports_github_self_update
+    assert profile.supports_github_self_update
 
 
 def test_notification_values_are_arguments_not_applescript():

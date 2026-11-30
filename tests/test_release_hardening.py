@@ -686,20 +686,23 @@ def test_release_actions_are_full_sha_pinned_and_permissions_are_job_local():
     assert "actions/checkout@v4" not in workflow
     assert "softprops/action-gh-release" not in workflow
     assert "\npermissions:\n  contents: write" not in workflow
-    assert workflow.count("    permissions:\n") == 6
+    assert workflow.count("    permissions:\n") == 7
 
 
 def test_release_final_job_requires_all_builds_and_exact_inventory():
     workflow = _read(".github/workflows/release.yml")
     assert (
         "needs: [validate-release-source, build-signed-android, "
-        "build-unsigned-ios, build-signed-windows]"
+        "build-unsigned-ios, build-signed-windows, build-macos-desktop]"
     ) in workflow
     for asset in (
         "UTHelper-$VERSION.ipa",
         "UTHelper-$VERSION.apk",
         "UTHelper-Setup-$VERSION.exe",
         "UTHelper-$VERSION.msi",
+        'UTHelper-$VERSION-macos-arm64.dmg',
+        'UTHelper-$VERSION-macos-x64.dmg',
+        'release-manifest-macos.json',
         "release-manifest.json",
         "SHA256SUMS",
     ):

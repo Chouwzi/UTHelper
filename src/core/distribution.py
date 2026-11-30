@@ -147,7 +147,7 @@ def build_distribution_profile(
     if channel is DistributionChannel.MACOS:
         return DistributionProfile(
             channel=channel,
-            supports_github_self_update=False,
+            supports_github_self_update=True,
             store_display_name="macOS",
         )
     return DistributionProfile(

@@ -512,8 +512,17 @@ jobs:
           Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "uthelper-release.cer") -Force -ErrorAction SilentlyContinue
           Remove-Item -LiteralPath "src/assets/distribution-channel.json" -Force -ErrorAction SilentlyContinue
 
+  build-macos-desktop:
+    needs: [validate-release-source, validate-release-credentials]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-macos.yml
+    with:
+      release_version: ${{ needs['validate-release-source'].outputs.version }}
+      build_environment: release
+
   publish-exact-release:
-    needs: [validate-release-source, build-signed-android, build-unsigned-ios, build-signed-windows]
+    needs: [validate-release-source, build-signed-android, build-unsigned-ios, build-signed-windows, build-macos-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release
@@ -587,6 +596,21 @@ jobs:
           "${INVENTORY[@]}" --manifest release/release-manifest.json
           "${INVENTORY[@]}" --manifest release/release-manifest.json --write-checksums release/SHA256SUMS
           "${INVENTORY[@]}" --manifest release/release-manifest.json --checksums release/SHA256SUMS
+      - name: Download native-verified Mac release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        timeout-minutes: 5
+        with:
+          pattern: macos-dmg-*-${{ github.sha }}
+          merge-multiple: true
+          path: incoming/macos
+      - name: Verify and assemble Mac update inventory
+        timeout-minutes: 5
+        env:
+          VERSION: ${{ needs['validate-release-source'].outputs.version }}
+        run: |
+          set -euo pipefail
+          python scripts/generate_macos_release_manifest.py --directory incoming/macos --version "$VERSION" --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --repository "$GITHUB_REPOSITORY" --output release/release-manifest-macos.json
+          cp incoming/macos/*.dmg release/
       - name: Attest exact public inventory
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d
         timeout-minutes: 5
@@ -598,8 +622,11 @@ jobs:
             release/UTHelper-Setup-${{ needs['validate-release-source'].outputs.version }}.exe
             release/UTHelper-${{ needs['validate-release-source'].outputs.version }}.msi
             release/release-manifest.json
+            release/UTHelper-${{ needs['validate-release-source'].outputs.version }}-macos-arm64.dmg
+            release/UTHelper-${{ needs['validate-release-source'].outputs.version }}-macos-x64.dmg
+            release/release-manifest-macos.json
             release/SHA256SUMS
-      - name: Verify attestations and atomically publish seven assets
+      - name: Verify attestations and atomically publish ten assets
         timeout-minutes: 10
         shell: bash
         env:
@@ -615,6 +642,9 @@ jobs:
             "release/UTHelper-Setup-$VERSION.exe"
             "release/UTHelper-$VERSION.msi"
             "release/release-manifest.json"
+            "release/UTHelper-$VERSION-macos-arm64.dmg"
+            "release/UTHelper-$VERSION-macos-x64.dmg"
+            "release/release-manifest-macos.json"
             "release/SHA256SUMS"
           )
           for asset in "${ASSETS[@]}"; do
@@ -672,6 +702,9 @@ jobs:
             "release/UTHelper-Setup-$VERSION.exe" \
             "release/UTHelper-$VERSION.msi" \
             "release/release-manifest.json" \
+            "release/UTHelper-$VERSION-macos-arm64.dmg" \
+            "release/UTHelper-$VERSION-macos-x64.dmg" \
+            "release/release-manifest-macos.json" \
             "release/SHA256SUMS"
 
           gh api "repos/$GITHUB_REPOSITORY/releases/$CREATED_RELEASE_ID" > remote-release.json
@@ -689,13 +722,16 @@ jobs:
               f"UTHelper-{version}-arm64-v8a.apk",
               f"UTHelper-Setup-{version}.exe",
               f"UTHelper-{version}.msi",
+              f"UTHelper-{version}-macos-arm64.dmg",
+              f"UTHelper-{version}-macos-x64.dmg",
+              "release-manifest-macos.json",
               "release-manifest.json",
               "SHA256SUMS",
           }
           record = json.loads(Path("remote-release.json").read_text(encoding="utf-8"))
           assets = record.get("assets", [])
           names = {asset.get("name") for asset in assets}
-          if names != expected or len(assets) != 7:
+          if names != expected or len(assets) != 10:
               raise SystemExit(f"remote draft asset names mismatch: {sorted(names)}")
           lines = []
           for asset in sorted(assets, key=lambda item: item["name"]):

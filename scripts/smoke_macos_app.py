@@ -8,6 +8,8 @@ It does not use a mocked Flet Page or test-mode application entry point.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -24,6 +26,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("dmg", type=Path)
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument('--expected-version', required=True)
+    parser.add_argument('--architecture', choices=['arm64', 'x64'], required=True)
     args = parser.parse_args()
     args.evidence.mkdir(parents=True, exist_ok=True)
     log = Path.home() / "Library/Application Support/UTHelper/logs/app.log"
@@ -45,6 +49,10 @@ def main() -> None:
         info = plistlib.loads((installed / "Contents/Info.plist").read_bytes())
         executable = installed / "Contents/MacOS" / info["CFBundleExecutable"]
         assert executable.is_file(), "Missing application executable"
+        assert info['CFBundleIdentifier'] == 'io.github.chouwzi.uthelper'
+        assert info['CFBundleShortVersionString'] == args.expected_version
+        architectures = subprocess.check_output(['lipo', '-archs', str(executable)], text=True).split()
+        assert ('x86_64' if args.architecture == 'x64' else 'arm64') in architectures
         env = dict(os.environ)
         # Exercise the production startup, without inheriting host Python paths.
         for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UTH_TEST_MODE"):
@@ -77,7 +85,40 @@ def main() -> None:
                 registration = plistlib.loads(agent.read_bytes())
                 if registration['ProgramArguments'][0] != str(executable.resolve()):
                     raise RuntimeError('Autostart does not target the installed app')
+                for background in (True, False):
+                    secondary_env = dict(env)
+                    if background:
+                        secondary_env['UTHELPER_AUTOSTART'] = '1'
+                    else:
+                        secondary_env.pop('UTHELPER_AUTOSTART', None)
+                    duplicate = subprocess.run([str(executable)], env=secondary_env,
+                                               cwd=root, capture_output=True, timeout=20)
+                    if duplicate.returncode != 0 or process.poll() is not None:
+                        raise RuntimeError('Single-instance handoff did not preserve the primary app')
+                pending = Path.home() / 'Library/Application Support/UTHelper/instance.show'
+                handoff_deadline = time.monotonic() + 10
+                while pending.exists() and time.monotonic() < handoff_deadline:
+                    time.sleep(0.1)
+                if pending.exists():
+                    raise RuntimeError('The primary app did not receive the show-window handoff')
                 subprocess.run(["screencapture", "-x", str(args.evidence / "desktop.png")], check=True)
+                verification = {
+                    'schema_version': 1,
+                    'asset_name': args.dmg.name,
+                    'version': args.expected_version,
+                    'architecture': args.architecture,
+                    'bundle_id': info['CFBundleIdentifier'],
+                    'sha256': hashlib.sha256(args.dmg.read_bytes()).hexdigest(),
+                    'size': args.dmg.stat().st_size,
+                    'commit_sha': os.environ['GITHUB_SHA'],
+                    'workflow_run_id': os.environ['GITHUB_RUN_ID'],
+                    'checks': ['dmg_verify', 'bundle_id', 'version', 'architecture',
+                               'codesign_integrity', 'launch_services_startup',
+                               'menu_bar', 'notifications_backend', 'autostart_registration'],
+                }
+                args.dmg.with_suffix('.dmg.verification.json').write_text(
+                    json.dumps(verification, sort_keys=True) + '\n', encoding='utf-8',
+                )
                 print("Installed DMG app launched successfully and remained running.")
         finally:
             if log.exists():
