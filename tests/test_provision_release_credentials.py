@@ -22,7 +22,9 @@ def _run(*arguments: str) -> subprocess.CompletedProcess[str]:
         cwd=ROOT,
         capture_output=True,
         text=True,
-        timeout=15,
+        # The first PowerShell/.NET startup on a cold hosted runner can take
+        # longer than 15 seconds even for DryRun; keep a finite process bound.
+        timeout=60,
         check=False,
         stdin=subprocess.DEVNULL,
     )
