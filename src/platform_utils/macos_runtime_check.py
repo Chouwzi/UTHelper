@@ -178,6 +178,7 @@ async def verify_desktop_ui(controller):
         controller._courses_coordinator._open_entry_reader('CI synthetic.pdf', payload.getvalue(), 'pdf')
         page.update()
         reader = controller.courses_view._overlays[-1]
+        logger.info('macOS PDF check: backend=%s', getattr(reader._embedded_host, 'backend', 'unavailable'))
         await _wait_until(lambda: reader._viewer_ready_received or reader._webview_failed)
         if not reader._viewer_ready_received:
             raise RuntimeError('Native PDF viewer did not finish its ready handshake')

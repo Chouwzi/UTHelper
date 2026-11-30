@@ -31,7 +31,7 @@ def _make_live_mobile_page(platform: ft.PagePlatform = ft.PagePlatform.ANDROID) 
     return page
 
 
-@pytest.mark.parametrize("platform", [ft.PagePlatform.ANDROID, ft.PagePlatform.IOS])
+@pytest.mark.parametrize("platform", [ft.PagePlatform.ANDROID, ft.PagePlatform.IOS, ft.PagePlatform.MACOS])
 def test_mobile_live_page_uses_inappwebview_backend_and_bootstraps_cookies(
     platform: ft.PagePlatform,
     monkeypatch: pytest.MonkeyPatch,
