@@ -2333,7 +2333,8 @@ class AppController:
             self.page.window.minimizable   = True
             self.page.window.title_bar_hidden = True
             self.page.window.title_bar_buttons_hidden = True
-            self.page.window.icon          = "icon.ico"  # Icon của app, để ở thư mục assets
+            if _is_windows:
+                self.page.window.icon = "icon.ico"
             self.page.window.prevent_close = True
             self.page.window.on_event = self._on_window_event
         

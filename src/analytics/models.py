@@ -292,6 +292,7 @@ class DistributionChannelName(StrEnum):
     MSSTORE = "msstore"
     EXE_LTS = "exe_lts"
     IPA_LTS = "ipa_lts"
+    MACOS = "macos"
     SOURCE = "source"
 
 
@@ -304,6 +305,7 @@ class PackageFormatName(StrEnum):
     MSI = "msi"
     IPA = "ipa"
     IOS_APP = "ios_app"
+    MACOS_APP = "macos_app"
     SOURCE = "source"
 
 

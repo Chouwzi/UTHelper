@@ -26,7 +26,11 @@ def get_platform_notifier(tray_app=None) -> BaseNotifier:
     - Android → MobileNotifier (local notifications via flet_notifications)
     - Fallback → LogNotifier (log-only)
     """
-    from platform_utils import IS_WINDOWS, IS_MOBILE
+    from platform_utils import IS_WINDOWS, IS_MOBILE, IS_MACOS
+
+    if IS_MACOS:
+        from notifiers.macos import MacOSNotifier
+        return MacOSNotifier()
 
     if IS_WINDOWS:
         try:

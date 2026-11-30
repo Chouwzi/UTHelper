@@ -1,0 +1,72 @@
+name: Build macOS app and DMG
+
+on:
+  push:
+    branches: [feature/macos-app]
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - '.github/workflows/build-macos.yml'
+      - 'pyproject.toml'
+      - 'src/**'
+      - 'extensions/flet_uth_quiz/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install build tools
+        run: |
+          python -m pip install -e . pytest 'flet[cli]==0.86.5'
+          flet --version
+      - name: Build macOS application
+        env:
+          SENTRY_DSN: ${{ vars.SENTRY_DSN }}
+          POSTHOG_PROJECT_API_KEY: ${{ vars.POSTHOG_PROJECT_API_KEY }}
+          POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python scripts/release_metadata.py --pyproject pyproject.toml --print-version)
+          BUILD_NUMBER=$(python -c "from pathlib import Path; from scripts.release_metadata import read_project_version, release_build_number; print(release_build_number(read_project_version(Path('pyproject.toml'))))")
+          python scripts/release_metadata.py --pyproject pyproject.toml --runtime-output src/assets/release-version
+          python scripts/generate_public_runtime_config.py --sentry-dsn "$SENTRY_DSN" --posthog-key "$POSTHOG_PROJECT_API_KEY" --posthog-host "$POSTHOG_HOST" --output src/assets/diagnostics-config.json --build-environment develop --package-format macos_app --distribution-channel macos --distribution-output src/assets/distribution-channel.json
+          flet build macos --build-version "$VERSION" --build-number "$BUILD_NUMBER" --yes --verbose
+          find build/macos -type d -name '*.app' -prune -print | sort > "$RUNNER_TEMP/macos-apps.txt"
+          test "$(wc -l < "$RUNNER_TEMP/macos-apps.txt" | tr -d ' ')" -eq 1
+          APP=$(sed -n '1p' "$RUNNER_TEMP/macos-apps.txt")
+          test -f "$APP/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = 'io.github.chouwzi.uthelper'
+          STAGING="$RUNNER_TEMP/uthelper-macos-dmg"
+          mkdir -p "$STAGING"
+          ditto "$APP" "$STAGING/UTHelper.app"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create -volname UTHelper -srcfolder "$STAGING" -format UDZO -ov "UTHelper-${GITHUB_SHA}-macos.dmg"
+          hdiutil verify "UTHelper-${GITHUB_SHA}-macos.dmg"
+      - name: Test macOS-related contracts
+        run: |
+          python -m pytest tests/test_macos_support.py tests/test_distribution.py tests/test_notification_policy.py -q
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-dmg-${{ github.sha }}
+          path: UTHelper-${{ github.sha }}-macos.dmg
+          retention-days: 30
+          if-no-files-found: error
