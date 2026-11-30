@@ -128,14 +128,13 @@ async def verify_desktop_ui(controller):
             raise RuntimeError('Demo login did not persist through the native secret backend')
         logger.info('macOS UI check: demo login and refresh passed')
         phase = 'capture home'
-        await capture('home')
         page.window.width = 960
         page.window.height = 660
-        result = page.window.center()
-        if inspect.isawaitable(result):
-            await result
+        page.window.left = 32
+        page.window.top = 48
         page.update()
         await asyncio.sleep(0.3)
+        await capture('home')
 
         for destination, attribute in [('courses', 'courses_view'), ('calendar', 'calendar_view'),
                                        ('grades', 'grade_overview_view'), ('settings', 'settings_view')]:
@@ -226,6 +225,8 @@ async def verify_desktop_ui(controller):
 
         settings.MINIMIZE_TO_TRAY = True
         phase = 'window hide and restore'
+        if not controller._is_tray_available():
+            raise RuntimeError('Menu-bar owner was lost before window close')
         await controller._handle_window_close_request()
 
         async def hidden():
