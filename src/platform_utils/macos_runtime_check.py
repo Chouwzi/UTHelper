@@ -253,6 +253,10 @@ async def verify_desktop_ui(controller):
     persisted = await asyncio.to_thread(config.load_settings)
     if persisted.UTH_USERNAME or persisted.UTH_PASSWORD or controller.all_data:
         raise RuntimeError('Logout did not clear account data and native credentials')
+    from gui.components.activity_card import ActivityCard
+    if (any(isinstance(control, ActivityCard) for control in _walk(controller.cards_column))
+            or controller._reusable_cards or controller._sync_status.state != 'idle'):
+        raise RuntimeError('Logout left old activity cards on the dashboard')
     backends = [backend for backend in controller.notifier.notifiers
                 if getattr(backend, 'channel_name', '') == 'macos']
     if len(backends) != 1 or not backends[0].get_diagnostics()['scheduler_running']:

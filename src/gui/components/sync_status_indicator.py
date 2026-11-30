@@ -9,6 +9,7 @@ class SyncStatusIndicator:
     """Compact sync state that animates entirely on the Flet client."""
 
     _SEMANTIC_LABELS = {
+        "idle": "Chưa đăng nhập",
         "busy": "Đang cập nhật dữ liệu",
         "success": "Đã cập nhật dữ liệu",
         "error": "Lỗi cập nhật dữ liệu",
@@ -77,6 +78,8 @@ class SyncStatusIndicator:
             self.static_dot.bgcolor = C.SAFE
         elif state == "error":
             self.static_dot.bgcolor = C.CRITICAL
+        else:
+            self.static_dot.bgcolor = C.TEXT_SECONDARY
 
     def refresh_theme(self) -> None:
         self.text.color = C.TEXT_SECONDARY
@@ -92,3 +95,5 @@ class SyncStatusIndicator:
             self.static_dot.bgcolor = C.SAFE
         elif self.state == "error":
             self.static_dot.bgcolor = C.CRITICAL
+        elif self.state == "idle":
+            self.static_dot.bgcolor = C.TEXT_SECONDARY

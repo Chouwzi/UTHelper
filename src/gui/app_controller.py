@@ -1626,10 +1626,12 @@ class AppController:
                     pass
                 self._sync_quiz_immersive(False)
 
-            if hasattr(self, "cards_list") and getattr(
-                self.cards_list, "controls", None
-            ) is not None:
-                self.cards_list.controls = []
+            for list_name in ("cards_column", "cards_list"):
+                card_list = getattr(self, list_name, None)
+                if getattr(card_list, "controls", None) is not None:
+                    card_list.controls = []
+            self._reusable_cards = []
+            self._skeleton_visible = False
             for view_attr in ("grade_overview_view", "course_grades_view"):
                 view_obj = getattr(self, view_attr, None)
                 if view_obj is None:
@@ -1898,8 +1900,11 @@ class AppController:
             close_settings = getattr(self, "_close_settings", None)
             if callable(close_settings):
                 await close_settings()
+        self._set_sync_status("idle", "Chưa đăng nhập")
         update_footer = getattr(self, "_update_footer", None)
-        if callable(update_footer) and hasattr(self, "cards_list"):
+        if callable(update_footer) and (
+            hasattr(self, "cards_column") or hasattr(self, "cards_list")
+        ):
             try:
                 update_footer()
             except Exception:
