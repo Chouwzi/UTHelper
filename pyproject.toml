@@ -117,6 +117,9 @@ dependencies = [
 [tool.flet.macos.dev_packages]
 flet-uth-quiz = "extensions/flet_uth_quiz"
 
+[tool.flet.macos.info]
+NSAppTransportSecurity = { NSAllowsLocalNetworking = true }
+
 # ── Android-specific configuration ──
 [tool.flet.android]
 legacy_packaging = true

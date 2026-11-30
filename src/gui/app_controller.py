@@ -2487,9 +2487,11 @@ class AppController:
                     if isinstance(self.tray, TrayApp) or (
                         icon_obj is None and callable(notify_fn)
                     ):
-                        notify_fn(
+                        await asyncio.to_thread(notify_fn,
                             "UTHelper",
-                            "UTHelper đang chạy ở khay hệ thống.\nNhấp đúp để mở lại.",
+                            ("UTHelper đang chạy ở thanh menu.\nChọn Mở UTHelper để quay lại."
+                             if platform_utils.IS_MACOS else
+                             "UTHelper đang chạy ở khay hệ thống.\nNhấp đúp để mở lại."),
                         )
                     elif icon_obj is not None:
                         icon_obj.notify(

@@ -58,12 +58,13 @@ def main() -> None:
         for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UTH_TEST_MODE"):
             env.pop(key, None)
         env['UTHELPER_MACOS_NATIVE_CHECK'] = '1'
+        env['UTHELPER_MACOS_EVIDENCE_DIR'] = str(args.evidence.resolve())
         try:
             with (args.evidence / "launcher.log").open("wb") as output:
                 process = subprocess.Popen(["/usr/bin/open", "-n", "-W", str(installed)], cwd=root, env=env,
                                            stdout=output, stderr=subprocess.STDOUT,
                                            start_new_session=True)
-                deadline = time.monotonic() + 90
+                deadline = time.monotonic() + 240
                 while time.monotonic() < deadline:
                     if process.poll() is not None:
                         raise RuntimeError(f"Packaged app exited during startup: {process.returncode}")
@@ -74,13 +75,16 @@ def main() -> None:
                         break
                     time.sleep(0.5)
                 else:
-                    raise TimeoutError("Packaged app did not finish startup within 90 seconds")
+                    raise TimeoutError("Packaged app did not finish startup diagnostics within 240 seconds")
                 time.sleep(5)
                 if process.poll() is not None:
                     raise RuntimeError("Packaged app exited immediately after startup")
                 contents = log.read_text(encoding='utf-8', errors='replace')
+                if any(level in contents for level in ('[ERROR]', '[CRITICAL]')):
+                    raise RuntimeError('Unexpected errors were logged during the packaged desktop checks')
                 for marker in ('macOS menu bar ready', 'macOS native notification center initialized',
-                               'macOS packaged PDF, HTML parser and Keychain checks passed'):
+                               'macOS packaged PDF, HTML parser and Keychain checks passed',
+                               'macOS demo desktop workflow checks passed'):
                     if marker not in contents:
                         raise RuntimeError(f'Missing native desktop capability: {marker}')
                 agent = Path.home() / 'Library/LaunchAgents/io.github.chouwzi.uthelper.autostart.plist'
@@ -117,7 +121,9 @@ def main() -> None:
                     'checks': ['dmg_verify', 'bundle_id', 'version', 'architecture',
                                'codesign_integrity', 'launch_services_startup',
                                'menu_bar', 'notifications_backend', 'autostart_registration',
-                               'single_instance', 'native_pdf', 'keychain', 'native_html_parser'],
+                               'single_instance', 'native_pdf', 'keychain', 'native_html_parser',
+                               'demo_login', 'navigation', 'pdf_viewer', 'themes',
+                               'window_restore', 'demo_logout', 'autostart_toggle'],
                 }
                 args.dmg.with_suffix('.dmg.verification.json').write_text(
                     json.dumps(verification, sort_keys=True) + '\n', encoding='utf-8',

@@ -53,6 +53,13 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
+      - name: Select matching Xcode SDK on both architectures
+        run: |
+          set -euo pipefail
+          test -d /Applications/Xcode_26.2.app/Contents/Developer
+          sudo xcode-select --switch /Applications/Xcode_26.2.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
       - name: Install build tools
         run: |
           python -m pip install -e . pytest 'flet[cli]==0.86.5'

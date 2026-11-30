@@ -894,8 +894,9 @@ def main() -> int:
                 app_options["analytics_runtime"] = analytics_runtime
             active_controller = app_main(page, **app_options)
             if sys.platform == 'darwin' and os.environ.get('UTHELPER_MACOS_NATIVE_CHECK') == '1':
-                from platform_utils.macos_runtime_check import verify_native_dependencies
+                from platform_utils.macos_runtime_check import verify_native_dependencies, verify_desktop_ui
                 await asyncio.wait_for(asyncio.to_thread(verify_native_dependencies), timeout=20)
+                await asyncio.wait_for(verify_desktop_ui(active_controller), timeout=150)
             logger.info("App started successfully")
             
         except Exception as exc:
