@@ -11,10 +11,9 @@ from typing import List
 from models import Assignment
 from config import BASE_DIR, _USER_DATA_DIR
 from core.safe_file_io import SafeFileIO
-from core.time_utils import format_remaining_time
-from core.display_utils import get_type_display, get_urgency_display, urgency_str, clean_course_name
 from .base import BaseNotifier
 from .desktop_scheduler import DesktopReminderScheduler
+from .desktop_content import format_desktop_notification, format_class_schedule_notification
 
 logger = logging.getLogger(__name__)
 
@@ -231,62 +230,10 @@ class WindowsNotifier(DesktopReminderScheduler, BaseNotifier):
             logger.warning("Shortcut AUMID setup failed: %r", e)
 
     def notify(self, assignments: List[Assignment]):
-        """Gửi thông báo desktop sử dụng windows-toasts."""
         if not assignments:
             return True
-
-        # Thông báo đổi điểm: hiển thị điểm cũ -> mới thay vì định dạng deadline.
-        if all(getattr(a, "is_grade_alert", False) for a in assignments):
-            if len(assignments) == 1:
-                title = str(_get(assignments[0], "title", "📊 Điểm mới"))
-                msg = str(_get(assignments[0], "body", ""))
-            else:
-                title = f"📊 UTHelper · {len(assignments)} thay đổi điểm"
-                lines = [
-                    f"{_get(a, 'item_name', '')} ({_get(a, 'old_grade', '-')} → {_get(a, 'new_grade', '-')})"
-                    for a in assignments[:3]
-                ]
-                if len(assignments) > 3:
-                    lines.append(f"+{len(assignments) - 3} thay đổi khác")
-                msg = "\n".join(lines)
-            return self._show_toast(title, msg, None)
-
-        # Build concise, scannable notification text
-        if len(assignments) == 1:
-            a = assignments[0]
-            title_raw = _get(a, 'title', 'Bài tập mới')
-            course_raw = _get(a, 'course_name', '') or _get(a, 'course', '')
-            course = clean_course_name(course_raw) if course_raw else course_raw
-
-            # Type & urgency display
-            task_type = _get(a, 'type', '') or _get(a, 'event_type', '')
-            type_emoji, type_label = get_type_display(task_type)
-            urg_emoji, urg_label = get_urgency_display(_get(a, 'urgency', 'safe'))
-            remaining = format_remaining_time(_get(a, 'deadline', None))
-
-            title = f"{urg_emoji} {title_raw}"
-            msg = f"📚 {course} · {type_emoji} {type_label}\n⏰ {remaining}"
-        else:
-            # Count by urgency
-            critical = sum(1 for a in assignments if urgency_str(_get(a, 'urgency', 'safe')) == 'critical')
-            warning = sum(1 for a in assignments if urgency_str(_get(a, 'urgency', 'safe')) == 'warning')
-            other = len(assignments) - critical - warning
-
-            title = f"📋 UTHelper · {len(assignments)} hoạt động"
-
-            parts = []
-            if critical:
-                parts.append(f"🔴 {critical} khẩn cấp")
-            if warning:
-                parts.append(f"🟠 {warning} sắp hạn")
-            if other:
-                parts.append(f"🟢 {other} khác")
-            msg = " · ".join(parts)
-
-        launch_url = None
-        if len(assignments) == 1:
-            launch_url = str(_get(assignments[0], "url", "") or "")
-        return self._show_toast(title, msg, launch_url)
+        title, body, url = format_desktop_notification(assignments)
+        return self._show_toast(title, body, url)
 
     def _show_toast(self, title: str, msg: str, launch_url) -> bool:
         try:
@@ -316,28 +263,7 @@ class WindowsNotifier(DesktopReminderScheduler, BaseNotifier):
             return False
 
     def notify_class_schedule_reminder(self, value: dict) -> bool:
-        """Deliver an online or in-person class reminder as a Windows toast."""
-        subject = str(value.get("subject") or "Buổi học sắp bắt đầu").strip()
-        start_at = self._parse_iso(value.get("class_start_at"))
-        start_label = start_at.strftime("%H:%M") if start_at else "sắp tới"
-        delivery_mode = str(value.get("delivery_mode") or "").strip().casefold()
-        mode_label = "Trực tuyến" if delivery_mode == "online" else "Trực tiếp"
-        try:
-            lead_hours = int(value.get("lead_hours", 1))
-        except (TypeError, ValueError):
-            lead_hours = 1
-        details = [mode_label, f"Còn {lead_hours} giờ nữa", f"Bắt đầu lúc {start_label}"]
-        room = str(value.get("room") or "").strip()
-        campus = str(value.get("campus") or "").strip()
-        if room:
-            details.append(f"Phòng {room}")
-        if campus:
-            details.append(campus)
-        note = str(value.get("note") or "").strip()
-        if note:
-            details.append(note)
-        title = f"📚 Sắp đến giờ học: {subject}"
-        body = " · ".join(details)
+        title, body = format_class_schedule_notification(value)
 
         try:
             from windows_toasts import InteractableWindowsToaster, Toast
@@ -361,6 +287,7 @@ class WindowsNotifier(DesktopReminderScheduler, BaseNotifier):
                 except Exception:
                     logger.warning("Windows tray class reminder failed", exc_info=True)
             return False
+
 
     def _schedule_worker(self) -> None:
         pythoncom = None

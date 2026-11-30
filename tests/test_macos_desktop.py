@@ -2,12 +2,15 @@ import asyncio
 from datetime import datetime, timedelta
 from pathlib import Path
 import plistlib
+import pytest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from core.notification_types import ActivityNotification, ScheduledReminder
 from gui.macos_tray import MacTrayApp
 from notifiers.macos import MacOSNotifier
+from notifiers.windows import WindowsNotifier
+from notifiers.desktop_content import format_class_schedule_notification
 from platform_utils.autostart import AutostartState
 from platform_utils.macos_autostart import LABEL, MacAutostartBackend
 from platform_utils.macos_instance import MacInstanceBroker
@@ -199,3 +202,58 @@ def test_duplicate_request_before_ui_ready_is_not_lost(tmp_path, monkeypatch):
     opened.assert_called_once()
     assert not first.pending.exists()
     first.close()
+
+
+def test_activity_notification_content_matches_windows(tmp_path):
+    windows = WindowsNotifier.__new__(WindowsNotifier)
+    windows._show_toast = Mock(return_value=True)
+    mac = notifier(tmp_path)
+    assignments = [
+        {'title': 'Quiz', 'course_name': 'Course', 'event_type': 'quiz', 'urgency': 'critical'},
+        {'title': 'Assignment', 'course_name': 'Course', 'event_type': 'assign', 'urgency': 'warning'},
+    ]
+    assert windows.notify(assignments)
+    assert mac.notify(assignments)
+    assert mac._native.send.call_args.args[:2] == windows._show_toast.call_args.args[:2]
+    mac.close()
+
+
+def test_class_notification_keeps_mode_and_lead_time(tmp_path):
+    mac = notifier(tmp_path)
+    value = {'subject': 'Course', 'class_start_at': '2026-12-10T09:00:00',
+             'lead_hours': 2, 'delivery_mode': 'online', 'room': 'Room', 'note': 'Note'}
+    assert mac.notify_class_schedule_reminder(value)
+    assert mac._native.send.call_args.args[:2] == format_class_schedule_notification(value)
+    assert '2 giờ' in mac._native.send.call_args.args[1]
+    mac.close()
+
+
+def test_grade_notification_batch_matches_windows(tmp_path):
+    windows = WindowsNotifier.__new__(WindowsNotifier)
+    windows._show_toast = Mock(return_value=True)
+    mac = notifier(tmp_path)
+    changes = [SimpleNamespace(is_grade_alert=True, item_name='Quiz', old_grade='5', new_grade='8')
+               for _ in range(2)]
+    assert windows.notify(changes)
+    assert mac.notify(changes)
+    assert mac._native.send.call_args.args[:2] == windows._show_toast.call_args.args[:2]
+    mac.close()
+
+
+@pytest.mark.parametrize('readback', ['synthetic-check-value', 'wrong-value'])
+def test_packaged_dependency_check_always_deletes_synthetic_keychain_entry(monkeypatch, readback):
+    pytest.importorskip('pypdfium2')
+    pytest.importorskip('lxml')
+    keyring = pytest.importorskip('keyring')
+    write = Mock()
+    delete = Mock()
+    monkeypatch.setattr(keyring, 'set_password', write)
+    monkeypatch.setattr(keyring, 'get_password', lambda *_args: readback)
+    monkeypatch.setattr(keyring, 'delete_password', delete)
+    from platform_utils.macos_runtime_check import verify_native_dependencies
+    if readback == 'wrong-value':
+        with pytest.raises(RuntimeError, match='Keychain read-back'):
+            verify_native_dependencies()
+    else:
+        verify_native_dependencies()
+    assert delete.call_args.args == write.call_args.args[:2]

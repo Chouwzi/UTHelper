@@ -8,6 +8,7 @@ from collections.abc import Mapping
 
 from notifiers.base import BaseNotifier
 from notifiers.desktop_scheduler import DesktopReminderScheduler
+from notifiers.desktop_content import format_desktop_notification, format_class_schedule_notification
 
 logger = logging.getLogger(__name__)
 
@@ -58,46 +59,36 @@ class MacOSNotifier(DesktopReminderScheduler, BaseNotifier):
         self._start_schedule_worker()
 
     def notify_class_schedule_reminder(self, value):
-        subject = str(value.get('subject') or 'Buổi học sắp bắt đầu')
-        start = self._parse_iso(value.get('class_start_at'))
-        body = ' · '.join(str(item) for item in (
-            start.strftime('%H:%M') if start else '', value.get('room', ''),
-            value.get('campus', ''), value.get('note', ''),
-        ) if item)
-        return self.notify([{'title': subject, 'body': body}])
+        title, body = format_class_schedule_notification(value)
+        return self.notify([{'title': title, 'body': body}])
 
     def notify(self, assignments) -> bool:
-        success = True
-        for item in assignments:
+        assignments = list(assignments)
+        if not assignments:
+            return True
+        if len(assignments) == 1 and _field(assignments[0], 'body'):
+            item = assignments[0]
             title = _field(item, "title") or "UTHelper"
-            body = _field(item, "body") or _field(item, "course_name") or _field(item, "course")
-            remaining = _field(item, "remaining")
-            if remaining and not _field(item, "body"):
-                body = f"{body} · Còn {remaining}" if body else f"Còn {remaining}"
-            if self._native is not None:
-                try:
-                    delivered = self._native.send(title, body, _field(item, 'url')) is True
-                    self.last_error = '' if delivered else 'Notification permission or delivery unavailable'
-                    success = delivered and success
-                except Exception:
-                    self.last_error = 'Native notification delivery failed'
-                    logger.warning(self.last_error, exc_info=True)
-                    success = False
-                continue
-            if self._native_failed:
-                success = False
-                continue
+            body, url = _field(item, 'body'), _field(item, 'url')
+        else:
+            title, body, url = format_desktop_notification(assignments)
+        if self._native is not None:
             try:
-                result = subprocess.run(
-                    ["/usr/bin/osascript", "-e", _NOTIFICATION_SCRIPT, "--", title, body],
-                    check=False,
-                    capture_output=True,
-                    timeout=10,
-                )
-                if result.returncode:
-                    logger.warning("macOS notification command failed: %s", result.returncode)
-                    success = False
-            except (OSError, subprocess.TimeoutExpired):
-                logger.warning("Cannot send macOS notification", exc_info=True)
-                success = False
-        return success
+                delivered = self._native.send(title, body, str(url or '')) is True
+                self.last_error = '' if delivered else 'Notification permission or delivery unavailable'
+                return delivered
+            except Exception:
+                self.last_error = 'Native notification delivery failed'
+                logger.warning(self.last_error, exc_info=True)
+                return False
+        if self._native_failed:
+            return False
+        try:
+            result = subprocess.run(
+                ["/usr/bin/osascript", "-e", _NOTIFICATION_SCRIPT, "--", title, body],
+                check=False, capture_output=True, timeout=10,
+            )
+            return result.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            logger.warning('Cannot send macOS notification', exc_info=True)
+            return False
