@@ -12,7 +12,8 @@ import urllib.parse
 
 CHECKS = frozenset({'dmg_verify', 'bundle_id', 'version', 'architecture',
                     'codesign_integrity', 'launch_services_startup', 'menu_bar',
-                    'notifications_backend', 'autostart_registration'})
+                    'notifications_backend', 'autostart_registration', 'single_instance',
+                    'native_pdf', 'keychain', 'native_html_parser'})
 FIELDS = frozenset({'schema_version', 'asset_name', 'version', 'architecture',
                     'bundle_id', 'sha256', 'size', 'commit_sha', 'workflow_run_id', 'checks'})
 

@@ -57,6 +57,7 @@ def main() -> None:
         # Exercise the production startup, without inheriting host Python paths.
         for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UTH_TEST_MODE"):
             env.pop(key, None)
+        env['UTHELPER_MACOS_NATIVE_CHECK'] = '1'
         try:
             with (args.evidence / "launcher.log").open("wb") as output:
                 process = subprocess.Popen(["/usr/bin/open", "-n", "-W", str(installed)], cwd=root, env=env,
@@ -78,7 +79,8 @@ def main() -> None:
                 if process.poll() is not None:
                     raise RuntimeError("Packaged app exited immediately after startup")
                 contents = log.read_text(encoding='utf-8', errors='replace')
-                for marker in ('macOS menu bar ready', 'macOS native notification center initialized'):
+                for marker in ('macOS menu bar ready', 'macOS native notification center initialized',
+                               'macOS packaged PDF, HTML parser and Keychain checks passed'):
                     if marker not in contents:
                         raise RuntimeError(f'Missing native desktop capability: {marker}')
                 agent = Path.home() / 'Library/LaunchAgents/io.github.chouwzi.uthelper.autostart.plist'
@@ -114,7 +116,8 @@ def main() -> None:
                     'workflow_run_id': os.environ['GITHUB_RUN_ID'],
                     'checks': ['dmg_verify', 'bundle_id', 'version', 'architecture',
                                'codesign_integrity', 'launch_services_startup',
-                               'menu_bar', 'notifications_backend', 'autostart_registration'],
+                               'menu_bar', 'notifications_backend', 'autostart_registration',
+                               'single_instance', 'native_pdf', 'keychain', 'native_html_parser'],
                 }
                 args.dmg.with_suffix('.dmg.verification.json').write_text(
                     json.dumps(verification, sort_keys=True) + '\n', encoding='utf-8',
