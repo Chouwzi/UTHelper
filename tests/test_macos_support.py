@@ -7,6 +7,29 @@ from core.distribution import DistributionChannel, resolve_distribution_channel
 from notifiers.macos import MacOSNotifier, _NOTIFICATION_SCRIPT
 
 
+def test_macos_quiz_uses_native_player_and_web_still_falls_back(monkeypatch):
+    from types import SimpleNamespace
+    import platform_utils
+    from gui.components.quiz_player_view import _native_runtime_supported
+
+    for name in ('IS_WINDOWS', 'IS_ANDROID', 'IS_IOS'):
+        monkeypatch.setattr(platform_utils, name, False)
+    monkeypatch.setattr(platform_utils, 'IS_MACOS', True)
+    monkeypatch.setattr('platform_utils.quiz_client_bootstrap._source_quiz_client_ready', None)
+    assert _native_runtime_supported(SimpleNamespace(web=False))
+    assert not _native_runtime_supported(SimpleNamespace(web=True))
+
+
+def test_macos_logs_share_settings_location_after_app_relocation(tmp_path):
+    import src.main as application
+
+    expected = tmp_path / 'Library/Application Support/UTHelper'
+    assert application._resolve_appdata_dir(
+        platform_name='darwin', home_dir=tmp_path,
+        environ={'FLET_APP_STORAGE_DATA': '/temporary/build/path'},
+    ) == expected
+
+
 def test_macos_distribution_disables_windows_updater(tmp_path):
     profile = resolve_distribution_channel(config_path=tmp_path / 'missing', is_windows=False,
                                            is_android=False, is_ios=False, is_macos=True)

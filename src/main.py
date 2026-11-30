@@ -196,6 +196,10 @@ def _resolve_appdata_dir(
 ) -> Path:
     resolved_platform = sys.platform if platform_name is None else platform_name
     resolved_home = Path.home() if home_dir is None else home_dir
+    if resolved_platform == "darwin":
+        # Match config.get_data_dir(): logs and persistent settings must use
+        # the same application-owned location after relocating the .app.
+        return resolved_home / "Library" / "Application Support" / "UTHelper"
     if environ is None:
         if resolved_platform == "win32":
             return Path(os.getenv("APPDATA") or resolved_home) / "UTHelper"

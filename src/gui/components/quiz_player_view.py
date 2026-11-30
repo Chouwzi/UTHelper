@@ -36,6 +36,7 @@ def _native_runtime_supported(page=None) -> bool:
         return False
     return bool(
         platform_utils.IS_WINDOWS
+        or platform_utils.IS_MACOS
         or platform_utils.IS_ANDROID
         or platform_utils.IS_IOS
     )
