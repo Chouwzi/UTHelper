@@ -622,7 +622,7 @@ class AppController:
         # platform from finishing the activity.
         if platform_utils.IS_MOBILE:
             self._configure_mobile_back_navigation()
-        if platform_utils.IS_WINDOWS:
+        if platform_utils.IS_WINDOWS or platform_utils.IS_MACOS:
             self._safe_run_task(self._apply_initial_windows_autostart_default)
         needs_initial_sync = self._needs_initial_data_sync(has_cached_snapshot)
         self._safe_run_task(self._countdown_loop_async)
@@ -1925,7 +1925,7 @@ class AppController:
         if os.environ.get("UTH_TEST_MODE") == "1":
             return
         try:
-            if not has_package_identity():
+            if not platform_utils.IS_MACOS and not has_package_identity():
                 exe = get_current_process_executable()
                 if PureWindowsPath(str(exe)).stem.casefold() in {"python", "pythonw"}:
                     return
@@ -2351,8 +2351,11 @@ class AppController:
         # Khay hệ thống & Thông báo (tự động nhận biết nền tảng)
         tray_ready = False
         notification_manager_cls = _resolve_lazy_attr("NotificationManager")
-        if _is_windows:
-            from gui.tray import TrayApp
+        if _is_windows or platform_utils.IS_MACOS:
+            if platform_utils.IS_MACOS:
+                from gui.macos_tray import MacTrayApp as TrayApp
+            else:
+                from gui.tray import TrayApp
             self.tray = TrayApp(
                 self.page, on_show=self.window_activator.request_show
             )
@@ -7877,10 +7880,13 @@ class AppController:
         dummy = self._test_notification_base(mock_type)
 
         def _send():
-            from notifiers.windows import WindowsNotifier
+            from platform_utils.notifications import get_platform_notifier
 
-            notifier = WindowsNotifier()
+            notifier = get_platform_notifier()
             try:
+                setup = getattr(notifier, 'setup', None)
+                if platform_utils.IS_MACOS and callable(setup):
+                    setup(self.page)
                 notifier.notify([dummy])
             finally:
                 close_fn = getattr(notifier, "close", None)

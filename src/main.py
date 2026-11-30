@@ -607,7 +607,7 @@ def main() -> int:
             development=development,
             test_mode=_TEST_MODE,
         )
-    autostart_launch = desktop_windows and is_autostart_launch()
+    autostart_launch = (desktop_windows or (sys.platform == 'darwin' and not web_mode)) and is_autostart_launch()
     if desktop_windows:
         result = bootstrap_windows_instance(
             autostart_launch=autostart_launch,

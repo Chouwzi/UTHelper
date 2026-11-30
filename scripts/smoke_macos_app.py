@@ -69,6 +69,14 @@ def main() -> None:
                 time.sleep(5)
                 if process.poll() is not None:
                     raise RuntimeError("Packaged app exited immediately after startup")
+                contents = log.read_text(encoding='utf-8', errors='replace')
+                for marker in ('macOS menu bar ready', 'macOS native notification center initialized'):
+                    if marker not in contents:
+                        raise RuntimeError(f'Missing native desktop capability: {marker}')
+                agent = Path.home() / 'Library/LaunchAgents/io.github.chouwzi.uthelper.autostart.plist'
+                registration = plistlib.loads(agent.read_bytes())
+                if registration['ProgramArguments'][0] != str(executable.resolve()):
+                    raise RuntimeError('Autostart does not target the installed app')
                 subprocess.run(["screencapture", "-x", str(args.evidence / "desktop.png")], check=True)
                 print("Installed DMG app launched successfully and remained running.")
         finally:

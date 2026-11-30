@@ -73,13 +73,13 @@ def init_system_controls(view):
     view._sw_start_with_windows = ft.Switch(
         value=settings.START_WITH_WINDOWS, active_color=C.ACCENT,
         label_text_style=ft.TextStyle(color=C.TEXT_PRIMARY, size=13),
-        label="Khởi động cùng Windows",
+        label="Khởi động cùng macOS" if _pu.IS_MACOS else "Khởi động cùng Windows",
         on_change=view._on_autostart_toggle,
     )
     view._sw_start_minimized = ft.Switch(
         value=settings.START_MINIMIZED, active_color=C.ACCENT,
         label_text_style=ft.TextStyle(color=C.TEXT_PRIMARY, size=13),
-        label="Ẩn xuống khay khi khởi động",
+        label="Ẩn vào thanh menu khi khởi động" if _pu.IS_MACOS else "Ẩn xuống khay khi khởi động",
         disabled=not settings.START_WITH_WINDOWS,
         on_change=lambda e: getattr(view, "_on_form_field_change", lambda: None)(),
     )
@@ -97,7 +97,7 @@ def init_system_controls(view):
     view._sw_minimize_to_tray = ft.Switch(
         value=settings.MINIMIZE_TO_TRAY, active_color=C.ACCENT,
         label_text_style=ft.TextStyle(color=C.TEXT_PRIMARY, size=13),
-        label="Thu nhỏ vào khay hệ thống",
+        label="Tiếp tục chạy ở thanh menu khi đóng cửa sổ" if _pu.IS_MACOS else "Thu nhỏ vào khay hệ thống",
         on_change=lambda e: getattr(view, "_on_form_field_change", lambda: None)(),
     )
     

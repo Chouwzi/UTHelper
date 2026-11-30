@@ -333,11 +333,14 @@ class StartupTaskAutostartBackend:
 class UnavailableAutostartBackend:
     backend = "unavailable"
 
+    def __init__(self, message=None):
+        self.message = message or 'Khởi động cùng Windows chỉ khả dụng trên Windows.'
+
     async def get_status(self) -> AutostartStatus:
         return AutostartStatus(
             self.backend,
             AutostartState.UNAVAILABLE,
-            "Khởi động cùng Windows chỉ khả dụng trên Windows.",
+            self.message,
         )
 
     async def set_enabled(self, enabled: bool) -> AutostartStatus:
@@ -367,6 +370,15 @@ def create_autostart_service(
     *, platform_name: str | None = None
 ) -> AutostartServiceProtocol:
     platform_name = platform_name or sys.platform
+    if platform_name == 'darwin':
+        from platform_utils.macos_autostart import MacAutostartBackend
+        try:
+            service = MacAutostartBackend()
+            if service.bundle_path is not None:
+                return service
+        except ImportError:
+            pass
+        return UnavailableAutostartBackend('Hãy cài UTHelper.app để dùng khởi động cùng macOS.')
     if platform_name != "win32":
         return UnavailableAutostartBackend()
     if has_package_identity():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -17,6 +18,8 @@ def is_autostart_launch(
 ) -> bool:
     """Recognize the packaged alias or the source-only development flag."""
     arguments = tuple(sys.argv if argv is None else argv)
+    if sys.platform == 'darwin' and os.environ.get('UTHELPER_AUTOSTART') == '1':
+        return True
     if "--autostart" in arguments[1:]:
         return True
     process_image = Path(executable or get_current_process_executable())
