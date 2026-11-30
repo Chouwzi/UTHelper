@@ -7,6 +7,17 @@ from core.distribution import DistributionChannel, resolve_distribution_channel
 from notifiers.macos import MacOSNotifier, _NOTIFICATION_SCRIPT
 
 
+def test_macos_packages_pdf_renderer_and_native_quiz():
+    from pathlib import Path
+    import tomllib
+
+    metadata = tomllib.loads((Path(__file__).resolve().parents[1] / 'pyproject.toml').read_text(encoding='utf-8'))
+    dependencies = metadata['tool']['flet']['macos']['dependencies']
+    assert any(item.startswith('pypdfium2>=') for item in dependencies)
+    assert any(item.startswith('keyring>=') for item in dependencies)
+    assert any(item.startswith('flet-uth-quiz==') for item in dependencies)
+
+
 def test_macos_quiz_uses_native_player_and_web_still_falls_back(monkeypatch):
     from types import SimpleNamespace
     import platform_utils
