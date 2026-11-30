@@ -10,6 +10,7 @@ from gui.macos_tray import MacTrayApp
 from notifiers.macos import MacOSNotifier
 from platform_utils.autostart import AutostartState
 from platform_utils.macos_autostart import LABEL, MacAutostartBackend
+from platform_utils.macos_instance import MacInstanceBroker
 
 
 def reminder(notification_id=42):
@@ -160,3 +161,41 @@ def test_autostart_rejects_executable_escape(tmp_path):
     backend = MacAutostartBackend(bundle_path=app, agents_dir=tmp_path / 'agents', uid=501)
     assert asyncio.run(backend.set_enabled(True)).state is AutostartState.ERROR
     assert not backend.path.exists()
+
+
+def test_instance_lock_survives_duplicate_and_releases_from_shutdown_thread(tmp_path):
+    import threading
+    first, second = MacInstanceBroker(tmp_path), MacInstanceBroker(tmp_path)
+    assert first.acquire()
+    assert not second.acquire()
+    thread = threading.Thread(target=first.close)
+    thread.start()
+    thread.join(timeout=2)
+    assert second.acquire()
+    second.close()
+
+
+def test_duplicate_request_before_ui_ready_is_not_lost(tmp_path, monkeypatch):
+    monkeypatch.setattr('platform_utils.macos_native.notify_existing_instance', Mock())
+    opened = Mock()
+
+    class Observer:
+        def __init__(self, callback, pending):
+            self.callback, self.pending = callback, pending
+
+        def start(self):
+            if self.pending.exists():
+                self.callback()
+
+        def close(self):
+            pass
+
+    first = MacInstanceBroker(tmp_path, adapter_factory=Observer)
+    second = MacInstanceBroker(tmp_path)
+    assert first.acquire()
+    assert not second.acquire()
+    second.request_existing_show()
+    first.bind_show_handler(opened)
+    opened.assert_called_once()
+    assert not first.pending.exists()
+    first.close()

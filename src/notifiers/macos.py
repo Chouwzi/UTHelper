@@ -47,8 +47,8 @@ class MacOSNotifier(DesktopReminderScheduler, BaseNotifier):
     def setup(self, page=None):
         try:
             if self._native is None:
-                from platform_utils.macos_native import MacNotificationCenter
-                self._native = MacNotificationCenter()
+                from platform_utils.macos_native import get_notification_center
+                self._native = get_notification_center()
             self._native.request_permission()
         except Exception:
             self._native_failed = True

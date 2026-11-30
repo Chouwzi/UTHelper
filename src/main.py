@@ -456,6 +456,12 @@ def _exit_main_process(exit_code: int) -> None:
     if _is_embedded_windows_runner():
         _terminate_embedded_windows_process(exit_code)
         return
+    if (sys.platform == 'darwin' and not _TEST_MODE
+            and not _is_source_checkout(Path(__file__))):
+        # Ending embedded Python alone leaves the Cocoa host running. This is
+        # especially visible for a rejected second instance with a blank host.
+        logging.shutdown()
+        os._exit(int(exit_code))
     raise SystemExit(exit_code)
 
 
@@ -614,6 +620,11 @@ def main() -> int:
             release_channel=_resolve_windows_release_channel(development=development),
             development=development,
         )
+        if result.exit_code is not None:
+            return result.exit_code
+    elif sys.platform == 'darwin' and not web_mode and not development and not _TEST_MODE:
+        from platform_utils.macos_instance import bootstrap_macos_instance
+        result = bootstrap_macos_instance(_APPDATA_DIR, autostart_launch=autostart_launch)
         if result.exit_code is not None:
             return result.exit_code
 

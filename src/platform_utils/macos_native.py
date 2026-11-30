@@ -2,6 +2,7 @@
 from functools import lru_cache
 import logging
 import threading
+import os
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
@@ -14,6 +15,59 @@ def _on_main(callback):
         callback()
     else:
         callAfter(callback)
+
+
+_SHOW_NOTIFICATION = 'io.github.chouwzi.uthelper.show'
+
+
+def notify_existing_instance():
+    from Foundation import NSDistributedNotificationCenter
+    NSDistributedNotificationCenter.defaultCenter().postNotificationName_object_userInfo_deliverImmediately_(
+        _SHOW_NOTIFICATION, str(os.getuid()), None, True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _show_observer_class():
+    from Foundation import NSObject
+
+    class UTHelperShowObserver(NSObject):
+        def show_(self, notification):
+            self.callback()
+
+    return UTHelperShowObserver
+
+
+class MacShowObserver:
+    def __init__(self, callback, pending):
+        self.callback = callback
+        self.pending = pending
+        self.target = None
+        self.closed = False
+
+    def start(self):
+        def install():
+            if self.closed:
+                return
+            from Foundation import NSDistributedNotificationCenter
+            self.target = _show_observer_class().alloc().init()
+            self.target.callback = self.callback
+            NSDistributedNotificationCenter.defaultCenter().addObserver_selector_name_object_(
+                self.target, 'show:', _SHOW_NOTIFICATION, str(os.getuid()),
+            )
+            if self.pending.exists():
+                self.callback()
+        _on_main(install)
+
+    def close(self):
+        self.closed = True
+
+        def remove():
+            from Foundation import NSDistributedNotificationCenter
+            if self.target is not None:
+                NSDistributedNotificationCenter.defaultCenter().removeObserver_(self.target)
+                self.target = None
+        _on_main(remove)
 
 
 @lru_cache(maxsize=1)
@@ -89,6 +143,13 @@ class MacNotificationCenter:
 
         self.center.addNotificationRequest_withCompletionHandler_(request, completed)
         return done.wait(3) and bool(errors) and errors[0] is None
+
+
+@lru_cache(maxsize=1)
+def get_notification_center():
+    # UNUserNotificationCenter has one weak delegate. Keep one strong adapter
+    # for the lifetime of the app, including Settings' test-notification button.
+    return MacNotificationCenter()
 
 
 @lru_cache(maxsize=1)

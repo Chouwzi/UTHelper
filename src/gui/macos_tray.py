@@ -71,8 +71,8 @@ class MacTrayApp:
         return done.wait(min(max(float(timeout_seconds), 0), 1.0))
 
     def notify(self, title, message):
-        from platform_utils.macos_native import MacNotificationCenter
+        from platform_utils.macos_native import get_notification_center
         try:
-            return MacNotificationCenter().send(title, message)
+            return get_notification_center().send(title, message)
         except Exception:
             return False
