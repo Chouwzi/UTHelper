@@ -208,12 +208,26 @@ class DesktopReminderScheduler:
         self._receipt_path = directory / f"{self._scheduler_channel}_notification_receipts.json"
         self._class_receipt_path = directory / f"{self._scheduler_channel}_class_schedule_receipts.json"
         self._schedule_condition = threading.Condition(threading.RLock())
-        self._schedule_state = SafeFileIO.read_json_safe(
+        cached = SafeFileIO.read_json_safe(
             self._schedule_state_path, dict
         )
+        # Validate nested records as well as the JSON root: a damaged entry
+        # must not break cancellation or stop all other account reminders.
+        self._schedule_state = {
+            key: value for key, value in cached.items()
+            if isinstance(value, dict) and self._parse_iso(value.get('scheduled_at')) is not None
+        }
         self._scheduler_stopping = False
         self._scheduler_thread = None
         self._scheduler_enabled = True
+        if len(self._schedule_state) != len(cached):
+            try:
+                self._save_schedule_state_locked()
+            except OSError:
+                # Keep the valid in-memory records even if a read-only/full
+                # disk prevents cache repair. Initialization must still finish.
+                self.last_schedule_error = 'Cannot persist repaired reminder cache'
+                logger.warning(self.last_schedule_error)
 
     def _start_schedule_worker(self) -> None:
         self._ensure_schedule_runtime()
@@ -254,9 +268,8 @@ class DesktopReminderScheduler:
         invalid: list[str] = []
         for key, value in self._schedule_state.items():
             raw_due = value.get("retry_at") or value.get("scheduled_at")
-            try:
-                due_at = datetime.fromisoformat(str(raw_due))
-            except (TypeError, ValueError):
+            due_at = self._parse_iso(raw_due)
+            if due_at is None:
                 invalid.append(key)
                 continue
             if next_item is None or due_at < next_item[2]:
@@ -379,6 +392,11 @@ class DesktopReminderScheduler:
     @staticmethod
     def _parse_iso(value) -> datetime | None:
         try:
-            return datetime.fromisoformat(str(value)) if value else None
-        except (TypeError, ValueError):
+            parsed = datetime.fromisoformat(str(value)) if value else None
+            # The worker compares against datetime.now(). Preserve the instant
+            # when older/imported records carry an explicit UTC offset.
+            if parsed is not None and parsed.tzinfo is not None:
+                parsed = parsed.astimezone().replace(tzinfo=None)
+            return parsed
+        except (TypeError, ValueError, OverflowError, OSError):
             return None

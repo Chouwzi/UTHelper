@@ -234,11 +234,20 @@ async def verify_desktop_ui(controller):
 
         await _wait_until(hidden, timeout=10)
         await capture('background')
-        controller.tray.show_app()
 
         async def visible():
             return await asyncio.to_thread(_native_window_visible)
 
+        # The host reopens the installed .app through LaunchServices after the
+        # background capture. This is distinct from menu-bar or broker restore.
+        phase = 'Finder/Dock reopen'
+        await _wait_until(visible, timeout=10)
+        await capture('dock-restored')
+        logger.info('macOS UI check: Finder/Dock reopen passed')
+        await controller._handle_window_close_request()
+        await _wait_until(hidden, timeout=10)
+        phase = 'menu-bar restore'
+        controller.tray.show_app()
         await _wait_until(visible, timeout=10)
         await capture('restored')
         settings.MINIMIZE_TO_TRAY = original_minimize

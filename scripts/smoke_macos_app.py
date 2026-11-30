@@ -21,10 +21,11 @@ import time
 
 
 SCREENS = frozenset({'home', 'courses', 'calendar', 'grades', 'settings',
-                     'dark-theme', 'pdf-viewer', 'pdf-dark', 'quiz-ready', 'background', 'restored', 'logged-out'})
+                     'dark-theme', 'pdf-viewer', 'pdf-dark', 'quiz-ready', 'background',
+                     'dock-restored', 'restored', 'logged-out'})
 
 
-def capture_requested_screen(directory, captured):
+def capture_requested_screen(directory, captured, after_capture=None):
     request = directory / 'screen-request.json'
     try:
         payload = json.loads(request.read_text(encoding='utf-8'))
@@ -37,6 +38,8 @@ def capture_requested_screen(directory, captured):
     if name in captured:
         return
     subprocess.run(['/usr/sbin/screencapture', '-x', str(directory / f'{name}.png')], check=True, timeout=10)
+    if after_capture is not None:
+        after_capture(name)
     captured.add(name)
     ack = directory / 'screen-ack.json'
     temporary = ack.with_suffix('.tmp')
@@ -78,6 +81,13 @@ def main() -> None:
         assert info['CFBundleShortVersionString'] == args.expected_version
         architectures = subprocess.check_output(['lipo', '-archs', str(executable)], text=True).split()
         assert ('x86_64' if args.architecture == 'x64' else 'arm64') in architectures
+
+        def reopen_hidden_app(name):
+            if name == 'background':
+                # No -n: exercise the normal Finder/Dock reopen AppleEvent,
+                # rather than the separate duplicate-process broker path.
+                subprocess.run(['/usr/bin/open', str(installed)], check=True, timeout=10)
+
         env = dict(os.environ)
         # Exercise the production startup, without inheriting host Python paths.
         for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UTH_TEST_MODE"):
@@ -91,7 +101,7 @@ def main() -> None:
                                            start_new_session=True)
                 deadline = time.monotonic() + 240
                 while time.monotonic() < deadline:
-                    capture_requested_screen(args.evidence, captured)
+                    capture_requested_screen(args.evidence, captured, reopen_hidden_app)
                     if process.poll() is not None:
                         raise RuntimeError(f"Packaged app exited during startup: {process.returncode}")
                     contents = log.read_bytes()[offset:].decode("utf-8", errors="replace") if log.exists() else ""
@@ -110,6 +120,7 @@ def main() -> None:
                     raise RuntimeError('Unexpected errors were logged during the packaged desktop checks')
                 for marker in ('macOS menu bar ready', 'macOS native notification center initialized',
                                'macOS packaged PDF, HTML parser and Keychain checks passed',
+                               'macOS UI check: Finder/Dock reopen passed',
                                'macOS demo desktop workflow checks passed'):
                     if marker not in contents:
                         raise RuntimeError(f'Missing native desktop capability: {marker}')
@@ -149,7 +160,7 @@ def main() -> None:
                                'menu_bar', 'notifications_backend', 'autostart_registration',
                                'single_instance', 'native_pdf', 'keychain', 'native_html_parser',
                                'demo_login', 'navigation', 'pdf_viewer', 'native_quiz', 'themes',
-                               'window_restore', 'demo_logout', 'autostart_toggle'],
+                               'window_restore', 'dock_reopen', 'demo_logout', 'autostart_toggle'],
                 }
                 args.dmg.with_suffix('.dmg.verification.json').write_text(
                     json.dumps(verification, sort_keys=True) + '\n', encoding='utf-8',

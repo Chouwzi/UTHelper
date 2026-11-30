@@ -83,10 +83,20 @@ def _notification_delegate_class():
 
         def userNotificationCenter_didReceiveNotificationResponse_withCompletionHandler_(self, center, response, completion):
             try:
-                url = str(response.notification().request().content().userInfo().get('url', ''))
-                from gui.utils import is_uth_lms_url
+                info = response.notification().request().content().userInfo() or {}
+                url = info.get('url', '')
+                from gui.core.utils import is_uth_lms_url
                 if is_uth_lms_url(url):
-                    NSWorkspace.sharedWorkspace().openURL_(NSURL.URLWithString_(url))
+                    def open_url():
+                        try:
+                            NSWorkspace.sharedWorkspace().openURL_(NSURL.URLWithString_(url))
+                        except Exception:
+                            logger.warning('macOS notification link could not be opened')
+                    _on_main(open_url)
+            except Exception:
+                # Never let a malformed native payload escape an Objective-C
+                # delegate callback. Do not log account-owned notification data.
+                logger.warning('macOS notification response could not be handled')
             finally:
                 completion()
 
@@ -198,17 +208,27 @@ class MacMenuBar:
                 completed(True)
             except Exception:
                 logger.exception('macOS menu bar initialization failed')
-                completed(False)
+                try:
+                    self._remove_on_main()
+                except Exception:
+                    logger.warning('macOS partial menu cleanup failed')
+                finally:
+                    completed(False)
         _on_main(install_on_main)
+
+    def _remove_on_main(self):
+        try:
+            from AppKit import NSStatusBar
+            if self.item is not None:
+                NSStatusBar.systemStatusBar().removeStatusItem_(self.item)
+        finally:
+            self.item = None
+            self.target = None
 
     def remove(self, completed):
         def remove_on_main():
             try:
-                from AppKit import NSStatusBar
-                if self.item is not None:
-                    NSStatusBar.systemStatusBar().removeStatusItem_(self.item)
-                    self.item = None
-                self.target = None
+                self._remove_on_main()
             finally:
                 completed()
         _on_main(remove_on_main)

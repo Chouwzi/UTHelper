@@ -63,6 +63,8 @@ class MacAutostartBackend:
                                        'Đường dẫn ứng dụng đã đổi. Hãy bật lại khởi động cùng macOS.')
             disabled = self._run(['/bin/launchctl', 'print-disabled', f'gui/{self._uid}'],
                                  capture_output=True, text=True, check=False, timeout=5)
+            if disabled.returncode != 0:
+                raise subprocess.CalledProcessError(disabled.returncode, 'launchctl print-disabled')
             if f'"{LABEL}" => true' in disabled.stdout:
                 return AutostartStatus(self.backend, AutostartState.DISABLED_BY_USER,
                                        'Hãy cho phép UTHelper chạy nền trong System Settings → Login Items.')

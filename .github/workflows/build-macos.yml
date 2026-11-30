@@ -93,7 +93,7 @@ jobs:
           hdiutil verify "UTHelper-${PACKAGE_ID}-macos-${{ matrix.architecture }}.dmg"
       - name: Test macOS-related contracts
         run: |
-          python -m pytest tests/test_macos_support.py tests/test_macos_desktop.py tests/test_macos_updates.py tests/test_macos_template.py tests/test_windows_notifier.py tests/test_distribution.py tests/test_notification_policy.py tests/test_calendar_week_view.py tests/test_release_hardening.py tests/test_sentry_distribution_channels.py tests/test_courses_reader_and_preview_server.py::test_loopback_previews_start_without_dns_discovery -q
+          python -m pytest tests/test_macos_support.py tests/test_macos_desktop.py tests/test_macos_edge_cases.py tests/test_macos_updates.py tests/test_macos_template.py tests/test_windows_notifier.py tests/test_distribution.py tests/test_notification_policy.py tests/test_calendar_week_view.py tests/test_release_hardening.py tests/test_sentry_distribution_channels.py tests/test_courses_reader_and_preview_server.py::test_loopback_previews_start_without_dns_discovery -q
       - name: Launch application installed from DMG
         env:
           PACKAGE_ID: ${{ inputs.release_version || github.sha }}

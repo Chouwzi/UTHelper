@@ -28,6 +28,7 @@ class MacTrayApp:
                 if self._closed:
                     return False
                 if self._adapter is None:
+                    self._done.clear()
                     from gui.tray import _resolve_tray_icon_path
                     from platform_utils.macos_native import MacMenuBar
                     path = Path(_resolve_tray_icon_path())
@@ -47,6 +48,10 @@ class MacTrayApp:
                 logger.info('macOS menu bar ready')
             elif self._closed and self._adapter is not None:
                 self._adapter.remove(lambda: None)
+            elif not success:
+                # The adapter has cleaned its partial status item. Allow a
+                # subsequent setup attempt instead of retaining a dead handle.
+                self._adapter = None
             self._done.set()
 
     def show_app(self, *_args):
