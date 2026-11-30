@@ -20,6 +20,30 @@ import tempfile
 import time
 
 
+SCREENS = frozenset({'home', 'courses', 'calendar', 'grades', 'settings',
+                     'dark-theme', 'pdf-viewer', 'pdf-dark', 'background', 'restored', 'logged-out'})
+
+
+def capture_requested_screen(directory, captured):
+    request = directory / 'screen-request.json'
+    try:
+        payload = json.loads(request.read_text(encoding='utf-8'))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return
+    if (not isinstance(payload, dict) or set(payload) != {'screen'}
+            or not isinstance(payload['screen'], str) or payload['screen'] not in SCREENS):
+        raise RuntimeError('Invalid desktop screenshot request')
+    name = payload['screen']
+    if name in captured:
+        return
+    subprocess.run(['/usr/sbin/screencapture', '-x', str(directory / f'{name}.png')], check=True, timeout=10)
+    captured.add(name)
+    ack = directory / 'screen-ack.json'
+    temporary = ack.with_suffix('.tmp')
+    temporary.write_text(json.dumps({'screen': name}), encoding='utf-8')
+    temporary.replace(ack)
+
+
 def main() -> None:
     if sys.platform != "darwin":
         raise SystemExit("This smoke test requires macOS")
@@ -33,6 +57,7 @@ def main() -> None:
     log = Path.home() / "Library/Application Support/UTHelper/logs/app.log"
     offset = log.stat().st_size if log.exists() else 0
     process = None
+    captured = set()
     with tempfile.TemporaryDirectory(prefix="uthelper mac smoke ") as directory:
         root = Path(directory)
         mount = root / "volume"
@@ -66,6 +91,7 @@ def main() -> None:
                                            start_new_session=True)
                 deadline = time.monotonic() + 240
                 while time.monotonic() < deadline:
+                    capture_requested_screen(args.evidence, captured)
                     if process.poll() is not None:
                         raise RuntimeError(f"Packaged app exited during startup: {process.returncode}")
                     contents = log.read_bytes()[offset:].decode("utf-8", errors="replace") if log.exists() else ""
@@ -130,6 +156,12 @@ def main() -> None:
                 )
                 print("Installed DMG app launched successfully and remained running.")
         finally:
+            if sys.exc_info()[0] is not None:
+                try:
+                    subprocess.run(['/usr/sbin/screencapture', '-x', str(args.evidence / 'failure.png')],
+                                   check=False, timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             if log.exists():
                 (args.evidence / "app.log").write_bytes(log.read_bytes()[offset:])
             # LaunchServices owns the app process; it is not a child of open.

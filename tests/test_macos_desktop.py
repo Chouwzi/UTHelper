@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 import plistlib
@@ -14,6 +15,36 @@ from notifiers.desktop_content import format_class_schedule_notification
 from platform_utils.autostart import AutostartState
 from platform_utils.macos_autostart import LABEL, MacAutostartBackend
 from platform_utils.macos_instance import MacInstanceBroker
+
+
+def test_ci_screenshot_is_acknowledged_only_after_host_capture(tmp_path, monkeypatch):
+    from scripts import smoke_macos_app
+
+    request = {'screen': 'home'}
+    (tmp_path / 'screen-request.json').write_text(json.dumps(request), encoding='utf-8')
+    runner = Mock(side_effect=RuntimeError('capture unavailable'))
+    monkeypatch.setattr(smoke_macos_app.subprocess, 'run', runner)
+    captured = set()
+    with pytest.raises(RuntimeError, match='capture unavailable'):
+        smoke_macos_app.capture_requested_screen(tmp_path, captured)
+    assert not captured
+    assert not (tmp_path / 'screen-ack.json').exists()
+    runner.side_effect = None
+    smoke_macos_app.capture_requested_screen(tmp_path, captured)
+    assert json.loads((tmp_path / 'screen-ack.json').read_text()) == request
+    assert captured == {'home'}
+    assert runner.call_args.args[0] == ['/usr/sbin/screencapture', '-x', str(tmp_path / 'home.png')]
+    smoke_macos_app.capture_requested_screen(tmp_path, captured)
+    assert runner.call_count == 2
+
+
+@pytest.mark.parametrize('name', ['../../other', [], None])
+def test_ci_screenshot_rejects_unknown_names(tmp_path, name):
+    from scripts import smoke_macos_app
+
+    (tmp_path / 'screen-request.json').write_text(json.dumps({'screen': name}), encoding='utf-8')
+    with pytest.raises(RuntimeError, match='Invalid desktop screenshot request'):
+        smoke_macos_app.capture_requested_screen(tmp_path, set())
 
 
 def reminder(notification_id=42):

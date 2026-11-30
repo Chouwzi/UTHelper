@@ -9,7 +9,7 @@ import io
 import os
 import inspect
 import threading
-import subprocess
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -76,9 +76,21 @@ async def verify_desktop_ui(controller):
         page.update()
         await asyncio.sleep(0.3)
         directory = Path(os.environ['UTHELPER_MACOS_EVIDENCE_DIR'])
-        await asyncio.to_thread(subprocess.run,
-                                ['/usr/sbin/screencapture', '-x', str(directory / f'{name}.png')],
-                                check=True, timeout=10)
+        request = directory / 'screen-request.json'
+        temporary = request.with_suffix('.tmp')
+        temporary.write_text(json.dumps({'screen': name}), encoding='utf-8')
+        temporary.replace(request)
+
+        def acknowledged():
+            path = directory / 'screen-ack.json'
+            try:
+                return json.loads(path.read_text(encoding='utf-8')) == {'screen': name}
+            except (FileNotFoundError, json.JSONDecodeError):
+                return False
+
+        # Capture from the runner/Terminal context, not from the app's TCC
+        # identity. UTHelper itself must never request Screen Recording access.
+        await _wait_until(acknowledged, timeout=30)
 
     def login_dialog():
         for dialog in reversed(page._dialogs.controls):
@@ -90,6 +102,7 @@ async def verify_desktop_ui(controller):
     original_theme = settings.THEME
     original_minimize = settings.MINIMIZE_TO_TRAY
     demo_started = False
+    phase = 'login'
     try:
         dialog = await _wait_until(login_dialog)
         controls = list(_walk(dialog))
@@ -114,6 +127,7 @@ async def verify_desktop_ui(controller):
         if not is_demo_credentials(persisted.UTH_USERNAME, persisted.UTH_PASSWORD):
             raise RuntimeError('Demo login did not persist through the native secret backend')
         logger.info('macOS UI check: demo login and refresh passed')
+        phase = 'capture home'
         await capture('home')
         page.window.width = 960
         page.window.height = 660
@@ -125,6 +139,7 @@ async def verify_desktop_ui(controller):
 
         for destination, attribute in [('courses', 'courses_view'), ('calendar', 'calendar_view'),
                                        ('grades', 'grade_overview_view'), ('settings', 'settings_view')]:
+            phase = destination
             await controller._navigate_destination(destination)
             if not getattr(controller, attribute).visible:
                 raise RuntimeError(f'Desktop destination did not open: {destination}')
@@ -136,6 +151,7 @@ async def verify_desktop_ui(controller):
         logger.info('macOS UI check: courses, calendar, grades and settings passed')
 
         old_bg = C.BG
+        phase = 'themes'
         alternative = next(key for key in THEME_PRESETS if THEME_PRESETS[key]['bg'] != old_bg)
         controller.settings_view._on_theme_select(alternative)
         if C.BG == old_bg:
@@ -146,6 +162,7 @@ async def verify_desktop_ui(controller):
             raise RuntimeError('Theme preview could not restore the original theme')
 
         autostart = create_autostart_service()
+        phase = 'autostart'
         if (await autostart.set_enabled(False)).enabled:
             raise RuntimeError('Mac autostart could not be disabled')
         if not (await autostart.set_enabled(True)).enabled:
@@ -153,6 +170,7 @@ async def verify_desktop_ui(controller):
         logger.info('macOS UI check: themes and autostart toggle passed')
 
         await controller._navigate_destination('courses')
+        phase = 'PDF viewer'
         writer = pypdf.PdfWriter()
         writer.add_blank_page(width=96, height=96)
         payload = io.BytesIO()
@@ -174,6 +192,7 @@ async def verify_desktop_ui(controller):
         logger.info('macOS UI check: native PDF viewer passed')
 
         settings.MINIMIZE_TO_TRAY = True
+        phase = 'window hide and restore'
         await controller._handle_window_close_request()
 
         async def hidden():
@@ -190,6 +209,9 @@ async def verify_desktop_ui(controller):
         await capture('restored')
         settings.MINIMIZE_TO_TRAY = original_minimize
         logger.info('macOS UI check: close-to-menu and window restoration passed')
+    except Exception as exc:
+        logger.error('macOS UI diagnostic failed at %s (%s)', phase, type(exc).__name__)
+        raise
     finally:
         settings.MINIMIZE_TO_TRAY = original_minimize
         if demo_started and is_demo_account(settings.UTH_USERNAME):
