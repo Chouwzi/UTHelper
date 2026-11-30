@@ -83,6 +83,26 @@ void main() {
     expect(manager.removedDataTypes, isNull);
   });
 
+  test('clears macOS website data and preserves other hosts on origin cleanup', () async {
+    final manager = _RecordingStorageManager()
+      ..iosRecords = <WebsiteDataRecord>[
+        WebsiteDataRecord(displayName: 'courses.ut.edu.vn'),
+        WebsiteDataRecord(displayName: 'microsoftonline.com'),
+      ];
+    await purgeQuizOriginWebStorage(
+      TargetPlatform.macOS,
+      manager,
+      Uri.parse('https://courses.ut.edu.vn/mod/quiz/attempt.php?id=1'),
+    );
+    expect(manager.removedSince, isNull);
+    expect(manager.removedForTypes?.contains(WebsiteDataType.WKWebsiteDataTypeCookies), isFalse);
+    expect(manager.removedForRecords?.map((r) => r.displayName).toList(), <String>['courses.ut.edu.vn']);
+    await purgeQuizWebStorage(TargetPlatform.macOS, manager);
+    expect(manager.deleteAllCalls, 0);
+    expect(manager.removedDataTypes, WebsiteDataType.ALL);
+    expect(manager.removedSince?.millisecondsSinceEpoch, 0);
+  });
+
   test('purgeQuizOriginWebStorage deletes only trustedOrigin on Android', () async {
     final manager = _RecordingStorageManager()
       ..androidOrigins = <WebStorageOrigin>[

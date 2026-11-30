@@ -120,9 +120,10 @@ void main() {
     }
   });
 
-  test('adopts blocked popups on Windows and iOS so main frame never navigates', () {
+    test('adopts blocked popups on Windows and Apple platforms so main frame never navigates', () {
     expect(shouldAdoptBlockedPopupToCancel(TargetPlatform.windows), isTrue);
     expect(shouldAdoptBlockedPopupToCancel(TargetPlatform.iOS), isTrue);
+    expect(shouldAdoptBlockedPopupToCancel(TargetPlatform.macOS), isTrue);
     expect(shouldAdoptBlockedPopupToCancel(TargetPlatform.android), isFalse);
   });
 }

@@ -27,11 +27,13 @@ bool hasExplicitPortOrUserInfo(String value) {
   return rawAuthority.contains('@') || rawAuthority.contains(':');
 }
 
-/// On Windows and iOS, returning `false` from `onCreateWindow` falls back to
+/// On Windows and Apple platforms, returning `false` from `onCreateWindow` falls back to
 /// loading the popup URL in the main WebView. Adopt blocked popups into an
 /// offstage cancelling sink instead so the main quiz frame never navigates.
 bool shouldAdoptBlockedPopupToCancel(TargetPlatform platform) =>
-    platform == TargetPlatform.windows || platform == TargetPlatform.iOS;
+    platform == TargetPlatform.windows ||
+    platform == TargetPlatform.iOS ||
+    platform == TargetPlatform.macOS;
 
 bool allowsQuizSubframeNavigation(String? rawUrl) {
   if (rawUrl == null ||

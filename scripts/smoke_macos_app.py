@@ -21,7 +21,7 @@ import time
 
 
 SCREENS = frozenset({'home', 'courses', 'calendar', 'grades', 'settings',
-                     'dark-theme', 'pdf-viewer', 'pdf-dark', 'background', 'restored', 'logged-out'})
+                     'dark-theme', 'pdf-viewer', 'pdf-dark', 'quiz-ready', 'background', 'restored', 'logged-out'})
 
 
 def capture_requested_screen(directory, captured):
@@ -148,7 +148,7 @@ def main() -> None:
                                'codesign_integrity', 'launch_services_startup',
                                'menu_bar', 'notifications_backend', 'autostart_registration',
                                'single_instance', 'native_pdf', 'keychain', 'native_html_parser',
-                               'demo_login', 'navigation', 'pdf_viewer', 'themes',
+                               'demo_login', 'navigation', 'pdf_viewer', 'native_quiz', 'themes',
                                'window_restore', 'demo_logout', 'autostart_toggle'],
                 }
                 args.dmg.with_suffix('.dmg.verification.json').write_text(

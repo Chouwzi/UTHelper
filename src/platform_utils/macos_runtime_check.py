@@ -188,6 +188,38 @@ async def verify_desktop_ui(controller):
         await capture('pdf-dark')
         reader._toggle_reader_mode()
         controller.courses_view.pop_overlay()
+        phase = 'native quiz'
+        from flet_uth_quiz import UthQuizPlayer
+
+        ready = asyncio.Event()
+        errors = []
+
+        def quiz_ready(event):
+            ready.set()
+
+        def quiz_error(event):
+            errors.append(True)
+
+        # require_session prevents any navigation to the school server until
+        # bootstrap_session is called. Only create/clean the real WKWebView.
+        player = UthQuizPlayer(
+            url='https://courses.ut.edu.vn/mod/quiz/view.php?id=1',
+            session_key='0' * 64, require_session=True,
+            on_ready=quiz_ready, on_error=quiz_error,
+        )
+        controller.courses_view.push_overlay(ft.Container(
+            content=player, expand=True, left=0, right=0, top=0, bottom=0,
+        ))
+        page.update()
+        await _wait_until(lambda: ready.is_set() or errors)
+        if errors:
+            raise RuntimeError('Native quiz WebView could not initialize')
+        await capture('quiz-ready')
+        controller.courses_view.pop_overlay()
+        page.update()
+        if not await controller.quiz_player_view.clear_persisted_sessions():
+            raise RuntimeError('Native quiz session cleanup failed')
+        logger.info('macOS UI check: native quiz readiness and cleanup passed')
         await controller._navigate_destination('home')
         logger.info('macOS UI check: native PDF viewer passed')
 
