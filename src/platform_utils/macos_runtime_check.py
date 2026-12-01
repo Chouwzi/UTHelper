@@ -13,7 +13,18 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
+from platform_utils.macos_ci import is_macos_ci_smoke
+
 logger = logging.getLogger(__name__)
+
+
+def _require_ci_account():
+    if not is_macos_ci_smoke():
+        raise RuntimeError('Native diagnostics require an opted-in macOS CI run')
+    from config import settings
+    if settings.UTH_USERNAME:
+        raise RuntimeError('GUI diagnostics require a fresh, disposable CI account')
+    return settings
 
 
 def _walk(control, seen=None):
@@ -60,6 +71,11 @@ def _native_window_visible():
 
 async def verify_desktop_ui(controller):
     """Drive real controls on a disposable runner, using the offline demo."""
+    settings = _require_ci_account()
+    if any(getattr(controller, name, None) is not None for name in (
+        '_diagnostic_recorder', '_unhandled_error_reporter', '_analytics_runtime',
+    )):
+        raise RuntimeError('CI diagnostics must not have telemetry runtimes')
     import flet as ft
     import pypdf
     import config
@@ -67,9 +83,6 @@ async def verify_desktop_ui(controller):
     from gui.core.theme import C, THEME_PRESETS
     from platform_utils.autostart import create_autostart_service
 
-    settings = config.settings
-    if os.environ.get('GITHUB_ACTIONS') != 'true' or settings.UTH_USERNAME:
-        raise RuntimeError('GUI diagnostics require a fresh, disposable CI account')
     page = controller.page
 
     async def capture(name):
@@ -278,6 +291,7 @@ async def verify_desktop_ui(controller):
 
 
 def verify_native_dependencies():
+    _require_ci_account()
     import keyring
     import pypdfium2 as pdf
     from lxml import etree

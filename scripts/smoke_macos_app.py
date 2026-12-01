@@ -50,6 +50,8 @@ def capture_requested_screen(directory, captured, after_capture=None):
 def main() -> None:
     if sys.platform != "darwin":
         raise SystemExit("This smoke test requires macOS")
+    if os.environ.get('GITHUB_ACTIONS') != 'true':
+        raise SystemExit('This smoke test requires a disposable GitHub Actions runner')
     parser = argparse.ArgumentParser()
     parser.add_argument("dmg", type=Path)
     parser.add_argument("--evidence", type=Path, required=True)
@@ -119,6 +121,7 @@ def main() -> None:
                 if any(level in contents for level in ('[ERROR]', '[CRITICAL]')):
                     raise RuntimeError('Unexpected errors were logged during the packaged desktop checks')
                 for marker in ('macOS menu bar ready', 'macOS native notification center initialized',
+                               'macOS CI smoke: Sentry diagnostics and PostHog analytics disabled',
                                'macOS packaged PDF, HTML parser and Keychain checks passed',
                                'macOS UI check: Finder/Dock reopen passed',
                                'macOS demo desktop workflow checks passed'):
@@ -160,7 +163,8 @@ def main() -> None:
                                'menu_bar', 'notifications_backend', 'autostart_registration',
                                'single_instance', 'native_pdf', 'keychain', 'native_html_parser',
                                'demo_login', 'navigation', 'pdf_viewer', 'native_quiz', 'themes',
-                               'window_restore', 'dock_reopen', 'demo_logout', 'autostart_toggle'],
+                               'window_restore', 'dock_reopen', 'demo_logout', 'autostart_toggle',
+                               'telemetry_isolation'],
                 }
                 args.dmg.with_suffix('.dmg.verification.json').write_text(
                     json.dumps(verification, sort_keys=True) + '\n', encoding='utf-8',

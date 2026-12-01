@@ -281,7 +281,9 @@ def test_packaged_dependency_check_always_deletes_synthetic_keychain_entry(monke
     monkeypatch.setattr(keyring, 'set_password', write)
     monkeypatch.setattr(keyring, 'get_password', lambda *_args: readback)
     monkeypatch.setattr(keyring, 'delete_password', delete)
-    from platform_utils.macos_runtime_check import verify_native_dependencies
+    from platform_utils import macos_runtime_check
+    monkeypatch.setattr(macos_runtime_check, '_require_ci_account', lambda: None)
+    verify_native_dependencies = macos_runtime_check.verify_native_dependencies
     if readback == 'wrong-value':
         with pytest.raises(RuntimeError, match='Keychain read-back'):
             verify_native_dependencies()

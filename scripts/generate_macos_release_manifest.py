@@ -15,7 +15,8 @@ CHECKS = frozenset({'dmg_verify', 'bundle_id', 'version', 'architecture',
                     'notifications_backend', 'autostart_registration', 'single_instance',
                     'native_pdf', 'keychain', 'native_html_parser',
                     'demo_login', 'navigation', 'pdf_viewer', 'native_quiz', 'themes',
-                    'window_restore', 'dock_reopen', 'demo_logout', 'autostart_toggle'})
+                    'window_restore', 'dock_reopen', 'demo_logout', 'autostart_toggle',
+                    'telemetry_isolation'})
 FIELDS = frozenset({'schema_version', 'asset_name', 'version', 'architecture',
                     'bundle_id', 'sha256', 'size', 'commit_sha', 'workflow_run_id', 'checks'})
 

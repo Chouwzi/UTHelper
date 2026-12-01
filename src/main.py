@@ -134,6 +134,7 @@ if _detect_embedded_windows_runner_early():
     _start_early_flutter_window_hide_guard()
 
 from analytics.runtime import create_default_analytics_runtime  # noqa: E402
+from platform_utils.macos_ci import is_macos_ci_smoke  # noqa: E402
 from diagnostics.logging_setup import (  # noqa: E402
     configure_dependency_logging,
     configure_logging,
@@ -610,6 +611,7 @@ def _normalize_packaged_windows_cwd(
 
 def main() -> int:
     web_mode = _is_web_mode(sys.argv, os.environ)
+    macos_ci_smoke = is_macos_ci_smoke()
     result = None
     development = _is_source_checkout(Path(__file__))
     desktop_windows = sys.platform == "win32" and not web_mode
@@ -667,56 +669,62 @@ def main() -> int:
             logger.error("Windows quiz client bootstrap failed: %s", exc)
 
     runtime = None
-    try:
-        runtime = create_default_runtime(
-            _APPDATA_DIR,
-            development=development,
-        )
-        runtime.start()
-    except Exception:
-        _boot_log("Diagnostic runtime unavailable")
-
     analytics_runtime = None
-    try:
-        public_config = load_runtime_public_config(development=development)
-        import config as _config_mod
-        from core.distribution import resolve_distribution_channel
+    if macos_ci_smoke:
+        # Keep the real desktop lifecycle, but never create delivery clients,
+        # exception hooks, spools or analytics sessions for synthetic CI data.
+        # This applies even when the packaged public config targets release.
+        logger.info('macOS CI smoke: Sentry diagnostics and PostHog analytics disabled')
+    else:
+        try:
+            runtime = create_default_runtime(
+                _APPDATA_DIR,
+                development=development,
+            )
+            runtime.start()
+        except Exception:
+            _boot_log("Diagnostic runtime unavailable")
 
-        dist_channel = (
-            "source"
-            if development
-            else resolve_distribution_channel(is_packaged=True).channel.value
-        )
-        pkg_format = _resolve_runtime_package_format(
-            dist_channel,
-            public_config.package_format,
-            development=development,
-            is_windows=desktop_windows,
-        )
-        analytics_runtime = create_default_analytics_runtime(
-            _APPDATA_DIR,
-            development=development,
-            api_key=public_config.posthog_project_api_key,
-            host=public_config.posthog_host,
-            app_version=APP_VERSION,
-            release_channel=(
-                "development"
+        try:
+            public_config = load_runtime_public_config(development=development)
+            import config as _config_mod
+            from core.distribution import resolve_distribution_channel
+
+            dist_channel = (
+                "source"
                 if development
-                else (public_config.build_environment or "release")
-            ),
-            distribution_channel=dist_channel,
-            package_format=pkg_format,
-            web_mode=web_mode,
-            test_mode=_TEST_MODE,
-            consent=getattr(_config_mod.settings, "ANALYTICS_CONSENT", "enabled"),
-            consent_provider=lambda: getattr(
-                _config_mod.settings, "ANALYTICS_CONSENT", "enabled"
-            ),
-            subscribe_consent_changes=_config_mod.subscribe_settings_saved,
-        )
-        analytics_runtime.start()
-    except Exception:
-        _boot_log("Analytics runtime unavailable")
+                else resolve_distribution_channel(is_packaged=True).channel.value
+            )
+            pkg_format = _resolve_runtime_package_format(
+                dist_channel,
+                public_config.package_format,
+                development=development,
+                is_windows=desktop_windows,
+            )
+            analytics_runtime = create_default_analytics_runtime(
+                _APPDATA_DIR,
+                development=development,
+                api_key=public_config.posthog_project_api_key,
+                host=public_config.posthog_host,
+                app_version=APP_VERSION,
+                release_channel=(
+                    "development"
+                    if development
+                    else (public_config.build_environment or "release")
+                ),
+                distribution_channel=dist_channel,
+                package_format=pkg_format,
+                web_mode=web_mode,
+                test_mode=_TEST_MODE,
+                consent=getattr(_config_mod.settings, "ANALYTICS_CONSENT", "enabled"),
+                consent_provider=lambda: getattr(
+                    _config_mod.settings, "ANALYTICS_CONSENT", "enabled"
+                ),
+                subscribe_consent_changes=_config_mod.subscribe_settings_saved,
+            )
+            analytics_runtime.start()
+        except Exception:
+            _boot_log("Analytics runtime unavailable")
 
     # Desktop ownership must be decided before loading the heavyweight Flet
     # runtime. A secondary process can then hand off and exit without starting
@@ -898,7 +906,7 @@ def main() -> int:
             if "analytics_runtime" in app_main_params:
                 app_options["analytics_runtime"] = analytics_runtime
             active_controller = app_main(page, **app_options)
-            if _is_macos_runtime() and os.environ.get('UTHELPER_MACOS_NATIVE_CHECK') == '1':
+            if macos_ci_smoke:
                 from platform_utils.macos_runtime_check import verify_native_dependencies, verify_desktop_ui
                 await asyncio.wait_for(asyncio.to_thread(verify_native_dependencies), timeout=20)
                 await asyncio.wait_for(verify_desktop_ui(active_controller), timeout=150)
