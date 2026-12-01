@@ -2851,5 +2851,6 @@ rg -n "Wait-Process" scripts/test_windows_single_instance_e2e.ps1
 ## Flutter bridge diagnostic frames (2026-12-01)
 
 - **Scope**: `src/diagnostics/{redaction,runtime,transport}.py`, `tests/test_diagnostic_runtime.py`, and `docs/PRIVACY.md`.
-- The Windows bridge retained sanitized Dart symbols locally, then discarded the caller symbols when building the Sentry report. The report now preserves a fixed allow-list of Dart and Flet frames in caller-to-fault order. Issue grouping remains compatible with existing reports.
-- **Verification**: The new bridge-to-envelope regression failed on the release baseline with a missing stack trace. After the change, the focused diagnostics and Sentry channel suite passed and Ruff reported no violations.
+- The Windows bridge retained sanitized Dart symbols locally, then discarded the caller symbols when building the Sentry report. The report now preserves a fixed allow-list of Dart and Flet frames in caller-to-fault order. Issue grouping remains compatible with existing reports. Bridge records from an earlier run no longer inherit the importing run's screen, action, or breadcrumbs.
+- **Verification**: The bridge-to-envelope regression failed on the release baseline with a missing stack trace and confirmed the incorrect startup attribution. After the change, the focused diagnostics and calendar suites passed and Ruff reported no violations.
+- The existing calendar shift-color test now freezes the calendar date to the fixture week. This keeps the real return-to-today navigation behavior and makes the assertions independent of the CI run date.

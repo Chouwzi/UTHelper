@@ -268,6 +268,8 @@ def test_flutter_bridge_keeps_reviewed_frames_without_forwarding_unknown_symbols
         event = _event_from_report(report)
         exception = event["exception"]["values"][0]
         assert exception["type"] == "Flutter.RangeError.List.removeAt"
+        assert event["contexts"]["diagnostic_state"]["screen"] == "unknown"
+        assert "operation" not in event["contexts"]["diagnostic_state"]
         assert [frame["function"] for frame in exception["stacktrace"]["frames"]] == [
             "FletBackend._onPatchControl",
             "Control.applyPatch",

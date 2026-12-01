@@ -684,10 +684,17 @@ class DiagnosticRuntime:
         context = self.context(phase)
         evidence = self._peek_windows_evidence(context)
         with self._lifecycle_lock:
-            screen = self._screen
-            operation = self._operation
             data_source = self._data_source
-            breadcrumbs = tuple(self._breadcrumbs)
+            if mechanism is DiagnosticMechanism.FLUTTER:
+                # Imported bridge records describe an earlier run. Do not
+                # attribute them to the screen or action of this startup.
+                screen = DiagnosticScreen.UNKNOWN
+                operation = None
+                breadcrumbs = ()
+            else:
+                screen = self._screen
+                operation = self._operation
+                breadcrumbs = tuple(self._breadcrumbs)
         if evidence is not None:
             mechanism = DiagnosticMechanism.WINDOWS
             execution = DiagnosticExecution.NATIVE
