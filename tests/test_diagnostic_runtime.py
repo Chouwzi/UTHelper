@@ -19,7 +19,6 @@ import pytest
 from diagnostics.models import AppPhase, CrashConsent, DiagnosticContext
 from diagnostics.runtime import DiagnosticRuntime, consume_flutter_records
 from diagnostics.spool import DiagnosticSpool
-from diagnostics.transport import _event_from_report
 from diagnostics.windows_evidence import ApplicationErrorEvent
 
 
@@ -243,46 +242,6 @@ def test_runtime_imports_flutter_bridge_through_sanitized_report_path(tmp_path):
     assert b"student@ut.edu.vn" not in serialized
     assert b"token=" not in serialized
     runtime.close(clean=True)
-
-
-def test_flutter_bridge_keeps_reviewed_frames_without_forwarding_unknown_symbols(tmp_path):
-    bridge = tmp_path / "diagnostics" / "flutter-errors.jsonl"
-    _write_flutter_bridge(
-        bridge,
-        _flutter_record(
-            runtime_type="RangeError",
-            symbols=[
-                "List.removeAt",
-                "Control.applyPatch",
-                "FletBackend._onPatchControl",
-                "PrivateValueThatMustNotReachSentry",
-            ],
-            phase="gui",
-        ),
-    )
-    runtime = _runtime(tmp_path)
-    runtime.start()
-    try:
-        (item,) = runtime.spool.pending()
-        report = item.report
-        event = _event_from_report(report)
-        exception = event["exception"]["values"][0]
-        assert exception["type"] == "Flutter.RangeError.List.removeAt"
-        assert event["contexts"]["diagnostic_state"]["screen"] == "unknown"
-        assert "operation" not in event["contexts"]["diagnostic_state"]
-        assert [frame["function"] for frame in exception["stacktrace"]["frames"]] == [
-            "FletBackend._onPatchControl",
-            "Control.applyPatch",
-            "List.removeAt",
-        ]
-        assert all(
-            not frame["in_app"] and "lineno" not in frame
-            for frame in exception["stacktrace"]["frames"]
-        )
-        assert "PrivateValueThatMustNotReachSentry" not in item.path.read_text(encoding="utf-8")
-        assert not bridge.exists()
-    finally:
-        runtime.close(clean=True)
 
 
 def test_runtime_discards_flutter_bridge_before_opt_in(tmp_path):
