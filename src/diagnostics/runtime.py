@@ -1361,6 +1361,8 @@ def _resolve_runtime_package_format(
             if configured_format in {"ipa", "ios_app"}
             else "ipa"
         )
+    if channel_value == "macos":
+        return "macos_app"
     if channel_value == "exe_lts":
         fmt = configured_format or "exe_msi"
         if fmt == "exe_msi" and is_windows:

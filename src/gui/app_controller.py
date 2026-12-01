@@ -622,7 +622,7 @@ class AppController:
         # platform from finishing the activity.
         if platform_utils.IS_MOBILE:
             self._configure_mobile_back_navigation()
-        if platform_utils.IS_WINDOWS:
+        if platform_utils.IS_WINDOWS or platform_utils.IS_MACOS:
             self._safe_run_task(self._apply_initial_windows_autostart_default)
         needs_initial_sync = self._needs_initial_data_sync(has_cached_snapshot)
         self._safe_run_task(self._countdown_loop_async)
@@ -1626,10 +1626,12 @@ class AppController:
                     pass
                 self._sync_quiz_immersive(False)
 
-            if hasattr(self, "cards_list") and getattr(
-                self.cards_list, "controls", None
-            ) is not None:
-                self.cards_list.controls = []
+            for list_name in ("cards_column", "cards_list"):
+                card_list = getattr(self, list_name, None)
+                if getattr(card_list, "controls", None) is not None:
+                    card_list.controls = []
+            self._reusable_cards = []
+            self._skeleton_visible = False
             for view_attr in ("grade_overview_view", "course_grades_view"):
                 view_obj = getattr(self, view_attr, None)
                 if view_obj is None:
@@ -1898,8 +1900,11 @@ class AppController:
             close_settings = getattr(self, "_close_settings", None)
             if callable(close_settings):
                 await close_settings()
+        self._set_sync_status("idle", "Chưa đăng nhập")
         update_footer = getattr(self, "_update_footer", None)
-        if callable(update_footer) and hasattr(self, "cards_list"):
+        if callable(update_footer) and (
+            hasattr(self, "cards_column") or hasattr(self, "cards_list")
+        ):
             try:
                 update_footer()
             except Exception:
@@ -1925,7 +1930,7 @@ class AppController:
         if os.environ.get("UTH_TEST_MODE") == "1":
             return
         try:
-            if not has_package_identity():
+            if not platform_utils.IS_MACOS and not has_package_identity():
                 exe = get_current_process_executable()
                 if PureWindowsPath(str(exe)).stem.casefold() in {"python", "pythonw"}:
                     return
@@ -2141,6 +2146,10 @@ class AppController:
                 self._run_page_task,
                 self._current_update_release_version,
             )
+        elif target.platform == 'macos':
+            from platform_utils.macos_update import MacPackageLauncher, MacPackageVerifier
+            verifier = MacPackageVerifier()
+            launcher = MacPackageLauncher()
         else:
             verifier = DownloadedPackageVerifier()
             launcher = _UnavailablePackageLauncher()
@@ -2333,7 +2342,8 @@ class AppController:
             self.page.window.minimizable   = True
             self.page.window.title_bar_hidden = True
             self.page.window.title_bar_buttons_hidden = True
-            self.page.window.icon          = "icon.ico"  # Icon của app, để ở thư mục assets
+            if _is_windows:
+                self.page.window.icon = "icon.ico"
             self.page.window.prevent_close = True
             self.page.window.on_event = self._on_window_event
         
@@ -2350,8 +2360,11 @@ class AppController:
         # Khay hệ thống & Thông báo (tự động nhận biết nền tảng)
         tray_ready = False
         notification_manager_cls = _resolve_lazy_attr("NotificationManager")
-        if _is_windows:
-            from gui.tray import TrayApp
+        if _is_windows or platform_utils.IS_MACOS:
+            if platform_utils.IS_MACOS:
+                from gui.macos_tray import MacTrayApp as TrayApp
+            else:
+                from gui.tray import TrayApp
             self.tray = TrayApp(
                 self.page, on_show=self.window_activator.request_show
             )
@@ -2479,9 +2492,11 @@ class AppController:
                     if isinstance(self.tray, TrayApp) or (
                         icon_obj is None and callable(notify_fn)
                     ):
-                        notify_fn(
+                        await asyncio.to_thread(notify_fn,
                             "UTHelper",
-                            "UTHelper đang chạy ở khay hệ thống.\nNhấp đúp để mở lại.",
+                            ("UTHelper đang chạy ở thanh menu.\nChọn Mở UTHelper để quay lại."
+                             if platform_utils.IS_MACOS else
+                             "UTHelper đang chạy ở khay hệ thống.\nNhấp đúp để mở lại."),
                         )
                     elif icon_obj is not None:
                         icon_obj.notify(
@@ -7876,10 +7891,13 @@ class AppController:
         dummy = self._test_notification_base(mock_type)
 
         def _send():
-            from notifiers.windows import WindowsNotifier
+            from platform_utils.notifications import get_platform_notifier
 
-            notifier = WindowsNotifier()
+            notifier = get_platform_notifier()
             try:
+                setup = getattr(notifier, 'setup', None)
+                if platform_utils.IS_MACOS and callable(setup):
+                    setup(self.page)
                 notifier.notify([dummy])
             finally:
                 close_fn = getattr(notifier, "close", None)
@@ -8175,7 +8193,7 @@ class AppController:
             elif event.kind is UpdateEventKind.FAILED:
                 status_setter("Không thể kiểm tra cập nhật. Hãy kiểm tra mạng và thử lại.")
         self._safe_page_update()
-        if event.kind is UpdateEventKind.INSTALL_LAUNCHED and platform_utils.IS_WINDOWS:
+        if event.kind is UpdateEventKind.INSTALL_LAUNCHED and (platform_utils.IS_WINDOWS or platform_utils.IS_MACOS):
             # Close asyncio coordinators and Flet UI hosts on the event loop
             # BEFORE offloading blocking thread/socket teardown via to_thread.
             self._prepare_async_shutdown()
@@ -8192,6 +8210,9 @@ class AppController:
         if platform_utils.IS_WINDOWS:
             affirmative = "Cài đặt và thoát"
             content = "Ứng dụng sẽ đóng để cài bản cập nhật."
+        elif platform_utils.IS_MACOS:
+            affirmative = 'Mở bộ cài và thoát'
+            content = 'UTHelper sẽ đóng và mở DMG đã kiểm tra. Kéo UTHelper vào Applications để thay bản cũ.'
         elif platform_utils.IS_ANDROID and getattr(
             self, "_update_manual_download", False
         ):

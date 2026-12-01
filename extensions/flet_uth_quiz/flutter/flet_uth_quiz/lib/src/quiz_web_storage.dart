@@ -7,7 +7,7 @@ Future<void> purgeQuizWebStorage(
 ) async {
   if (platform == TargetPlatform.android) {
     await manager.deleteAllData();
-  } else if (platform == TargetPlatform.iOS) {
+  } else if (platform == TargetPlatform.iOS || platform == TargetPlatform.macOS) {
     await manager.removeDataModifiedSince(
       dataTypes: WebsiteDataType.ALL,
       date: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
@@ -35,7 +35,7 @@ Future<void> purgeQuizOriginWebStorage(
         await manager.deleteOrigin(origin: rawOrigin);
       }
     }
-  } else if (platform == TargetPlatform.iOS) {
+  } else if (platform == TargetPlatform.iOS || platform == TargetPlatform.macOS) {
     final nonCookieTypes = WebsiteDataType.ALL
         .where((type) => type != WebsiteDataType.WKWebsiteDataTypeCookies)
         .toSet();

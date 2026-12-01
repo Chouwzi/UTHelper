@@ -808,11 +808,11 @@ def _load_uth_app_webview_cls() -> Optional[type]:
 
 
 def _is_inappwebview_mobile_platform(page: Optional[ft.Page]) -> bool:
-    """Return True on live Android/iOS Flet pages where UthAppWebView is available."""
+    """Use the app's native message bridge on live Android, iOS and Mac pages."""
     if not isinstance(page, ft.Page) or bool(getattr(page, "web", False)):
         return False
     platform_val = str(getattr(page, "platform", "") or "").lower()
-    if "android" not in platform_val and "ios" not in platform_val:
+    if not any(name in platform_val for name in ("android", "ios", "macos")):
         return False
     return _load_uth_app_webview_cls() is not None
 

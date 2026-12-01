@@ -1040,6 +1040,7 @@ def test_shift_bars_and_compact_room_badge_handle_cancelled_only_vs_mixed_shifts
     # Switch to week mode and inspect shift_bars (morning=active, afternoon=mixed->ACCENT, evening=cancelled-only->CRITICAL 0.45)
     cal._toggle_view_mode("week")
     cal._on_absolute_date_click(monday)
+    assert cal._period_pages[1].anchor == monday
     mon_week_cell = cal._period_pages[1].week_cells[0]
     wed_week_cell = cal._period_pages[1].week_cells[2]
     assert set(mon_week_cell.data.keys()) >= {
@@ -1214,6 +1215,13 @@ def test_day_tap_and_overlapping_month_swipe_never_cancel_or_wedge_inflight_week
         entered_boundary = threading.Event()
         release_boundary = threading.Event()
 
+        async def wait_until(predicate):
+            async def poll():
+                while not predicate():
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(poll(), timeout=3.0)
+
         class _AsyncPage:
             width = 1120
             height = 760
@@ -1263,13 +1271,13 @@ def test_day_tap_and_overlapping_month_swipe_never_cancel_or_wedge_inflight_week
         cal._on_week_cell_click(1)
         cal._on_absolute_date_click(week_start + timedelta(days=4))
 
-        await asyncio.sleep(0.10)
+        await wait_until(lambda: not cal._schedule_view._loading)
         assert cal._schedule_view._loading == set()
         assert len(cal._schedule_view.sessions_for_day(week_start)) == 1
 
         # Manual reload_week must NOT be blocked by a wedged _loading entry
         cal._schedule_view.reload_week(week_start)
-        await asyncio.sleep(0.10)
+        await wait_until(lambda: not cal._schedule_view._loading)
         assert cal._schedule_view._loading == set()
         assert fetch_counts[week_start] >= 2
 
@@ -1278,10 +1286,7 @@ def test_day_tap_and_overlapping_month_swipe_never_cancel_or_wedge_inflight_week
             [boundary_monday], debounce_ms=250
         )
         # Wait past 250ms debounce until boundary_monday is mid-fetch in worker thread
-        for _ in range(40):
-            if entered_boundary.is_set():
-                break
-            await asyncio.sleep(0.02)
+        await wait_until(entered_boundary.is_set)
         assert entered_boundary.is_set()
         assert boundary_monday in cal._schedule_view._loading
 
@@ -1292,7 +1297,11 @@ def test_day_tap_and_overlapping_month_swipe_never_cancel_or_wedge_inflight_week
         )
         release_boundary.set()
 
-        await asyncio.sleep(0.42)
+        await wait_until(
+            lambda: bool(cal._schedule_view.sessions_for_day(boundary_monday))
+            and bool(cal._schedule_view.sessions_for_day(dec_monday_2))
+            and not cal._schedule_view._loading
+        )
         pending = [t for t in tasks if not t.done()]
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)

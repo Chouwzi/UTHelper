@@ -1068,11 +1068,12 @@ bool shouldForwardAppConsoleMessage(
 
 /// Returns true on platforms where `onCreateWindow` child `windowId` must be
 /// attached to an offstage `InAppWebView` sink (Android needs `WebViewTransport`
-/// to receive JS `window.open(url)` targets and release `resultMsg`; iOS and
+/// to receive JS `window.open(url)` targets and release `resultMsg`; Apple platforms and
 /// Windows otherwise fall back to navigating the main frame to blocked URLs).
 bool shouldAdoptAppPopupWindowSink(TargetPlatform platform) =>
     platform == TargetPlatform.android ||
     platform == TargetPlatform.iOS ||
+    platform == TargetPlatform.macOS ||
     platform == TargetPlatform.windows;
 
 /// Returns true when cookies installed after an initial timeout navigation should

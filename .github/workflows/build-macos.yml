@@ -1,0 +1,124 @@
+name: Build macOS app and DMG
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - '.github/workflows/build-macos.yml'
+      - 'pyproject.toml'
+      - 'src/**'
+      - 'extensions/flet_uth_quiz/**'
+      - 'scripts/*macos*.py'
+      - 'tests/test_macos*.py'
+  workflow_dispatch:
+    inputs:
+      build_environment:
+        description: Public configuration to verify in the packaged app
+        type: choice
+        options: [develop, release]
+        default: develop
+  workflow_call:
+    inputs:
+      release_version:
+        type: string
+        default: ''
+      build_environment:
+        type: string
+        default: develop
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-macos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            architecture: arm64
+            python_architecture: arm64
+          - runner: macos-15-intel
+            architecture: x64
+            python_architecture: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Select matching Xcode SDK on both architectures
+        run: |
+          set -euo pipefail
+          test -d /Applications/Xcode_26.2.app/Contents/Developer
+          sudo xcode-select --switch /Applications/Xcode_26.2.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+      - name: Install build tools
+        run: |
+          python -m pip install -e . pytest 'flet[cli]==0.86.5'
+          flet --version
+      - name: Build macOS application
+        env:
+          SENTRY_DSN: ${{ vars.SENTRY_DSN }}
+          POSTHOG_PROJECT_API_KEY: ${{ vars.POSTHOG_PROJECT_API_KEY }}
+          POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
+          BUILD_ENVIRONMENT: ${{ inputs.build_environment || 'develop' }}
+          PACKAGE_ID: ${{ inputs.release_version || github.sha }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python scripts/release_metadata.py --pyproject pyproject.toml --print-version)
+          if [ "$PACKAGE_ID" != "$GITHUB_SHA" ] && [ "$PACKAGE_ID" != "$VERSION" ]; then exit 1; fi
+          BUILD_NUMBER=$(python -c "from pathlib import Path; from scripts.release_metadata import read_project_version, release_build_number; print(release_build_number(read_project_version(Path('pyproject.toml'))))")
+          python scripts/release_metadata.py --pyproject pyproject.toml --runtime-output src/assets/release-version
+          python scripts/generate_public_runtime_config.py --sentry-dsn "$SENTRY_DSN" --posthog-key "$POSTHOG_PROJECT_API_KEY" --posthog-host "$POSTHOG_HOST" --output src/assets/diagnostics-config.json --build-environment "$BUILD_ENVIRONMENT" --package-format macos_app --distribution-channel macos --distribution-output src/assets/distribution-channel.json
+          python scripts/prepare_macos_template.py --output "$RUNNER_TEMP/uthelper-macos-template"
+          flet build macos --template "$RUNNER_TEMP/uthelper-macos-template/build" --arch "${{ matrix.python_architecture }}" --build-version "$VERSION" --build-number "$BUILD_NUMBER" --yes --verbose
+          find build/macos -type d -name '*.app' -prune -print | sort > "$RUNNER_TEMP/macos-apps.txt"
+          test "$(wc -l < "$RUNNER_TEMP/macos-apps.txt" | tr -d ' ')" -eq 1
+          APP=$(sed -n '1p' "$RUNNER_TEMP/macos-apps.txt")
+          test -f "$APP/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = 'io.github.chouwzi.uthelper'
+          STAGING="$RUNNER_TEMP/uthelper-macos-dmg"
+          mkdir -p "$STAGING"
+          ditto "$APP" "$STAGING/UTHelper.app"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create -volname UTHelper -srcfolder "$STAGING" -format UDZO -ov "UTHelper-${PACKAGE_ID}-macos-${{ matrix.architecture }}.dmg"
+          hdiutil verify "UTHelper-${PACKAGE_ID}-macos-${{ matrix.architecture }}.dmg"
+      - name: Test macOS-related contracts
+        run: |
+          python -m pytest tests/test_macos_support.py tests/test_macos_desktop.py tests/test_macos_edge_cases.py tests/test_macos_ci_isolation.py tests/test_macos_updates.py tests/test_macos_template.py tests/test_windows_notifier.py tests/test_distribution.py tests/test_notification_policy.py tests/test_calendar_week_view.py tests/test_release_hardening.py tests/test_sentry_distribution_channels.py tests/test_courses_reader_and_preview_server.py::test_loopback_previews_start_without_dns_discovery -q
+      - name: Launch application installed from DMG
+        env:
+          PACKAGE_ID: ${{ inputs.release_version || github.sha }}
+        run: |
+          VERSION=$(python scripts/release_metadata.py --pyproject pyproject.toml --print-version)
+          python scripts/smoke_macos_app.py "UTHelper-${PACKAGE_ID}-macos-${{ matrix.architecture }}.dmg" --evidence "$RUNNER_TEMP/macos-smoke" --expected-version "$VERSION" --architecture "${{ matrix.architecture }}"
+      - name: Upload macOS startup evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-startup-${{ matrix.architecture }}-${{ github.sha }}
+          path: ${{ runner.temp }}/macos-smoke
+          if-no-files-found: ignore
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-dmg-${{ matrix.architecture }}-${{ github.sha }}
+          path: |
+            UTHelper-${{ inputs.release_version || github.sha }}-macos-${{ matrix.architecture }}.dmg
+            UTHelper-${{ inputs.release_version || github.sha }}-macos-${{ matrix.architecture }}.dmg.verification.json
+          retention-days: 30
+          if-no-files-found: error

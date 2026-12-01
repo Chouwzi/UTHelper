@@ -901,6 +901,7 @@ void main() {
   test('shouldAdoptAppPopupWindowSink adopts Android, iOS, and Windows popup windowIds so JS window.open resolves cleanly', () {
     expect(shouldAdoptAppPopupWindowSink(TargetPlatform.android), isTrue);
     expect(shouldAdoptAppPopupWindowSink(TargetPlatform.iOS), isTrue);
+    expect(shouldAdoptAppPopupWindowSink(TargetPlatform.macOS), isTrue);
     expect(shouldAdoptAppPopupWindowSink(TargetPlatform.windows), isTrue);
     expect(shouldAdoptAppPopupWindowSink(TargetPlatform.linux), isFalse);
   });

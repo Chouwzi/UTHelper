@@ -330,7 +330,9 @@ class GitHubReleaseClient:
             manifest_assets = [
                 item
                 for item in assets
-                if isinstance(item, dict) and item.get("name") == _MANIFEST_NAME
+                if isinstance(item, dict) and item.get("name") == (
+                    'release-manifest-macos.json' if target.platform == 'macos' else _MANIFEST_NAME
+                )
             ]
             if len(manifest_assets) != 1:
                 return None

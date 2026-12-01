@@ -51,3 +51,16 @@ def test_sync_status_indicator_rejects_unknown_state():
 
     with pytest.raises(ValueError, match="Unsupported sync status"):
         indicator.set_state("purple", "Không hợp lệ")
+
+
+def test_logged_out_status_removes_account_counts_and_uses_neutral_color():
+    from gui.components.sync_status_indicator import SyncStatusIndicator
+    from gui.core.theme import C
+
+    indicator = SyncStatusIndicator('8 activities', state='success')
+    indicator.set_state('idle', 'Chưa đăng nhập')
+    indicator.refresh_theme()
+    assert indicator.text.value == 'Chưa đăng nhập'
+    assert indicator.control.label == 'Chưa đăng nhập'
+    assert not indicator.busy_shimmer.visible
+    assert indicator.static_dot.bgcolor == C.TEXT_SECONDARY

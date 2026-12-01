@@ -324,7 +324,8 @@ class _UthQuizPlayerControlState extends State<UthQuizPlayerControl> {
         _acquiredEnvironmentEpoch = acquired.sessionEpoch;
       } else if (!kIsWeb &&
           (defaultTargetPlatform == TargetPlatform.android ||
-              defaultTargetPlatform == TargetPlatform.iOS)) {
+              defaultTargetPlatform == TargetPlatform.iOS ||
+              defaultTargetPlatform == TargetPlatform.macOS)) {
         await _acquireMobileSession();
         if (_mobileSessionLease == null) {
           if (!_disposed) _emitError('webview_unavailable');
@@ -452,7 +453,8 @@ class _UthQuizPlayerControlState extends State<UthQuizPlayerControl> {
     }
     if (!kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.android ||
-            defaultTargetPlatform == TargetPlatform.iOS)) {
+            defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.macOS)) {
       await purgeQuizOriginCookies(_cookieManager(), _trustedOrigin);
       await purgeQuizOriginWebStorage(
         defaultTargetPlatform,

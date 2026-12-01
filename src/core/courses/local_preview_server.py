@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
@@ -318,6 +319,16 @@ class _PreviewThreadingHTTPServer(ThreadingHTTPServer):
         self.session_only = session_only
         self.bound_source = bound_source
         super().__init__(server_address, handler_cls)
+
+    def server_bind(self) -> None:
+        # HTTPServer's getfqdn() can trigger mDNS / Local Network consent on
+        # macOS and stall opening an entirely local document. The host is
+        # already known; no DNS discovery is needed for this loopback server.
+        if self.server_address[0] != '127.0.0.1':
+            raise ValueError('Preview server must bind only to IPv4 loopback')
+        TCPServer.server_bind(self)
+        self.server_name = 'localhost'
+        self.server_port = self.server_address[1]
 
     def handle_error(self, request: object, client_address: object) -> None:
         return

@@ -2494,6 +2494,7 @@ def test_prefetch_details_preserves_pending_submission_and_guards_account_epoch(
 def test_handle_logout_clears_all_account_state_and_never_uses_none_namespace(monkeypatch):
     import gui.app_controller as app_controller_module
     from config import settings
+    from gui.components.sync_status_indicator import SyncStatusIndicator
 
     events = []
     monkeypatch.setattr(settings, "UTH_USERNAME", "sv_A")
@@ -2574,6 +2575,11 @@ def test_handle_logout_clears_all_account_state_and_never_uses_none_namespace(mo
     controller._show_snackbar = lambda *a, **k: events.append("snack")
     controller._show_login_dialog = AsyncMock()
     controller.page = SimpleNamespace()
+    controller.cards_column = ft.ListView(controls=[ft.Text('private account activity')])
+    controller._reusable_cards = [object()]
+    controller._skeleton_visible = True
+    controller._update_footer = MagicMock()
+    controller._sync_status = SyncStatusIndicator('8 activities', state='success')
     scheduled = []
     controller._safe_run_task = lambda fn, *a, **k: scheduled.append((fn, a, k))
 
@@ -2584,6 +2590,11 @@ def test_handle_logout_clears_all_account_state_and_never_uses_none_namespace(mo
     assert settings.MOODLE_WS_TOKEN == ""
     assert settings.MOODLE_SESSION == ""
     assert controller.all_data == []
+    assert controller.cards_column.controls == []
+    assert controller._reusable_cards == []
+    assert controller._skeleton_visible is False
+    controller._update_footer.assert_called_once()
+    assert controller._sync_status.state == 'idle'
     assert controller._pending_updates == {}
     assert controller.orchestrator._thnn_activities_cache == []
     assert controller.orchestrator._last_thnn_fetch_ts == 0.0

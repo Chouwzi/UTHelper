@@ -26,6 +26,7 @@ def _detect_is_ios(sys_mod=sys) -> bool:
 IS_WINDOWS = sys.platform == "win32"
 IS_ANDROID = hasattr(sys, "_ANDROID_") or "android" in sys.platform.lower()
 IS_IOS = _detect_is_ios(sys)
+IS_MACOS = sys.platform == "darwin" and not IS_IOS
 IS_MOBILE = IS_ANDROID or IS_IOS
 IS_DESKTOP = not IS_MOBILE
 
@@ -110,6 +111,8 @@ def detect_platform(page=None):
         if IS_IOS
         else "windows"
         if IS_WINDOWS
+        else "macos"
+        if IS_MACOS
         else "other"
     )
     logger.info(

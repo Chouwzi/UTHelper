@@ -122,7 +122,7 @@ def test_public_config_schema_v2_roundtrip_and_legacy_schema_v1_backward_compat(
         {"release", "develop", "development"}
     )
     assert VALID_PACKAGE_FORMATS == frozenset(
-        {"aab", "apk", "msix", "exe_msi", "exe", "msi", "ipa", "ios_app", "source"}
+        {"aab", "apk", "msix", "exe_msi", "exe", "msi", "ipa", "ios_app", "macos_app", "source"}
     )
 
     # 2-arg call keeps exact 2-key schema 1 for backward compatibility

@@ -1440,6 +1440,10 @@ class CalendarView(ft.Container):
             if self._detail_filter_mode in ("week_classes", "tasks"):
                 self._detail_filter_mode = "day"
             self._week_start = selected - timedelta(days=selected.weekday())
+            # An absolute date can belong to a different week from the mounted
+            # pages (for example after switching view modes). Recenter before
+            # styling so the pager and day details describe the same week.
+            self._seed_period_pages()
             self._render_period_pages()
             self._render_week()
         else:

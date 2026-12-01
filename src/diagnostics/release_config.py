@@ -19,7 +19,7 @@ PUBLIC_CONFIG_FILENAME = "diagnostics-config.json"
 DEFAULT_DEV_POSTHOG_HOST = "https://us.i.posthog.com"
 VALID_BUILD_ENVIRONMENTS = frozenset({"release", "develop", "development"})
 VALID_PACKAGE_FORMATS = frozenset(
-    {"aab", "apk", "msix", "exe_msi", "exe", "msi", "ipa", "ios_app", "source"}
+    {"aab", "apk", "msix", "exe_msi", "exe", "msi", "ipa", "ios_app", "macos_app", "source"}
 )
 _SOURCE_ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 _EXPECTED_KEYS = frozenset(("schema_version", "sentry_dsn"))

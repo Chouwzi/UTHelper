@@ -36,6 +36,7 @@ class DistributionChannel(str, Enum):
     MSSTORE = "msstore"
     EXE_LTS = "exe_lts"
     IPA_LTS = "ipa_lts"
+    MACOS = "macos"
     SOURCE = "source"
 
 
@@ -143,6 +144,12 @@ def build_distribution_profile(
             android_package_id=None,
             store_product_id=None,
         )
+    if channel is DistributionChannel.MACOS:
+        return DistributionProfile(
+            channel=channel,
+            supports_github_self_update=True,
+            store_display_name="macOS",
+        )
     return DistributionProfile(
         channel=DistributionChannel.SOURCE,
         supports_github_self_update=True,
@@ -237,11 +244,12 @@ def resolve_distribution_channel(
     is_windows: bool | None = None,
     is_android: bool | None = None,
     is_ios: bool | None = None,
+    is_macos: bool | None = None,
     has_package_identity_fn: Callable[[], bool] | None = None,
     is_packaged: bool | None = None,
     pyproject_path: Path = _PROJECT_PYPROJECT,
 ) -> DistributionProfile:
-    if is_windows is None or is_android is None or is_ios is None:
+    if is_windows is None or is_android is None or is_ios is None or is_macos is None:
         import platform_utils
 
         if is_windows is None:
@@ -250,6 +258,8 @@ def resolve_distribution_channel(
             is_android = bool(platform_utils.IS_ANDROID)
         if is_ios is None:
             is_ios = bool(platform_utils.IS_IOS)
+        if is_macos is None:
+            is_macos = bool(platform_utils.IS_MACOS)
 
     env = os.environ if environ is None else environ
     if config_path is not None:
@@ -296,6 +306,8 @@ def resolve_distribution_channel(
         return build_distribution_profile(
             DistributionChannel.IPA_LTS if packaged else DistributionChannel.SOURCE
         )
+    if is_macos:
+        return build_distribution_profile(DistributionChannel.MACOS)
     return build_distribution_profile(DistributionChannel.SOURCE)
 
 

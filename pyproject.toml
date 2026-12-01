@@ -100,6 +100,26 @@ hide_window_on_start = true
 # PyWin32 compiled help is not used at runtime; retain every runtime module.
 package_files = ["**.chm"]
 
+# ── macOS desktop ──
+[tool.flet.macos]
+bundle_id = "io.github.chouwzi.uthelper"
+dependencies = [
+    "flet-uth-quiz==0.1.0",
+    "flet-webview==0.86.5",
+    "keyring>=25.0.0",
+    "pyobjc-framework-Cocoa>=11.0",
+    "pyobjc-framework-UserNotifications>=11.0",
+    "pypdfium2>=5.9.0",
+    "lxml>=6.1.0",
+    "filelock>=3.25.0",
+]
+
+[tool.flet.macos.dev_packages]
+flet-uth-quiz = "extensions/flet_uth_quiz"
+
+[tool.flet.macos.info]
+NSAppTransportSecurity = { NSAllowsLocalNetworking = true }
+
 # ── Android-specific configuration ──
 [tool.flet.android]
 legacy_packaging = true

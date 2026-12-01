@@ -295,6 +295,16 @@ def test_preview_server_serves_html_with_hardening_headers(preview_server: Local
     )
 
 
+def test_loopback_previews_start_without_dns_discovery(preview_server, monkeypatch):
+    def no_dns(*_args):
+        raise AssertionError('Local document previews must not perform DNS discovery')
+
+    monkeypatch.setattr(socket, 'getfqdn', no_dns)
+    url = preview_server.register_bytes(b'local document', 'text/plain')
+    assert urlsplit(url).hostname == '127.0.0.1'
+    assert _http_request(url, method='GET')[2] == b'local document'
+
+
 def test_preview_server_head_and_byte_ranges_for_pdf(preview_server: LocalPreviewServer):
     payload = b"0123456789"
     url = preview_server.register_bytes(payload, "application/pdf")
