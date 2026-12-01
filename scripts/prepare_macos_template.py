@@ -1,7 +1,7 @@
 """Keep the menu-bar owner alive when the final Mac window is hidden/closed.
 
-Use the exact upstream template matching Flet, with only its Mac termination
-policy changed. Windows, iOS, Android and their build templates are untouched.
+Use the exact upstream template matching Flet, changing its Mac termination and
+reopen policies. Windows, iOS, Android and their build templates are untouched.
 """
 import argparse
 import hashlib
@@ -17,6 +17,18 @@ TEMPLATE_URL = f'https://github.com/flet-dev/flet/releases/download/v{TEMPLATE_V
 DELEGATE = Path('build/{{cookiecutter.out_dir}}/macos/Runner/AppDelegate.swift')
 POLICY = ('override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {\n'
           '    return true\n  }')
+REOPEN = '''
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    guard let window = mainFlutterWindow else { return true }
+    if window.isMiniaturized {
+      window.deminiaturize(nil)
+    }
+    sender.unhide(nil)
+    window.makeKeyAndOrderFront(nil)
+    sender.activate(ignoringOtherApps: true)
+    return false
+  }'''
 
 
 def prepare_template(archive, output):
@@ -34,12 +46,12 @@ def prepare_template(archive, output):
         if sum(item.file_size for item in contents.infolist()) > 16 * 1024 * 1024:
             raise ValueError('Build template is too large')
         delegate = contents.read(DELEGATE.as_posix()).decode('utf-8')
-        if delegate.count(POLICY) != 1:
+        if delegate.count(POLICY) != 1 or 'applicationShouldHandleReopen' in delegate:
             raise ValueError('Unknown Mac application termination policy')
         output.mkdir(parents=True, exist_ok=True)
         contents.extractall(output)
     (output / DELEGATE).write_text(
-        delegate.replace(POLICY, POLICY.replace('return true', 'return false')),
+        delegate.replace(POLICY, POLICY.replace('return true', 'return false') + REOPEN),
         encoding='utf-8',
     )
     return output / 'build'
