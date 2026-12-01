@@ -276,6 +276,7 @@ def test_packaged_dependency_check_always_deletes_synthetic_keychain_entry(monke
     pytest.importorskip('pypdfium2')
     pytest.importorskip('lxml')
     keyring = pytest.importorskip('keyring')
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
     write = Mock()
     delete = Mock()
     monkeypatch.setattr(keyring, 'set_password', write)

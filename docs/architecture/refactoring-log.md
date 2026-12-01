@@ -2848,3 +2848,15 @@ rg -n "Wait-Process" scripts/test_windows_single_instance_e2e.ps1
   - `flutter analyze --no-pub` & `flutter test --no-pub` (`flet_uth_background_sync`): **0 issues, all tests passed**.
   - Full `pytest` suite (`tests`, `extensions/flet_uth_quiz/tests`, `extensions/flet_uth_background_sync/tests`): **All passed (0 failed)**.
 
+## macOS CI Smoke Telemetry Suppression & Keychain Guard (2026-12-01)
+
+- **Branch & Scope**: `fix/macos-ci-telemetry-guard` (base `feature/macos-app`) — `src/main.py`, `src/platform_utils/macos_runtime_check.py`, `tests/test_macos_edge_cases.py`, `tests/test_macos_desktop.py`, `docs/architecture/refactoring-log.md`.
+- **Root Causes & Changes**:
+  - Added `_is_macos_ci_native_check()` in `src/main.py`, requiring **both** `GITHUB_ACTIONS == "true"` and `UTHELPER_MACOS_NATIVE_CHECK == "1"` on non-iOS macOS before executing `verify_native_dependencies()` / `verify_desktop_ui()`.
+  - Suppressed Sentry (`create_default_runtime`) and PostHog (`create_default_analytics_runtime`) bootstrap during packaged macOS CI smoke runs so CI flakes never pollute Sentry `develop`/`release` (`UTHELPER-1H`, `1K`, `1N`) or PostHog.
+  - Added defense-in-depth `GITHUB_ACTIONS == "true"` guard at the top of `verify_native_dependencies()` in `src/platform_utils/macos_runtime_check.py` so real user Keychains are never mutated outside GitHub Actions.
+- **Verification**:
+  - Strict TDD (`RED` -> `GREEN`) on `tests/test_macos_edge_cases.py` and `tests/test_macos_desktop.py`.
+  - Verified full `pytest` suite and `python -m ruff check src tests scripts`.
+
+

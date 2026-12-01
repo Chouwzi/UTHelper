@@ -166,3 +166,62 @@ def test_partial_menu_installation_removes_status_item(notification_delegate, mo
     completed.assert_called_once_with(False)
     status_bar.removeStatusItem_.assert_called_once_with(status_bar.statusItemWithLength_.return_value)
     assert menu.item is None and menu.target is None
+
+
+@pytest.mark.parametrize(
+    ('platform_name', 'environ', 'expected'),
+    [
+        ('darwin', {'UTHELPER_MACOS_NATIVE_CHECK': '1'}, False),
+        ('darwin', {'UTHELPER_MACOS_NATIVE_CHECK': '1', 'GITHUB_ACTIONS': 'false'}, False),
+        ('darwin', {'GITHUB_ACTIONS': 'true'}, False),
+        ('win32', {'UTHELPER_MACOS_NATIVE_CHECK': '1', 'GITHUB_ACTIONS': 'true'}, False),
+        ('darwin', {'UTHELPER_MACOS_NATIVE_CHECK': '1', 'GITHUB_ACTIONS': 'true'}, True),
+    ],
+)
+def test_macos_ci_native_check_requires_github_actions_and_flag(platform_name, environ, expected):
+    import src.main as application
+
+    assert application._is_macos_ci_native_check(
+        platform_name=platform_name,
+        environ=environ,
+    ) is expected
+
+
+def test_verify_native_dependencies_refuses_keychain_access_outside_github_actions(monkeypatch):
+    monkeypatch.delenv('GITHUB_ACTIONS', raising=False)
+    keyring = pytest.importorskip('keyring')
+    write = Mock(side_effect=AssertionError('Keychain must not be touched outside CI'))
+    monkeypatch.setattr(keyring, 'set_password', write)
+    from platform_utils.macos_runtime_check import verify_native_dependencies
+
+    with pytest.raises(RuntimeError, match='CI'):
+        verify_native_dependencies()
+    write.assert_not_called()
+
+
+def test_macos_ci_smoke_suppresses_sentry_and_posthog_bootstrap(monkeypatch):
+    import src.main as application
+    import flet as ft
+
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    monkeypatch.setenv('UTHELPER_MACOS_NATIVE_CHECK', '1')
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    monkeypatch.setattr(sys, '_IOS_', False, raising=False)
+    monkeypatch.setattr(application, '_TEST_MODE', False)
+    monkeypatch.setattr(application, '_is_source_checkout', lambda _path: False)
+    monkeypatch.setattr(application, '_exit_main_process', lambda code: None)
+
+    sentry_factory = Mock(side_effect=AssertionError('Sentry must be suppressed during macOS CI smoke'))
+    posthog_factory = Mock(side_effect=AssertionError('PostHog must be suppressed during macOS CI smoke'))
+    monkeypatch.setattr(application, 'create_default_runtime', sentry_factory)
+    monkeypatch.setattr(application, 'create_default_analytics_runtime', posthog_factory)
+    monkeypatch.setattr(
+        'platform_utils.macos_instance.bootstrap_macos_instance',
+        lambda *_args, **_kwargs: SimpleNamespace(exit_code=None, broker=None, force_visible=True),
+    )
+    monkeypatch.setattr(ft, 'run', lambda *args, **kwargs: None)
+
+    application.main()
+
+    sentry_factory.assert_not_called()
+    posthog_factory.assert_not_called()

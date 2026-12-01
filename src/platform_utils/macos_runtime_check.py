@@ -278,6 +278,8 @@ async def verify_desktop_ui(controller):
 
 
 def verify_native_dependencies():
+    if os.environ.get('GITHUB_ACTIONS') != 'true':
+        raise RuntimeError('Native dependency diagnostics require a disposable CI runner')
     import keyring
     import pypdfium2 as pdf
     from lxml import etree
