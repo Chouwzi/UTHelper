@@ -499,22 +499,7 @@ class DocumentReaderView(ft.Container):
             self._set_body_content(self._build_body())
             safe_control_update(self)
 
-        page = self._get_page()
-        if page is not None and callable(getattr(page, "run_task", None)):
-            try:
-                asyncio.get_running_loop()
-                _apply()
-                return
-            except RuntimeError:
-                async def _run() -> None:
-                    _apply()
-
-                try:
-                    page.run_task(_run)
-                    return
-                except Exception:
-                    pass
-        _apply()
+        marshal_to_ui(self, _apply, page=self._get_page())
 
     def _build_webview(self, url: str) -> Optional[ft.Control]:
         if self._webview_builder is None or self._webview_failed:
@@ -2099,7 +2084,14 @@ class DocumentReaderView(ft.Container):
         pages_controls: list[list[ft.Control]] = [[]]
         pending_md: list[str] = []
         pending_anchor: Optional[str] = None
+        seen_anchors: set[str] = set()
         match_count = 0
+
+        def _claim_scroll_key(anchor: Optional[str]) -> Optional[ft.ScrollKey]:
+            if not anchor or anchor in seen_anchors:
+                return None
+            seen_anchors.add(anchor)
+            return ft.ScrollKey(anchor)
 
         def _cur_page() -> list[ft.Control]:
             return pages_controls[-1]
@@ -2117,7 +2109,7 @@ class DocumentReaderView(ft.Container):
             )
             _cur_page().append(
                 ft.Container(
-                    key=ft.ScrollKey(pending_anchor) if pending_anchor else None,
+                    key=_claim_scroll_key(pending_anchor),
                     content=md_widget,
                 )
             )
@@ -2136,7 +2128,7 @@ class DocumentReaderView(ft.Container):
                 bdr = ft.Border.only(bottom=ft.BorderSide(1, border_color))
             has_box_pad = bool(block.bg_color or block.has_box_border)
             return ft.Container(
-                key=ft.ScrollKey(block.anchor_id) if block.anchor_id else None,
+                key=_claim_scroll_key(block.anchor_id),
                 margin=ft.Margin.only(top=top_pad, bottom=bot_pad) if (top_pad or bot_pad) else None,
                 padding=ft.Padding(
                     left=left_pad + (8 if has_box_pad else 0),
@@ -3116,19 +3108,25 @@ class DocumentReaderView(ft.Container):
             converted.markdown_text or "(Tài liệu trống)",
             converted.outline,
         )
-        section_controls: list[ft.Control] = [
-            ft.Container(
-                key=ft.ScrollKey(anchor_id) if anchor_id else None,
-                content=ft.Markdown(
-                    md_chunk,
-                    selectable=True,
-                    extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-                    md_style_sheet=md_style,
-                    on_tap_link=lambda e: self._handle_link_tap(str(getattr(e, "data", "") or "")),
-                ),
+        seen_md_anchors: set[str] = set()
+        section_controls: list[ft.Control] = []
+        for anchor_id, md_chunk in sections:
+            scroll_key = None
+            if anchor_id and anchor_id not in seen_md_anchors:
+                seen_md_anchors.add(anchor_id)
+                scroll_key = ft.ScrollKey(anchor_id)
+            section_controls.append(
+                ft.Container(
+                    key=scroll_key,
+                    content=ft.Markdown(
+                        md_chunk,
+                        selectable=True,
+                        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
+                        md_style_sheet=md_style,
+                        on_tap_link=lambda e: self._handle_link_tap(str(getattr(e, "data", "") or "")),
+                    ),
+                )
             )
-            for anchor_id, md_chunk in sections
-        ]
         list_view = ft.ListView(
             expand=True,
             build_controls_on_demand=False,

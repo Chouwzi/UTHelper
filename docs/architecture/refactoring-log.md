@@ -2848,3 +2848,19 @@ rg -n "Wait-Process" scripts/test_windows_single_instance_e2e.ps1
   - `flutter analyze --no-pub` & `flutter test --no-pub` (`flet_uth_background_sync`): **0 issues, all tests passed**.
   - Full `pytest` suite (`tests`, `extensions/flet_uth_quiz/tests`, `extensions/flet_uth_background_sync/tests`): **All passed (0 failed)**.
 
+## Flet 0.86.5 Patch Hardening & Reviewed Flutter Bridge Diagnostics (2026-12-01)
+
+- **Branch & Scope**: `fix/v271-flutter-patch-and-diagnostics` (stacked on `revert/pr-169-flutter-diagnostics`) — `src/gui/flet_compat.py`, `src/gui/components/courses/activity_views.py`, `src/gui/components/courses/document_reader_view.py`, `src/diagnostics/{redaction,runtime,transport}.py`, `docs/PRIVACY.md`, `tests/{test_flet_patch_hardening,test_diagnostic_runtime}.py`, `docs/architecture/refactoring-log.md`.
+- **Root Causes & Changes**:
+  - **Flet `0.86.5` `Control.applyPatch` / `List.removeAt` / `Object.noSuchMethod` hardening (`UTHELPER-1D`, `UTHELPER-1G`, `UTHELPER-1J`, `UTHELPER-1P`)**:
+    - Added idempotent duplicate-reconciliation-key guard on `flet.controls.object_patch.DiffBuilder._compare_values` inside `patch_flet()` (`src/gui/flet_compat.py`) so lists with duplicate explicit keys or shared control instances fall back cleanly to Flet's native full-list replacement instead of emitting out-of-bounds Move/Remove ops while preserving incremental reconciliation for all unique-key lists.
+    - Added per-session `threading.RLock` serialization on `flet.messaging.session.Session.patch_control` inside `patch_flet()` (`src/gui/flet_compat.py`) so diff computation, `__index` updates, and MsgPack framing execute atomically in FIFO wire order.
+    - Fixed concrete UTHelper duplicate `ScrollKey` emitters in `QuizActivityView` (`src/gui/components/courses/activity_views.py`: multiple `"Thông tin"` description blocks previously shared `ScrollKey("quiz-q-Thông tin")`) and `DocumentReaderView` (`src/gui/components/courses/document_reader_view.py`: deduplicated `anchor_id` keys across DOCX and Markdown lists, and routed `_fallback_from_webview` through `marshal_to_ui`).
+  - **Flutter Bridge Diagnostics (`HIGH-02`, `MEDIUM-04` superseding PR #169)**:
+    - Stopped `_capture_enabled_exception` (`src/diagnostics/runtime.py`) from attaching/consuming pending Windows Application Error evidence on `DiagnosticMechanism.FLUTTER` records (preventing silent stripping of Flutter stack frames when `unclean_previous_exit=true`) and set `data_source=DiagnosticSource.FLUTTER` alongside `screen=UNKNOWN`, `operation=None`, `breadcrumbs=()`.
+    - Expanded `_FLUTTER_STACK_LOCATIONS` (`src/diagnostics/redaction.py`) to 17 exact, source-reviewed Dart core and Flet `0.86.5` (`control.dart`, `flet_backend.dart`) symbols; excluded `unclean_previous_exit` from Flutter report fingerprints so identical Flutter crashes unify (`UTHELPER-1D` / `UTHELPER-1G`); omitted `lineno` and set `in_app=False` on Flutter frames in `src/diagnostics/transport.py`; updated `docs/PRIVACY.md`.
+- **Verification**:
+  - Strict TDD (`RED` -> `GREEN`) verified on `tests/test_flet_patch_hardening.py` and `tests/test_diagnostic_runtime.py`.
+  - Verified full `pytest` suite (`tests`, `extensions/flet_uth_quiz/tests`, `extensions/flet_uth_background_sync/tests`) and `ruff check src tests scripts`.
+
+
