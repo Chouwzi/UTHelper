@@ -950,7 +950,7 @@ def test_adaptive_mode_bar_hides_schedule_tab_on_mobile_and_falls_back_to_week_o
     assert desktop_cal._week_start == target_selected - timedelta(days=target_selected.weekday())
 
 
-def test_shift_bars_and_compact_room_badge_handle_cancelled_only_vs_mixed_shifts():
+def test_shift_bars_and_compact_room_badge_handle_cancelled_only_vs_mixed_shifts(monkeypatch):
     from gui.components.calendar_view import (
         classify_session_shift,
         compact_room_badge_text,
@@ -959,6 +959,14 @@ def test_shift_bars_and_compact_room_badge_handle_cancelled_only_vs_mixed_shifts
 
     monday = date(2026, 11, 23)
     tuesday = monday + timedelta(days=1)
+
+    class CalendarDate(date):
+        @classmethod
+        def today(cls):
+            return monday
+
+    # Switching modes returns to today. Keep that week aligned with the fixtures.
+    monkeypatch.setattr("gui.components.calendar_view.date", CalendarDate)
 
     s_morn_edge = _class_session(monday, start_hm=(11, 59), end_hm=(12, 30))
     s_aft_start = _class_session(monday, start_hm=(12, 0), end_hm=(14, 30))
