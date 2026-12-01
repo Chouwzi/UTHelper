@@ -30,6 +30,15 @@ _MAX_IDENTIFIER = 128
 _MAX_PATH = 240
 _MAX_FRAMES = 40
 _FINGERPRINT_FRAMES = 8
+# Exact, source-reviewed names from the Windows runner's pinned Flet version.
+# A bridge file's symbol syntax alone is insufficient to trust its contents.
+_FLUTTER_STACK_LOCATIONS = {
+    "List.removeAt": ("dart.core", "list.dart"),
+    "Object.noSuchMethod": ("dart.core", "object.dart"),
+    "Control.applyPatch": ("flet.control", "models/control.dart"),
+    "FletBackend._onPatchControl": ("flet.backend", "flet_backend.dart"),
+    "FletBackend._onMessage": ("flet.backend", "flet_backend.dart"),
+}
 _REDACTION_MARKER = "[redacted]"
 _SAFE_FRAGMENT_DELIMITERS = frozenset(" \t\r\n,;(){}<>\"'")
 
@@ -231,6 +240,7 @@ def build_report(
     operation: DiagnosticAction | None = None,
     data_source: DiagnosticSource | None = None,
     breadcrumbs: tuple[DiagnosticBreadcrumb, ...] = (),
+    flutter_symbols: tuple[str, ...] = (),
 ) -> DiagnosticReport:
     """Build one immutable report from exception metadata, never its message.
 
@@ -259,6 +269,18 @@ def build_report(
             for key, value in exception_detail.model_dump(exclude_none=True).items()
         )
     fingerprint = sha256("|".join(fingerprint_parts).encode("utf-8")).hexdigest()
+    if mechanism is DiagnosticMechanism.FLUTTER and flutter_symbols:
+        # Dart stacks are fault-first. Sentry expects the innermost frame last.
+        # Retain the existing issue fingerprint when adding diagnostic context.
+        flutter_frames = []
+        for symbol in reversed(flutter_symbols[:16]):
+            location = _FLUTTER_STACK_LOCATIONS.get(symbol)
+            if location is not None:
+                module, path = location
+                flutter_frames.append(
+                    DiagnosticFrame(module=module, function=symbol, relative_path=path, line=0)
+                )
+        frames = tuple(flutter_frames)
 
     return DiagnosticReport(
         schema_version=SCHEMA_VERSION,

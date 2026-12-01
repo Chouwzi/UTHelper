@@ -2848,3 +2848,8 @@ rg -n "Wait-Process" scripts/test_windows_single_instance_e2e.ps1
   - `flutter analyze --no-pub` & `flutter test --no-pub` (`flet_uth_background_sync`): **0 issues, all tests passed**.
   - Full `pytest` suite (`tests`, `extensions/flet_uth_quiz/tests`, `extensions/flet_uth_background_sync/tests`): **All passed (0 failed)**.
 
+## Flutter bridge diagnostic frames (2026-12-01)
+
+- **Scope**: `src/diagnostics/{redaction,runtime,transport}.py`, `tests/test_diagnostic_runtime.py`, and `docs/PRIVACY.md`.
+- The Windows bridge retained sanitized Dart symbols locally, then discarded the caller symbols when building the Sentry report. The report now preserves a fixed allow-list of Dart and Flet frames in caller-to-fault order. Issue grouping remains compatible with existing reports.
+- **Verification**: The new bridge-to-envelope regression failed on the release baseline with a missing stack trace. After the change, the focused diagnostics and Sentry channel suite passed and Ruff reported no violations.
