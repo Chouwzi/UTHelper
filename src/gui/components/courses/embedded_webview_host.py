@@ -1794,6 +1794,7 @@ class WindowsWebView2Dock:
         self._ready = True
         self._paint_ready = False
         self._paint_deadline = 0.0
+        self._bind_controller_accelerator_keys(ctrl)
         self._bind_events(core)
         self._apply_window_bounds()
         ctrl.is_visible = self._effective_visible()
@@ -1984,6 +1985,51 @@ class WindowsWebView2Dock:
                 self._committed_url = src_str
             return src_str
         return str(raw_src or "")
+
+    def _bind_controller_accelerator_keys(
+        self,
+        ctrl: Any,
+        *,
+        user32_mod: Any | None = None,
+    ) -> None:
+        """Hand foreground back to the main UTHelper HWND when a Windows key is pressed.
+
+        ``WindowsWebView2Dock`` is an owned ``WS_POPUP | WS_EX_TOOLWINDOW``
+        window without ``WS_THICKFRAME``. If it remains the foreground window
+        while the user presses ``Win + Arrow`` / ``Win + Z``, Windows Shell
+        ignores the snap shortcut. Transferring foreground focus to
+        ``self._parent_hwnd`` on ``VK_LWIN``/``VK_RWIN`` key-down (without
+        marking the event handled) lets Windows Snap target the main app window
+        while keeping normal WebView keyboard input untouched.
+        """
+        add_accel = getattr(ctrl, "add_accelerator_key_pressed", None)
+        if not callable(add_accel):
+            return
+
+        vk_win_keys = (0x5B, 0x5C)  # VK_LWIN, VK_RWIN
+        key_down_kinds = (0, 2)  # KEY_DOWN, SYSTEM_KEY_DOWN
+
+        def _on_accelerator_key_pressed(_sender: Any, args: Any) -> None:
+            try:
+                raw_vk = getattr(args, "virtual_key", None)
+                raw_kind = getattr(args, "key_event_kind", None)
+                if raw_vk is None or raw_kind is None:
+                    return
+                if int(raw_vk) not in vk_win_keys or int(raw_kind) not in key_down_kinds:
+                    return
+                parent = int(getattr(self, "_parent_hwnd", 0) or 0)
+                if not parent:
+                    return
+                u32 = user32_mod if user32_mod is not None else ctypes.windll.user32
+                if u32.IsWindow(parent):
+                    u32.SetForegroundWindow(parent)
+            except Exception:
+                pass
+
+        try:
+            add_accel(_on_accelerator_key_pressed)
+        except Exception as exc:
+            logger.debug("WebView2 accelerator key hook skipped: %s", exc)
 
     def _bind_events(self, core: Any) -> None:
         try:
