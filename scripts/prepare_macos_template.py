@@ -19,7 +19,7 @@ POLICY = ('override func applicationShouldTerminateAfterLastWindowClosed(_ sende
           '    return true\n  }')
 REOPEN = '''
 
-  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+  override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     guard let window = mainFlutterWindow else { return true }
     if window.isMiniaturized {
       window.deminiaturize(nil)
