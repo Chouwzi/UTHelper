@@ -13,6 +13,7 @@ from core.academic_radar import (
     SemesterNormalizer,
 )
 from core.academic_radar.gpa_planner import cumulative_gpa4
+from core.portal_client import PortalAuthenticationError
 
 
 def test_academic_grade_service_daily_cache(tmp_path):
@@ -29,6 +30,7 @@ def test_academic_grade_service_daily_cache(tmp_path):
             "diems": [],
         }
     ]
+    mock_portal.fetch_current_semester_courses.return_value = ("", [])
 
     result = service.load_academic_data("student1", "pass1")
     assert len(result) == 1
@@ -40,6 +42,7 @@ def test_academic_grade_service_daily_cache(tmp_path):
     result_cached = service.load_academic_data("student1", "pass1")
     assert len(result_cached) == 1
     assert mock_portal.fetch_full_transcript.call_count == 1  # Still 1!
+    assert mock_portal.fetch_current_semester_courses.call_count == 1
 
     # 3. Different user never reuses student1's cache
     result_other = service.load_academic_data("student2", "pass2")
@@ -50,6 +53,360 @@ def test_academic_grade_service_daily_cache(tmp_path):
     result_forced = service.load_academic_data("student1", "pass1", force_refresh=True)
     assert len(result_forced) == 1
     assert mock_portal.fetch_full_transcript.call_count == 3
+
+
+def test_current_semester_registration_is_cached_once_per_day_even_without_grades(tmp_path):
+    portal = MagicMock()
+    portal.fetch_full_transcript.return_value = [
+        {"id": 1, "tenDot": "HK1 2025-2026", "tongKetDot": {}, "diems": []}
+    ]
+    portal.fetch_current_semester_courses.return_value = (
+        "Học kỳ 2 năm học 2025-2026",
+        [
+            {
+                "maHocPhan": "CS101",
+                "maLopHocPhan": "CS10101",
+                "tenMonHoc": "Cơ sở dữ liệu",
+                "soTinChi": 3,
+            }
+        ],
+    )
+    service = AcademicGradeService(portal_client=portal, cache_dir=tmp_path)
+
+    first = service.load_academic_data("student-cache", "password")
+    second = service.load_academic_data("student-cache", "password")
+
+    assert [semester.name for semester in first] == [
+        "Học kỳ 2 năm học 2025-2026",
+        "HK1 2025-2026",
+    ]
+    assert [semester.name for semester in second] == [semester.name for semester in first]
+    assert len(first[0].courses) == 1
+    assert first[0].courses[0].final_grade is None
+    portal.fetch_full_transcript.assert_called_once()
+    portal.fetch_current_semester_courses.assert_called_once()
+
+
+def test_current_semester_empty_course_list_does_not_insert_blank_term(tmp_path):
+    portal = MagicMock()
+    service = AcademicGradeService(portal_client=portal, cache_dir=tmp_path)
+    semester = SemesterGradeData(id=1, name="HK1 2025-2026", summary={}, courses=[])
+
+    merged = service.merge_current_semester_courses(
+        [semester], "Học kỳ 2 năm học 2025-2026", []
+    )
+
+    assert merged == [semester]
+
+
+def test_current_semester_merge_keeps_registered_courses_without_inventing_grades(tmp_path):
+    service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
+    transcript = SemesterGradeData(
+        id=1,
+        name="Học kỳ 1 năm học 2025-2026",
+        summary={},
+        courses=[
+            CourseGradeItem(
+                "grade-1", "CS101", "Cơ sở dữ liệu", 3,
+                final_grade=8.5, subject_code="CS10", class_code="CS1001",
+            )
+        ],
+    )
+    registrations = [
+        {"maHocPhan": "CS10", "maLopHocPhan": "CS1001", "tenMonHoc": "Cơ sở dữ liệu", "soTinChi": 3},
+        {"maHocPhan": "CS20", "maLopHocPhan": "CS2001", "tenMonHoc": "Mạng máy tính", "soTinChi": 3},
+    ]
+
+    merged = service.merge_current_semester_courses(
+        [transcript], "Học kỳ 2 năm học 2025-2026", registrations
+    )
+
+    assert [semester.name for semester in merged] == [
+        "Học kỳ 2 năm học 2025-2026",
+        "Học kỳ 1 năm học 2025-2026",
+    ]
+    assert [course.subject_code for course in merged[0].courses] == ["CS10", "CS20"]
+    assert merged[0].courses[0].final_grade is None
+    assert all(course.final_grade is None for course in merged[0].courses)
+
+
+def test_current_semester_merge_does_not_match_unrelated_codes_by_prefix(tmp_path):
+    service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
+    transcript = SemesterGradeData(
+        id=1,
+        name="HK2 2025-2026",
+        summary={},
+        courses=[
+            CourseGradeItem(
+                "grade-1", "CS101", "Unrelated subject", 3,
+                final_grade=9.5, subject_code="CS10", class_code="CS1001",
+            )
+        ],
+    )
+
+    merged = service.merge_current_semester_courses(
+        [transcript],
+        "Học kỳ 2 năm học 2025-2026",
+        [{"maHocPhan": "CS100", "maLopHocPhan": "CS10001", "tenMonHoc": "Other subject", "soTinChi": 3}],
+    )
+
+    assert len(merged[0].courses) == 2
+    assert merged[0].courses[0].final_grade is None
+    assert merged[0].courses[1].final_grade == 9.5
+
+
+def test_current_semester_merge_keeps_same_name_courses_with_distinct_codes_separate(
+    tmp_path,
+):
+    service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
+    transcript = SemesterGradeData(
+        id=1,
+        name="HK2 2025-2026",
+        summary={},
+        courses=[
+            CourseGradeItem(
+                "lab", "LAB101", "Programming", 1,
+                final_grade=9.0, subject_code="LAB101", class_code="LAB10101",
+            )
+        ],
+    )
+
+    merged = service.merge_current_semester_courses(
+        [transcript],
+        "Học kỳ 2 năm học 2025-2026",
+        [
+            {"maHocPhan": "LEC101", "maLopHocPhan": "LEC10101", "tenMonHoc": "Programming", "soTinChi": 2},
+            {"maHocPhan": "LAB101", "maLopHocPhan": "LAB10101", "tenMonHoc": "Programming", "soTinChi": 1},
+        ],
+    )
+
+    by_subject = {course.subject_code: course for course in merged[0].courses}
+    assert set(by_subject) == {"LEC101", "LAB101"}
+    assert by_subject["LEC101"].final_grade is None
+    assert by_subject["LAB101"].final_grade == 9.0
+
+
+def test_current_semester_cache_survives_registration_refresh_network_error(tmp_path):
+    portal = MagicMock()
+    portal.fetch_full_transcript.return_value = []
+    registered = (
+        "Học kỳ 2 năm học 2025-2026",
+        [{"maHocPhan": "CS101", "maLopHocPhan": "CS10101", "tenMonHoc": "Cơ sở dữ liệu", "soTinChi": 3}],
+    )
+    portal.fetch_current_semester_courses.side_effect = [registered, ConnectionError("offline")]
+    service = AcademicGradeService(portal_client=portal, cache_dir=tmp_path)
+
+    initial = service.load_academic_data("student-preserve", "password")
+    refreshed = service.load_academic_data(
+        "student-preserve", "password", force_refresh=True
+    )
+    reopened = service.load_academic_data("student-preserve", "password")
+
+    assert [semester.name for semester in initial] == [
+        "Học kỳ 2 năm học 2025-2026"
+    ]
+    assert [semester.name for semester in refreshed] == [
+        "Học kỳ 2 năm học 2025-2026"
+    ]
+    assert [semester.name for semester in reopened] == [
+        "Học kỳ 2 năm học 2025-2026"
+    ]
+    assert len(reopened[0].courses) == 1
+    assert reopened[0].courses[0].final_grade is None
+    assert portal.fetch_current_semester_courses.call_count == 2
+
+
+def test_moodle_shortname_class_code_matches_portal_registration_and_keeps_credits(
+    tmp_path,
+):
+    service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
+    registration_semesters = service.merge_current_semester_courses(
+        [],
+        "Học kỳ 1 năm học 2026-2027",
+        [
+            {
+                "maHocPhan": "0120121137",
+                "maLopHocPhan": "012012113707",
+                "tenMonHoc": "Quản trị doanh nghiệp CNTT",
+                "soTinChi": 3,
+            }
+        ],
+    )
+    moodle_semesters = service.create_semester_from_moodle_grades(
+        [
+            {
+                "courseid": 707,
+                "coursename": "Quản trị doanh nghiệp CNTT",
+                "shortname": "[TT]_HKI2026-2027_Quản trị doanh nghiệp CNTT_012012113707",
+                "grade": "8.5",
+            }
+        ],
+        {},
+    )
+
+    merged = service.merge_registration_semesters_into_moodle_grades(
+        moodle_semesters, registration_semesters
+    )
+
+    assert len(merged) == 1
+    assert len(merged[0].courses) == 1
+    assert merged[0].courses[0].credits == 3
+    assert merged[0].courses[0].final_grade == pytest.approx(8.5)
+
+
+@pytest.mark.parametrize(
+    ("moodle_rows", "expected_current_grade"),
+    [
+        (
+            [
+                {
+                    "courseid": 707,
+                    "coursename": "Quản trị doanh nghiệp CNTT",
+                    "shortname": "[TT]_HKII2025-2026_Quản trị doanh nghiệp CNTT_012012113701",
+                    "grade": "4.0",
+                },
+                {
+                    "courseid": 708,
+                    "coursename": "Quản trị doanh nghiệp CNTT",
+                    "shortname": "[TT]_HKI2026-2027_Quản trị doanh nghiệp CNTT_012012113707",
+                    "grade": "8.5",
+                },
+            ],
+            8.5,
+        ),
+        (
+            [
+                {
+                    "courseid": 708,
+                    "coursename": "Quản trị doanh nghiệp CNTT",
+                    "shortname": "[TT]_HKI2026-2027_Quản trị doanh nghiệp CNTT_012012113707",
+                    "grade": "8.5",
+                },
+                {
+                    "courseid": 707,
+                    "coursename": "Quản trị doanh nghiệp CNTT",
+                    "shortname": "[TT]_HKII2025-2026_Quản trị doanh nghiệp CNTT_012012113701",
+                    "grade": "4.0",
+                },
+            ],
+            8.5,
+        ),
+        (
+            [
+                {
+                    "courseid": 707,
+                    "coursename": "Quản trị doanh nghiệp CNTT",
+                    "shortname": "[TT]_HKII2025-2026_Quản trị doanh nghiệp CNTT_012012113701",
+                    "grade": "4.0",
+                }
+            ],
+            None,
+        ),
+    ],
+    ids=["old-term-first", "current-term-first", "old-term-only"],
+)
+def test_moodle_grades_merge_only_into_matching_registration_term(
+    tmp_path, moodle_rows, expected_current_grade
+):
+    service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
+    registration_semesters = service.merge_current_semester_courses(
+        [],
+        "Học kỳ 1 năm học 2026-2027",
+        [
+            {
+                "maHocPhan": "0120121137",
+                "maLopHocPhan": "012012113707",
+                "tenMonHoc": "Quản trị doanh nghiệp CNTT",
+                "soTinChi": 3,
+            }
+        ],
+    )
+
+    moodle_semesters = service.create_semester_from_moodle_grades(moodle_rows, {})
+    merged = service.merge_registration_semesters_into_moodle_grades(
+        moodle_semesters, registration_semesters
+    )
+
+    current = next(semester for semester in merged if "2026-2027" in semester.name)
+    assert len(current.courses) == 1
+    assert current.courses[0].credits == 3
+    if expected_current_grade is None:
+        assert current.courses[0].final_grade is None
+    else:
+        assert current.courses[0].final_grade == pytest.approx(expected_current_grade)
+
+    previous = next(semester for semester in merged if "2025-2026" in semester.name)
+    assert len(previous.courses) == 1
+    assert previous.courses[0].final_grade == pytest.approx(4.0)
+
+
+def test_current_semester_merge_matches_portal_term_and_vietnamese_course_name(tmp_path):
+    service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
+    transcript = service._normalizer.normalize_transcript(
+        [
+            {
+                "id": 2,
+                "tenDot": "Học kỳ 2 năm học 2025-2026",
+                "tongKetDot": {},
+                "diems": [
+                    {
+                        "tenMonHoc": "Đại số",
+                        "soTinChi": 3,
+                        "diemTongKet": 8.0,
+                    }
+                ],
+            }
+        ]
+    )
+
+    merged = service.merge_current_semester_courses(
+        transcript,
+        "Hệ chính quy - Học kỳ 2 năm học 2025-2026",
+        [{"tenMonHoc": "Dai so", "soTinChi": 3}],
+    )
+
+    assert len(merged) == 1
+    assert len(merged[0].courses) == 1
+    assert merged[0].courses[0].final_grade == 8.0
+
+
+def test_current_semester_authentication_failure_clears_session_and_is_raised(tmp_path):
+    portal = MagicMock()
+    portal.fetch_full_transcript.return_value = []
+    portal.fetch_current_semester_courses.side_effect = PortalAuthenticationError()
+    service = AcademicGradeService(portal_client=portal, cache_dir=tmp_path)
+
+    with pytest.raises(PortalAuthenticationError):
+        service.load_academic_data("student-auth", "wrong-password")
+
+    portal.clear_session.assert_called_once()
+
+
+def test_current_semester_maintenance_keeps_transcript_and_is_cached_for_the_day(tmp_path):
+    from core.maintenance import MaintenanceNotice, UthMaintenanceError
+
+    portal = MagicMock()
+    portal.fetch_full_transcript.return_value = [
+        {
+            "id": 1,
+            "tenDot": "HK1 2025-2026",
+            "tongKetDot": {},
+            "diems": [{"maHocPhan": "CS101", "tenMonHoc": "Cơ sở dữ liệu", "diemTongKet": 8}],
+        }
+    ]
+    portal.fetch_current_semester_courses.side_effect = UthMaintenanceError(
+        MaintenanceNotice(source="portal", window_text="01h00 - 04h00")
+    )
+    service = AcademicGradeService(portal_client=portal, cache_dir=tmp_path)
+
+    first = service.load_academic_data("student-maintenance", "password")
+    second = service.load_academic_data("student-maintenance", "password")
+
+    assert len(first) == len(second) == 1
+    assert first[0].courses[0].final_grade == 8
+    assert service.last_maintenance_notice is not None
+    portal.fetch_full_transcript.assert_called_once()
+    portal.fetch_current_semester_courses.assert_called_once()
 
 
 def test_academic_grade_service_fallback_to_stale_cache_and_redacts_username(

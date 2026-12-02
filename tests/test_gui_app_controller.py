@@ -2648,6 +2648,97 @@ def test_show_grades_logged_out_has_no_attribute_error_and_respects_account_epoc
     assert shown == ["loading"]
 
 
+@pytest.mark.parametrize("load_source", ["live_empty", "daily_cache"])
+@pytest.mark.parametrize(
+    ("moodle_user_id", "moodle_courses", "expected_grade"),
+    [
+        (
+            "42",
+            [{"courseid": 101, "coursename": "Databases", "shortname": "CS10101", "grade": "8.5"}],
+            8.5,
+        ),
+        ("42", [], None),
+        (None, [], None),
+    ],
+    ids=["moodle-grade", "moodle-empty", "no-moodle-user"],
+)
+def test_show_grades_uses_moodle_grades_and_preserves_portal_registrations(
+    tmp_path, monkeypatch, load_source, moodle_user_id, moodle_courses, expected_grade
+):
+    from config import settings
+    from core.academic_radar import AcademicGradeService
+    from core.academic_radar.models import SemesterGradeData
+
+    monkeypatch.setattr(settings, "UTH_USERNAME", "student")
+    monkeypatch.setattr(settings, "UTH_PASSWORD", "password")
+
+    registrations = SemesterGradeData(
+        id="current",
+        name="Học kỳ 2 năm học 2025-2026",
+        summary={},
+        courses=AcademicGradeService(
+            portal_client=MagicMock(), cache_dir=tmp_path
+        )._normalizer.normalize_semester(
+            {
+                "id": "current",
+                "tenDot": "Học kỳ 2 năm học 2025-2026",
+                "danhSachMonHoc": [
+                    {"maHocPhan": "CS101", "maLopHocPhan": "CS10101", "tenMonHoc": "Databases", "soTinChi": 3},
+                    {"maHocPhan": "CS202", "maLopHocPhan": "CS20201", "tenMonHoc": "Networks", "soTinChi": 3},
+                ],
+            }
+        ).courses,
+    )
+    service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
+    service.load_academic_data = lambda **_kwargs: [registrations]
+    service.last_load_source = load_source
+    fetch_moodle_grades = MagicMock(return_value=(moodle_courses, {}))
+
+    shown = []
+    controller = AppController.__new__(AppController)
+    controller._account_epoch = 1
+    controller._grades_request_epoch = 0
+    controller._diag_screen = lambda *args, **kwargs: None
+    controller._diag_breadcrumb = lambda *args, **kwargs: None
+    controller._sync_rail_active = lambda: None
+    controller._academic_grade_service = service
+    controller.orchestrator = SimpleNamespace(
+        _get_userid=lambda: moodle_user_id,
+        moodle_service=SimpleNamespace(
+            fetch_all_grades=fetch_moodle_grades
+        ),
+    )
+    controller.view_manager = SimpleNamespace(
+        show_grades_loading=lambda: None,
+        show_academic_radar_data=lambda semesters, profiles, *_args: shown.append(
+            (semesters, profiles)
+        ),
+        show_credit_progress=lambda *_args: None,
+        show_grades_data=lambda *_args: pytest.fail(
+            "Expected Moodle grades to render in the academic radar"
+        ),
+    )
+
+    async def inline_to_thread(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(app_controller_module.asyncio, "to_thread", inline_to_thread)
+    asyncio.run(controller._show_grades(force_refresh=False))
+
+    assert len(shown) == 1
+    semesters, _profiles = shown[0]
+    assert len(semesters) == 1
+    assert semesters[0].name == "Học kỳ 2 năm học 2025-2026"
+    by_subject = {course.subject_code: course for course in semesters[0].courses}
+    assert set(by_subject) == {"CS101", "CS202"}
+    if expected_grade is None:
+        assert by_subject["CS101"].final_grade is None
+    else:
+        assert by_subject["CS101"].final_grade == pytest.approx(expected_grade)
+    assert by_subject["CS202"].final_grade is None
+    assert fetch_moodle_grades.call_count == (1 if moodle_user_id else 0)
+
+
 def test_check_grades_background_checks_course_grades_view_not_courses_view():
     ws_calls = []
     html_calls = []
