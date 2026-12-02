@@ -349,6 +349,9 @@ def test_flutter_package_registers_ios_user_notifications_adapter():
     assert "UNUserNotificationCenter" in swift
     assert 'case "import_activities"' in swift
     assert "seenScheduleKeys" in swift
+    assert "maximumClassScheduleNotificationRequests = 24" in swift
+    assert "maximumPendingNotificationRequests = 64" in swift
+    assert "candidates.prefix(Self.maximumClassScheduleNotificationRequests)" in swift
     assert "s.source_files = 'Classes/**/*.swift'" in podspec
 
 
@@ -473,5 +476,3 @@ def test_flutter_service_normalizes_method_channel_payloads_before_invoke():
     assert "dropPrivateKeys:" in service_dart
     assert "'write_app_secrets'" in service_dart
     assert "'read_app_secrets'" in service_dart
-
-
