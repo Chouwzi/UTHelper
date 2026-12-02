@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import re
+import unicodedata
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -66,6 +69,51 @@ def _namespace_digest(username: str) -> str:
     base = str(getattr(settings, "PORTAL_API_BASE", "") or "").strip()
     owner = normalize_demo_username(username) or "anonymous"
     return hashlib.sha256(f"{base}|{owner}".casefold().encode("utf-8")).hexdigest()[:12]
+
+
+def _normalized_semester_key(value: Any) -> tuple[str, ...]:
+    text = unicodedata.normalize("NFKD", str(value or "").casefold())
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    text = re.sub(r"[^a-z0-9]+", " ", text).strip()
+    years = tuple(re.findall(r"20\d{2}", text)[-2:])
+    term_match = re.search(r"\b(?:hoc ky|hk|semester)\s*(i{1,3}|[1-3])\b", text)
+    if term_match:
+        term = {"i": "1", "ii": "2", "iii": "3"}.get(
+            term_match.group(1), term_match.group(1)
+        )
+    elif "he" in text or "summer" in text:
+        term = "summer"
+    else:
+        term = ""
+    if years and term:
+        return (*years, term)
+    return (text,)
+
+
+def _same_academic_course(left: CourseGradeItem, right: CourseGradeItem) -> bool:
+    left_codes = {
+        re.sub(r"[^a-z0-9]", "", str(code or "").casefold())
+        for code in (left.subject_code, left.course_code, left.class_code)
+    } - {""}
+    right_codes = {
+        re.sub(r"[^a-z0-9]", "", str(code or "").casefold())
+        for code in (right.subject_code, right.course_code, right.class_code)
+    } - {""}
+    for left_code in left_codes:
+        for right_code in right_codes:
+            if left_code == right_code or (
+                min(len(left_code), len(right_code)) >= 6
+                and (left_code.startswith(right_code) or right_code.startswith(left_code))
+            ):
+                return True
+
+    def normalize_name(name: str) -> str:
+        value = unicodedata.normalize("NFKD", str(name or "").casefold())
+        value = "".join(char for char in value if not unicodedata.combining(char))
+        return re.sub(r"[^a-z0-9]+", " ", value).strip()
+
+    left_name = normalize_name(left.course_name)
+    return bool(left_name and left_name == normalize_name(right.course_name))
 
 
 class AcademicGradeService:
@@ -205,6 +253,97 @@ class AcademicGradeService:
 
         self.last_load_source = "live_empty" if live_completed_empty else "failed"
         return []
+
+    def merge_current_semester_courses(
+        self,
+        semesters: list[SemesterGradeData],
+        semester_name: str,
+        registered_courses: list[dict[str, Any]],
+    ) -> list[SemesterGradeData]:
+        """Add the active registration list to the transcript without inventing grades."""
+        semester_name = str(semester_name or "").strip()
+        raw_courses = [item for item in registered_courses if isinstance(item, dict)]
+        if not semester_name and not raw_courses:
+            return list(semesters)
+
+        current_name = semester_name or "Học kỳ hiện tại"
+        registration = self._normalizer.normalize_semester(
+            {
+                "id": "current",
+                "tenDot": current_name,
+                "danhSachMonHoc": raw_courses,
+            }
+        )
+
+        current_key = _normalized_semester_key(current_name)
+        matching_index = next(
+            (
+                index
+                for index, semester in enumerate(semesters)
+                if _normalized_semester_key(semester.name) == current_key
+            ),
+            None,
+        )
+        transcript_courses = (
+            semesters[matching_index].courses if matching_index is not None else []
+        )
+
+        merged_courses: list[CourseGradeItem] = []
+        for registered in registration.courses:
+            graded = next(
+                (
+                    course
+                    for course in transcript_courses
+                    if _same_academic_course(registered, course)
+                ),
+                None,
+            )
+            merged = (
+                replace(
+                    registered,
+                    course_id=graded.course_id or registered.course_id,
+                    course_name=registered.course_name or graded.course_name,
+                    credits=registered.credits or graded.credits,
+                    process_grade=graded.process_grade,
+                    exam_grade=graded.exam_grade,
+                    final_grade=graded.final_grade,
+                    credit_grade=graded.credit_grade,
+                    letter_grade=graded.letter_grade,
+                    is_passed=graded.is_passed,
+                    is_transferred=graded.is_transferred,
+                    eligibility=graded.eligibility,
+                    components=graded.components,
+                    subject_code=registered.subject_code or graded.subject_code,
+                    class_code=graded.class_code,
+                    pass_status=graded.pass_status,
+                    extra_portal_fields=graded.extra_portal_fields,
+                )
+                if graded is not None
+                else registered
+            )
+            if not any(_same_academic_course(merged, item) for item in merged_courses):
+                merged_courses.append(merged)
+
+        # Preserve grade-only transcript rows as well, in case the enrollment source
+        # has already dropped a course that still has recorded results.
+        for graded in transcript_courses:
+            if not any(_same_academic_course(graded, item) for item in merged_courses):
+                merged_courses.append(graded)
+
+        if matching_index is None:
+            current_semester = replace(registration, courses=merged_courses)
+            return [current_semester, *semesters]
+
+        current_semester = replace(
+            semesters[matching_index],
+            name=current_name,
+            courses=merged_courses,
+        )
+        remaining = [
+            semester for index, semester in enumerate(semesters)
+            if index != matching_index
+        ]
+        return [current_semester, *remaining]
 
     def load_credit_progress(
         self,
