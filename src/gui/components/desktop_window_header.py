@@ -15,6 +15,7 @@ def build_desktop_window_header(
     on_minimize: Callable,
     on_close: Callable,
     on_maximize: Callable | None = None,
+    on_drag_start: Callable | None = None,
     title_control: ft.Control | None = None,
     version_control: ft.Control | None = None,
 ) -> ft.Container:
@@ -53,6 +54,7 @@ def build_desktop_window_header(
         ),
         expand=True,
         maximizable=on_maximize is not None,
+        on_drag_start=on_drag_start,
     )
     minimize = ft.IconButton(
         # Material's MINIMIZE glyph sits on the baseline by design. A centered

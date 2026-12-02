@@ -4177,6 +4177,9 @@ class AppController:
     def _on_page_resize(self, e=None) -> None:
         width = getattr(e, "width", None) if e is not None else None
         height = getattr(e, "height", None) if e is not None else None
+        drag_coord = getattr(self, "_window_drag_coordinator", None)
+        if drag_coord is not None and width is not None:
+            drag_coord.remember_normal_width(width)
         try:
             self._apply_responsive_layout(width, height=height)
             self.page.update()
@@ -4367,12 +4370,28 @@ class AppController:
         elif key == "settings":
             await self._show_settings()
 
+    def _get_desktop_window_drag_coordinator(self):
+        coordinator = getattr(self, "_window_drag_coordinator", None)
+        if coordinator is None:
+            from gui.controllers.desktop_window_drag import (
+                DesktopWindowDragCoordinator,
+            )
+
+            coordinator = DesktopWindowDragCoordinator(self.page)
+            self._window_drag_coordinator = coordinator
+        return coordinator
+
+    def _on_header_drag_start(self, event=None) -> None:
+        coordinator = self._get_desktop_window_drag_coordinator()
+        self._safe_run_task(coordinator.handle_drag_start, event)
+
     def _build_desktop_window_header(self) -> ft.Container:
         self._app_title.size = 13
         self._app_title.weight = ft.FontWeight.W_700
         return build_desktop_window_header(
             on_minimize=self._minimize_window,
             on_maximize=self._toggle_maximize_window,
+            on_drag_start=self._on_header_drag_start,
             on_close=lambda _: self._safe_run_task(
                 self._exit_from_window_header
             ),

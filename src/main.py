@@ -531,6 +531,11 @@ def _show_startup_screen(
         from gui.components.desktop_window_header import (
             build_desktop_window_header,
         )
+        from gui.controllers.desktop_window_drag import (
+            DesktopWindowDragCoordinator,
+        )
+
+        startup_drag = DesktopWindowDragCoordinator(page)
 
         def minimize_window(_event):
             page.window.minimized = True
@@ -539,6 +544,11 @@ def _show_startup_screen(
         def toggle_maximize(_event):
             page.window.maximized = not bool(getattr(page.window, "maximized", False))
             page.update()
+
+        def handle_header_drag(event):
+            run_task = getattr(page, "run_task", None)
+            if callable(run_task):
+                run_task(startup_drag.handle_drag_start, event)
 
         async def close_window(_event):
             await page.window.destroy()
@@ -549,6 +559,7 @@ def _show_startup_screen(
                     build_desktop_window_header(
                         on_minimize=minimize_window,
                         on_maximize=toggle_maximize,
+                        on_drag_start=handle_header_drag,
                         on_close=close_window,
                     ),
                     splash,
