@@ -1022,13 +1022,23 @@ def test_analytics_consent_dirty_state_save_reset_and_theme_callbacks(
             run_task=lambda *_a: None,
             window=SimpleNamespace(),
         )
+        open_profile = Mock()
+        consent_callback = Mock()
+        reset_callback = Mock()
         real_view = SettingsView(
             real_page,
             SimpleNamespace(client=SimpleNamespace(), get_cached_details_snapshot=lambda: {}),
             lambda: None,
             autostart_coordinator=SimpleNamespace(),
             controller=controller,
+            on_open_profile=open_profile,
+            on_analytics_consent_changed=consent_callback,
+            on_reset_analytics=reset_callback,
         )
+        real_view._open_profile_btn.on_click(None)
+        open_profile.assert_called_once_with()
+        assert real_view.on_analytics_consent_changed is consent_callback
+        assert real_view.on_reset_analytics is reset_callback
         apply_theme("steel_light")
         real_view._refresh_section_colors()
         assert real_view._dd_analytics_consent.bgcolor == C.BG
@@ -1070,5 +1080,3 @@ def test_analytics_consent_dirty_state_save_reset_and_theme_callbacks(
     asyncio.run(_drive())
     assert not settings_json.exists()
     assert reset_calls == ["reset"]
-
-

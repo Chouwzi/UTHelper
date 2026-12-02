@@ -927,7 +927,7 @@ def test_shared_back_navigation_closes_schedule_surface_before_child_views():
 
 def test_shared_back_navigation_returns_to_dashboard_from_every_child_view():
     async def scenario():
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, Mock, call
 
         controller = AppController.__new__(AppController)
         controller.settings_view = SimpleNamespace(
@@ -938,11 +938,14 @@ def test_shared_back_navigation_returns_to_dashboard_from_every_child_view():
         controller.calendar_view = SimpleNamespace(visible=False)
         controller.grade_overview_view = SimpleNamespace(visible=False)
         controller.course_grades_view = SimpleNamespace(visible=False)
+        controller.profile_view = SimpleNamespace(visible=False)
         controller.courses_view = SimpleNamespace(visible=False)
+        controller.view_manager = SimpleNamespace(set_next_nav_source=Mock())
         controller._close_detail = AsyncMock()
         controller._close_calendar = AsyncMock()
         controller._close_grades = AsyncMock()
         controller._close_course_grades = AsyncMock()
+        controller._close_profile = AsyncMock()
         controller._sync_rail_active = lambda *a, **k: None
 
         cases = (
@@ -951,11 +954,15 @@ def test_shared_back_navigation_returns_to_dashboard_from_every_child_view():
             (controller.course_grades_view, controller._close_course_grades),
             (controller.calendar_view, controller._close_calendar),
             (controller.grade_overview_view, controller._close_grades),
+            (controller.profile_view, controller._close_profile),
         )
         for view, handler in cases:
             view.visible = True
             assert await controller._navigate_back() is True
             handler.assert_awaited_once()
+            assert controller.view_manager.set_next_nav_source.call_args_list[-2:] == [
+                call("back"), call(None)
+            ]
             view.visible = False
 
         assert await controller._navigate_back() is False
@@ -2548,6 +2555,13 @@ def test_handle_logout_clears_all_account_state_and_never_uses_none_namespace(mo
     )
     controller._portal_client = SimpleNamespace(clear_token=lambda: events.append("portal_clear"))
     controller._portal_week_client = SimpleNamespace(clear_token=lambda: events.append("portal_week_clear"))
+    controller._profile_service = SimpleNamespace(
+        cache=SimpleNamespace(clear=lambda: events.append("profile_cache_clear"))
+    )
+    controller._profile_service_account = "sv_A"
+    controller.profile_view = SimpleNamespace(
+        clear=lambda: events.append("profile_view_clear")
+    )
     controller._week_schedule_cache = SimpleNamespace(set_namespace=lambda ns: events.append(("week_ns", ns)))
     controller.calendar_view = SimpleNamespace(reset_schedule=lambda: events.append("cal_reset"))
     controller._today_schedule_coordinator = SimpleNamespace(
@@ -2600,6 +2614,9 @@ def test_handle_logout_clears_all_account_state_and_never_uses_none_namespace(mo
     assert "gm_reset" in events
     assert "notif_clear" in events
     assert "academic_clear" in events
+    assert "profile_cache_clear" in events
+    assert "profile_view_clear" in events
+    assert controller._profile_service is None
     assert "quiz_force_close" in events
     assert any(fn is quiz_clear for fn, _, _ in scheduled)
     assert any(fn is controller._android_background.logout for fn, _, _ in scheduled)
