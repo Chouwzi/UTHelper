@@ -216,6 +216,44 @@ def test_current_semester_cache_survives_registration_refresh_network_error(tmp_
     assert portal.fetch_current_semester_courses.call_count == 2
 
 
+def test_moodle_shortname_class_code_matches_portal_registration_and_keeps_credits(
+    tmp_path,
+):
+    service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
+    registration_semesters = service.merge_current_semester_courses(
+        [],
+        "Học kỳ 1 năm học 2026-2027",
+        [
+            {
+                "maHocPhan": "0120121137",
+                "maLopHocPhan": "012012113707",
+                "tenMonHoc": "Quản trị doanh nghiệp CNTT",
+                "soTinChi": 3,
+            }
+        ],
+    )
+    moodle_semesters = service.create_semester_from_moodle_grades(
+        [
+            {
+                "courseid": 707,
+                "coursename": "Quản trị doanh nghiệp CNTT",
+                "shortname": "[TT]_HKI2026-2027_Quản trị doanh nghiệp CNTT_012012113707",
+                "grade": "8.5",
+            }
+        ],
+        {},
+    )
+
+    merged = service.merge_registration_semesters_into_moodle_grades(
+        moodle_semesters, registration_semesters
+    )
+
+    assert len(merged) == 1
+    assert len(merged[0].courses) == 1
+    assert merged[0].courses[0].credits == 3
+    assert merged[0].courses[0].final_grade == pytest.approx(8.5)
+
+
 def test_current_semester_merge_matches_portal_term_and_vietnamese_course_name(tmp_path):
     service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
     transcript = service._normalizer.normalize_transcript(

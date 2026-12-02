@@ -20,7 +20,10 @@ from core.academic_radar.models import (
     SemesterGradeData,
 )
 from core.academic_radar.normalizer import SemesterNormalizer
-from core.courses.shortname_parser import parse_portal_semester_label
+from core.courses.shortname_parser import (
+    parse_course_identity,
+    parse_portal_semester_label,
+)
 from core.demo_sandbox import is_demo_account, normalize_demo_username
 from core.maintenance import MaintenanceNotice, UthMaintenanceError
 from core.portal_client import PortalAuthenticationError, PortalClient
@@ -627,6 +630,8 @@ class AcademicGradeService:
                 or "Chưa có tên"
             )
             ccode = cg.get("shortname") or cg.get("coursecode") or ""
+            parsed_identity = parse_course_identity(str(ccode), str(cname))
+            parsed_class_code = parsed_identity.course_code
             raw_grade = cg.get("rawgrade") if cg.get("rawgrade") is not None else cg.get("grade")
             final_grade = _safe_moodle_float(raw_grade)
 
@@ -673,6 +678,7 @@ class AcademicGradeService:
                     status="unknown",
                     reason="Điểm tạm thời từ Moodle (chưa đồng bộ số tín chỉ Portal)",
                 ),
+                class_code=parsed_class_code,
             )
             courses.append(item)
 
