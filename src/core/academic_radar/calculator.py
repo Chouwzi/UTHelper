@@ -515,7 +515,25 @@ def calculate_radar_profile(
     if training_point is None:
         training_point = _optional_float(summary.get("diemRenLuyen"))
 
-    insight = _build_deterministic_insight(metrics)
+    has_course_grade_data = any(
+        any(
+            value is not None
+            for value in (
+                course.process_grade,
+                course.exam_grade,
+                course.final_grade,
+                course.credit_grade,
+            )
+        )
+        or bool((course.letter_grade or "").strip())
+        or any(component.score is not None for component in course.components)
+        for course in courses
+    )
+    insight = (
+        _build_deterministic_insight(metrics)
+        if has_course_grade_data
+        else "Học kỳ này chưa có điểm học phần để đánh giá."
+    )
 
     return RadarProfile(
         semester_id=semester.id,

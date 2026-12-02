@@ -275,6 +275,26 @@ def test_single_course_semester():
     assert profile.metrics["rhythm"].score == 100.0
 
 
+def test_registered_current_semester_without_grades_does_not_claim_stable_performance():
+    semester = SemesterGradeData(
+        id="current",
+        name="HK2 2026-2027",
+        summary={},
+        courses=[
+            CourseGradeItem(
+                course_id="CS101",
+                course_code="CS10101",
+                course_name="Cơ sở dữ liệu",
+                credits=3,
+            )
+        ],
+    )
+
+    profile = calculate_radar_profile(semester)
+
+    assert profile.insight_text == "Học kỳ này chưa có điểm học phần để đánh giá."
+
+
 def test_color_scale_interpolation_and_status():
     """Verify continuous color interpolation and discrete status wording."""
     assert score_to_status(35.0) == "Nguy Hiểm"

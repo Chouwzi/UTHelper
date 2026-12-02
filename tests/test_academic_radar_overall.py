@@ -36,6 +36,26 @@ def test_overall_empty():
     assert o.gpa_10 is None and o.gpa_4 is None and o.total_credits == 0
 
 
+def test_overall_semester_count_excludes_active_semester_without_any_grade_data():
+    graded = SemesterGradeData(
+        id=1,
+        name="HK1",
+        summary={"diemTBHocLuc": 8.0},
+        courses=[_c("A", 3, 8.0, 3.0)],
+    )
+    current_without_grades = SemesterGradeData(
+        id=2,
+        name="HK2",
+        summary={},
+        courses=[_c("B", 3, None, None)],
+    )
+
+    overall = calculate_overall_gpa([current_without_grades, graded])
+
+    assert overall.semester_count == 1
+    assert overall.course_count == 1
+
+
 def test_required_average():
     # 60 tín chỉ GPA 3.0, học thêm 20 tín chỉ để đạt 3.2 -> cần 3.8
     assert required_average(3.0, 60, 3.2, 20) == pytest.approx(3.8)

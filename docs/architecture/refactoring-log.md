@@ -2854,3 +2854,21 @@ rg -n "Wait-Process" scripts/test_windows_single_instance_e2e.ps1
 - The Windows bridge retained sanitized Dart symbols locally, then discarded the caller symbols when building the Sentry report. The report now preserves a fixed allow-list of Dart and Flet frames in caller-to-fault order. Issue grouping remains compatible with existing reports. Bridge records from an earlier run no longer inherit the importing run's screen, action, or breadcrumbs.
 - **Verification**: The bridge-to-envelope regression failed on the release baseline with a missing stack trace and confirmed the incorrect startup attribution. After the change, the focused diagnostics and calendar suites passed and Ruff reported no violations.
 - The existing calendar shift-color test now freezes the calendar date to the fixture week. This keeps the real return-to-today navigation behavior and makes the assertions independent of the CI run date.
+
+## Active semester grades without transcript results (2026-12-02)
+
+- **Scope**: `AcademicGradeService`, `AppController._show_grades`, academic radar calculations, and regression tests.
+- Moved active-semester registration loading and daily caching into `AcademicGradeService`; an empty registration response no longer creates a blank semester, and repeated grade-tab opens reuse the same-day transcript and registration cache.
+- Tightened semester and course identity matching to use Portal semester parsing, Vietnamese `đ` normalization, exact codes, and only numeric two-digit class-group suffixes. Authentication failures clear the Portal session and continue to propagate to the login flow.
+- An active semester with registered courses but no grades now reports that grades are unavailable instead of claiming stable performance. Overall semester count excludes semesters with no recorded grade data.
+- **Verification**: academic radar service/calculator/overall suites plus controller/remediation regressions: 141 passed; `ruff check src tests`: all checks passed. The full-suite attempt stops at unrelated `tests/e2e_courses/test_tier1_office_reader.py::test_f8_tier_a_and_pdf_tier_b_dark_light_toggle` (expected `eval_js` call missing); none of the changed files are in that failure.
+
+## Active semester review follow-up (2026-12-02)
+
+- Preserve separate lecture/lab courses when they share a display name but have conflicting known codes; only use name matching if at least one side has no stable course code.
+- When Portal returns an active registration list but no transcript grades, retain those registrations while falling back to Moodle grades in the same active semester. A transient registration refresh failure now preserves the last cached registration list and records that the daily request was attempted.
+- **Verification**: 145 academic radar/controller/remediation tests passed; `ruff check src tests` passed. Added service and `_show_grades()` regressions for conflicting course codes, Moodle fallback with active registrations (both live and cached), and stale registration preservation after a network failure.
+- A further review pass keeps registered courses visible when Moodle returns no grades or has no user ID, and parses Moodle `shortname` metadata into a class code so its grade merges with the Portal registration while retaining Portal credits.
+- **Additional verification**: 150 academic radar/controller/remediation tests passed; `ruff check src tests` passed, including empty-Moodle, missing-user-ID, and Portal/Moodle class-code merge cases.
+- Moodle grade results now remain grouped by their parsed term; only the term matching the active Portal registration receives its fallback grade, independent of Moodle result ordering. Old-term-only data remains visible under its original term while the active registration stays ungraded.
+- **Additional verification**: service and controller suites passed (116 tests); `ruff check src tests` passed, including both Moodle term orders and old-term-only fallback.
