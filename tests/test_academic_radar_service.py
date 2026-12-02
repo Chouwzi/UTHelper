@@ -155,6 +155,67 @@ def test_current_semester_merge_does_not_match_unrelated_codes_by_prefix(tmp_pat
     assert merged[0].courses[1].final_grade == 9.5
 
 
+def test_current_semester_merge_keeps_same_name_courses_with_distinct_codes_separate(
+    tmp_path,
+):
+    service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
+    transcript = SemesterGradeData(
+        id=1,
+        name="HK2 2025-2026",
+        summary={},
+        courses=[
+            CourseGradeItem(
+                "lab", "LAB101", "Programming", 1,
+                final_grade=9.0, subject_code="LAB101", class_code="LAB10101",
+            )
+        ],
+    )
+
+    merged = service.merge_current_semester_courses(
+        [transcript],
+        "Học kỳ 2 năm học 2025-2026",
+        [
+            {"maHocPhan": "LEC101", "maLopHocPhan": "LEC10101", "tenMonHoc": "Programming", "soTinChi": 2},
+            {"maHocPhan": "LAB101", "maLopHocPhan": "LAB10101", "tenMonHoc": "Programming", "soTinChi": 1},
+        ],
+    )
+
+    by_subject = {course.subject_code: course for course in merged[0].courses}
+    assert set(by_subject) == {"LEC101", "LAB101"}
+    assert by_subject["LEC101"].final_grade is None
+    assert by_subject["LAB101"].final_grade == 9.0
+
+
+def test_current_semester_cache_survives_registration_refresh_network_error(tmp_path):
+    portal = MagicMock()
+    portal.fetch_full_transcript.return_value = []
+    registered = (
+        "Học kỳ 2 năm học 2025-2026",
+        [{"maHocPhan": "CS101", "maLopHocPhan": "CS10101", "tenMonHoc": "Cơ sở dữ liệu", "soTinChi": 3}],
+    )
+    portal.fetch_current_semester_courses.side_effect = [registered, ConnectionError("offline")]
+    service = AcademicGradeService(portal_client=portal, cache_dir=tmp_path)
+
+    initial = service.load_academic_data("student-preserve", "password")
+    refreshed = service.load_academic_data(
+        "student-preserve", "password", force_refresh=True
+    )
+    reopened = service.load_academic_data("student-preserve", "password")
+
+    assert [semester.name for semester in initial] == [
+        "Học kỳ 2 năm học 2025-2026"
+    ]
+    assert [semester.name for semester in refreshed] == [
+        "Học kỳ 2 năm học 2025-2026"
+    ]
+    assert [semester.name for semester in reopened] == [
+        "Học kỳ 2 năm học 2025-2026"
+    ]
+    assert len(reopened[0].courses) == 1
+    assert reopened[0].courses[0].final_grade is None
+    assert portal.fetch_current_semester_courses.call_count == 2
+
+
 def test_current_semester_merge_matches_portal_term_and_vietnamese_course_name(tmp_path):
     service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
     transcript = service._normalizer.normalize_transcript(

@@ -116,6 +116,12 @@ def _same_academic_course(left: CourseGradeItem, right: CourseGradeItem) -> bool
     ):
         return True
 
+    # Names are a useful fallback only when at least one source has no stable
+    # identity. Distinct known codes can represent lecture/lab courses with the
+    # same display name and must remain separate.
+    if left_codes and right_codes:
+        return False
+
     def normalize_name(name: str) -> str:
         value = unicodedata.normalize("NFKD", str(name or "").casefold()).replace("đ", "d")
         value = "".join(char for char in value if not unicodedata.combining(char))
@@ -184,11 +190,17 @@ class AcademicGradeService:
             [course for course in current["courses"] if isinstance(course, dict)],
         )
 
+    @staticmethod
+    def _current_semester_was_checked(cache: dict[str, Any] | None) -> bool:
+        return bool(cache and cache.get("current_semester_checked"))
+
     def _write_cache(
         self,
         raw_transcript: list[dict[str, Any]],
         username: str = "",
         current_semester: tuple[str, list[dict[str, Any]]] | None = None,
+        *,
+        current_semester_checked: bool = False,
     ) -> None:
         """Writes transcript and active-term registrations to the daily cache."""
         try:
@@ -202,6 +214,8 @@ class AcademicGradeService:
             if current_semester is not None:
                 name, courses = current_semester
                 payload["current_semester"] = {"name": name, "courses": courses}
+            if current_semester_checked:
+                payload["current_semester_checked"] = True
             SafeFileIO.write_json_atomic(cache_file, payload)
         except Exception as exc:
             logger.warning("Failed to write academic grades cache: %s", exc)
@@ -265,6 +279,7 @@ class AcademicGradeService:
         if not isinstance(cached_transcript, list):
             cached_transcript = None
         cached_current_semester = self._cached_current_semester(cache)
+        current_semester_checked = self._current_semester_was_checked(cache)
 
         if (
             not force_refresh
@@ -279,6 +294,10 @@ class AcademicGradeService:
                     cached_transcript, cached_current_semester
                 )
 
+            if current_semester_checked:
+                self.last_load_source = "daily_cache"
+                return self._normalizer.normalize_transcript(cached_transcript)
+
             # Older cache versions stored only grades. Fetch the registration list
             # once, then persist it beside the transcript for later tab opens.
             try:
@@ -290,7 +309,12 @@ class AcademicGradeService:
                 raise
             except UthMaintenanceError as exc:
                 self.last_maintenance_notice = exc.notice
-                self._write_cache(cached_transcript, username, ("", []))
+                self._write_cache(
+                    cached_transcript,
+                    username,
+                    cached_current_semester,
+                    current_semester_checked=True,
+                )
                 self.last_load_source = "daily_cache"
                 return self._normalizer.normalize_transcript(cached_transcript)
             except Exception as exc:
@@ -298,11 +322,21 @@ class AcademicGradeService:
                     "Portal current-semester fetch failed: %s; using daily transcript cache",
                     exc,
                 )
-                self._write_cache(cached_transcript, username, ("", []))
+                self._write_cache(
+                    cached_transcript,
+                    username,
+                    cached_current_semester,
+                    current_semester_checked=True,
+                )
                 self.last_load_source = "daily_cache"
                 return self._normalizer.normalize_transcript(cached_transcript)
 
-            self._write_cache(cached_transcript, username, current_semester)
+            self._write_cache(
+                cached_transcript,
+                username,
+                current_semester,
+                current_semester_checked=True,
+            )
             self.last_load_source = "daily_cache"
             return self._normalize_academic_data(cached_transcript, current_semester)
 
@@ -352,14 +386,19 @@ class AcademicGradeService:
             logger.info(
                 "Portal current-semester registration unavailable due to UTH maintenance"
             )
-            current_semester = ("", [])
+            current_semester = cached_current_semester
         except Exception as exc:
             logger.warning("Portal current-semester fetch failed: %s", exc)
-            current_semester = ("", [])
+            current_semester = cached_current_semester
 
-        if raw_transcript or current_semester is not None:
+        if raw_transcript or current_semester is not None or not current_semester_checked:
             cache_transcript = raw_transcript or cached_transcript or []
-            self._write_cache(cache_transcript, username, current_semester)
+            self._write_cache(
+                cache_transcript,
+                username,
+                current_semester,
+                current_semester_checked=True,
+            )
 
         normalized_live = self._normalize_academic_data(
             raw_transcript or cached_transcript or [], current_semester
@@ -457,6 +496,57 @@ class AcademicGradeService:
             if index != matching_index
         ]
         return [current_semester, *remaining]
+
+    def merge_registration_semesters_into_moodle_grades(
+        self,
+        moodle_semesters: list[SemesterGradeData],
+        registration_semesters: list[SemesterGradeData],
+    ) -> list[SemesterGradeData]:
+        """Attach Portal registrations to the Moodle current-term grade fallback."""
+        if not moodle_semesters or not registration_semesters:
+            return list(moodle_semesters)
+        registration = next(
+            (semester for semester in registration_semesters if semester.courses), None
+        )
+        if registration is None:
+            return list(moodle_semesters)
+
+        current = replace(moodle_semesters[0], name=registration.name)
+        raw_courses = [
+            {
+                "id": course.course_id,
+                "maHocPhan": course.subject_code,
+                "maLopHocPhan": course.class_code,
+                "tenMonHoc": course.course_name,
+                "soTinChi": course.credits,
+            }
+            for course in registration.courses
+        ]
+        merged = self.merge_current_semester_courses(
+            [current, *moodle_semesters[1:]], registration.name, raw_courses
+        )
+        historical = [
+            semester
+            for semester in registration_semesters
+            if semester is not registration and self._semester_has_recorded_grades(semester)
+        ]
+        return [*merged, *historical]
+
+    @staticmethod
+    def _semester_has_recorded_grades(semester: SemesterGradeData) -> bool:
+        return any(
+            course.process_grade is not None
+            or course.exam_grade is not None
+            or course.final_grade is not None
+            or course.credit_grade is not None
+            or bool(course.letter_grade.strip())
+            or any(component.score is not None for component in course.components)
+            for course in semester.courses
+        )
+
+    @classmethod
+    def has_recorded_grades(cls, semesters: list[SemesterGradeData]) -> bool:
+        return any(cls._semester_has_recorded_grades(semester) for semester in semesters)
 
     def load_credit_progress(
         self,
