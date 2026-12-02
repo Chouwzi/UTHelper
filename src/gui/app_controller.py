@@ -7157,10 +7157,75 @@ class AppController:
             )
             if not _is_current():
                 return
+
+            # The transcript endpoint can omit the active term until grades exist.
+            # Read the registration list from Portal's original semester source and
+            # merge it into the transcript so the current term and its full course
+            # list are still shown with blank grade cells.
+            fetch_current_courses = getattr(
+                getattr(self, "_portal_client", None),
+                "fetch_current_semester_courses",
+                None,
+            )
+            merge_current_courses = getattr(
+                service, "merge_current_semester_courses", None
+            )
+            current_term_name = ""
+            current_term_courses = []
+            if (
+                username
+                and password
+                and callable(fetch_current_courses)
+                and callable(merge_current_courses)
+            ):
+                try:
+                    current_term_name, current_term_courses = await asyncio.to_thread(
+                        fetch_current_courses, username, password
+                    )
+                    if not _is_current():
+                        return
+                except Exception as exc:
+                    # Registration data is an enhancement; keep rendering grades
+                    # already loaded from the transcript when this endpoint fails.
+                    logger.warning(
+                        "Current-semester registration load failed: %s", exc
+                    )
+
+            # The course catalog stores this same Portal registration payload, so
+            # use it when the direct refresh is unavailable or returned no data.
+            if username and password and not current_term_name and not current_term_courses:
+                catalog_cache = getattr(self, "_course_cache_store", None)
+                load_catalog = getattr(catalog_cache, "load_catalog", None)
+                if callable(load_catalog):
+                    try:
+                        catalog_snapshot = load_catalog()
+                        current_term_name = str(
+                            getattr(catalog_snapshot, "current_term_label", "") or ""
+                        )
+                        current_term_courses = list(
+                            getattr(catalog_snapshot, "portal_course_specs", ()) or ()
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "Cached current-semester registration unavailable: %s", exc
+                        )
+
+            def _merge_current_registration(
+                source_semesters: list,
+            ) -> list:
+                if not callable(merge_current_courses):
+                    return source_semesters
+                return merge_current_courses(
+                    source_semesters,
+                    current_term_name,
+                    current_term_courses or [],
+                )
+
             load_source = getattr(service, "last_load_source", None)
             if load_source is None:
                 load_source = "live" if semesters else "empty"
             if semesters:
+                semesters = _merge_current_registration(semesters)
                 profiles = service.get_radar_profiles(semesters)
                 # Hiện bảng điểm ngay, không chờ API tiến độ tín chỉ
                 self.view_manager.show_academic_radar_data(semesters, profiles, None)
@@ -7220,6 +7285,7 @@ class AppController:
                         courses_grades or [], grade_items or {}
                     )
                     if moodle_semesters:
+                        moodle_semesters = _merge_current_registration(moodle_semesters)
                         profiles = service.get_radar_profiles(moodle_semesters)
                         self.view_manager.show_academic_radar_data(moodle_semesters, profiles)
                         fallback_count = sum(
@@ -7227,10 +7293,34 @@ class AppController:
                             for s in moodle_semesters
                         )
                     else:
-                        self.view_manager.show_grades_data(courses_grades or [], grade_items or {})
-                        fallback_count = len(courses_grades or ())
+                        current_semesters = _merge_current_registration([])
+                        if current_semesters:
+                            profiles = service.get_radar_profiles(current_semesters)
+                            self.view_manager.show_academic_radar_data(
+                                current_semesters, profiles
+                            )
+                            fallback_count = sum(
+                                len(getattr(s, "courses", ()) or ())
+                                for s in current_semesters
+                            )
+                        else:
+                            self.view_manager.show_grades_data(
+                                courses_grades or [], grade_items or {}
+                            )
+                            fallback_count = len(courses_grades or ())
                 else:
-                    self.view_manager.show_academic_radar_data([], [])
+                    current_semesters = _merge_current_registration([])
+                    if current_semesters:
+                        profiles = service.get_radar_profiles(current_semesters)
+                        self.view_manager.show_academic_radar_data(
+                            current_semesters, profiles
+                        )
+                        fallback_count = sum(
+                            len(getattr(s, "courses", ()) or ())
+                            for s in current_semesters
+                        )
+                    else:
+                        self.view_manager.show_academic_radar_data([], [])
                 if load_source not in {"daily_cache", "demo", "empty"}:
                     self._grades_sync_seen_in_session = True
                     telemetry_grades = getattr(self, "_telemetry", None)
