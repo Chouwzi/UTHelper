@@ -2649,8 +2649,21 @@ def test_show_grades_logged_out_has_no_attribute_error_and_respects_account_epoc
 
 
 @pytest.mark.parametrize("load_source", ["live_empty", "daily_cache"])
+@pytest.mark.parametrize(
+    ("moodle_user_id", "moodle_courses", "expected_grade"),
+    [
+        (
+            "42",
+            [{"courseid": 101, "coursename": "Databases", "shortname": "CS10101", "grade": "8.5"}],
+            8.5,
+        ),
+        ("42", [], None),
+        (None, [], None),
+    ],
+    ids=["moodle-grade", "moodle-empty", "no-moodle-user"],
+)
 def test_show_grades_uses_moodle_grades_and_preserves_portal_registrations(
-    tmp_path, monkeypatch, load_source
+    tmp_path, monkeypatch, load_source, moodle_user_id, moodle_courses, expected_grade
 ):
     from config import settings
     from core.academic_radar import AcademicGradeService
@@ -2679,14 +2692,7 @@ def test_show_grades_uses_moodle_grades_and_preserves_portal_registrations(
     service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
     service.load_academic_data = lambda **_kwargs: [registrations]
     service.last_load_source = load_source
-    moodle_courses = [
-        {
-            "courseid": 101,
-            "coursename": "Databases",
-            "shortname": "CS10101",
-            "grade": "8.5",
-        }
-    ]
+    fetch_moodle_grades = MagicMock(return_value=(moodle_courses, {}))
 
     shown = []
     controller = AppController.__new__(AppController)
@@ -2697,9 +2703,9 @@ def test_show_grades_uses_moodle_grades_and_preserves_portal_registrations(
     controller._sync_rail_active = lambda: None
     controller._academic_grade_service = service
     controller.orchestrator = SimpleNamespace(
-        _get_userid=lambda: "42",
+        _get_userid=lambda: moodle_user_id,
         moodle_service=SimpleNamespace(
-            fetch_all_grades=lambda _userid: (moodle_courses, {})
+            fetch_all_grades=fetch_moodle_grades
         ),
     )
     controller.view_manager = SimpleNamespace(
@@ -2725,8 +2731,12 @@ def test_show_grades_uses_moodle_grades_and_preserves_portal_registrations(
     assert semesters[0].name == "Học kỳ 2 năm học 2025-2026"
     by_subject = {course.subject_code: course for course in semesters[0].courses}
     assert set(by_subject) == {"CS101", "CS202"}
-    assert by_subject["CS101"].final_grade == pytest.approx(8.5)
+    if expected_grade is None:
+        assert by_subject["CS101"].final_grade is None
+    else:
+        assert by_subject["CS101"].final_grade == pytest.approx(expected_grade)
     assert by_subject["CS202"].final_grade is None
+    assert fetch_moodle_grades.call_count == (1 if moodle_user_id else 0)
 
 
 def test_check_grades_background_checks_course_grades_view_not_courses_view():

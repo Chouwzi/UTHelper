@@ -7248,12 +7248,30 @@ class AppController:
                             for s in moodle_semesters
                         )
                     else:
-                        self.view_manager.show_grades_data(
-                            courses_grades or [], grade_items or {}
-                        )
-                        fallback_count = len(courses_grades or ())
+                        if semesters and should_use_moodle_fallback:
+                            profiles = service.get_radar_profiles(semesters)
+                            self.view_manager.show_academic_radar_data(
+                                semesters, profiles, None
+                            )
+                            fallback_count = sum(
+                                len(getattr(s, "courses", ()) or ()) for s in semesters
+                            )
+                        else:
+                            self.view_manager.show_grades_data(
+                                courses_grades or [], grade_items or {}
+                            )
+                            fallback_count = len(courses_grades or ())
                 else:
-                    self.view_manager.show_academic_radar_data([], [])
+                    if semesters and should_use_moodle_fallback:
+                        profiles = service.get_radar_profiles(semesters)
+                        self.view_manager.show_academic_radar_data(
+                            semesters, profiles, None
+                        )
+                        fallback_count = sum(
+                            len(getattr(s, "courses", ()) or ()) for s in semesters
+                        )
+                    else:
+                        self.view_manager.show_academic_radar_data([], [])
                 if load_source not in {"daily_cache", "demo", "empty"}:
                     self._grades_sync_seen_in_session = True
                     telemetry_grades = getattr(self, "_telemetry", None)
