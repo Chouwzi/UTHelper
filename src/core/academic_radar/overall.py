@@ -29,6 +29,32 @@ def _eligible(course: CourseGradeItem) -> bool:
     )
 
 
+def _semester_has_grade_data(semester: SemesterGradeData) -> bool:
+    if any(
+        course.process_grade is not None
+        or course.exam_grade is not None
+        or course.final_grade is not None
+        or course.credit_grade is not None
+        or bool(course.letter_grade.strip())
+        or any(component.score is not None for component in course.components)
+        for course in semester.courses
+    ):
+        return True
+
+    summary = semester.summary or {}
+    return any(
+        summary.get(key) is not None and summary.get(key) != ""
+        for key in (
+            "diemTBHocLuc",
+            "diemTBTinChi",
+            "stcdatHocKy",
+            "soTCKhongDat",
+            "soDiemRenLuyen",
+            "xepLoaiHocLuc",
+        )
+    )
+
+
 def _dedupe_best(courses: list[CourseGradeItem]) -> list[CourseGradeItem]:
     """Học lại / cải thiện: mỗi mã học phần chỉ giữ lần có điểm tổng kết cao nhất."""
     best: dict[str, CourseGradeItem] = {}
@@ -67,7 +93,7 @@ def calculate_overall_gpa(semesters: list[SemesterGradeData]) -> OverallGpa:
         gpa_10=_weighted(pairs_10),
         gpa_4=_weighted(pairs_4),
         total_credits=sum(c for _, c in pairs_10),
-        semester_count=len(semesters),
+        semester_count=sum(_semester_has_grade_data(semester) for semester in semesters),
         course_count=len(courses),
     )
 
