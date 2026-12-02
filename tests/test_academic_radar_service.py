@@ -254,6 +254,92 @@ def test_moodle_shortname_class_code_matches_portal_registration_and_keeps_credi
     assert merged[0].courses[0].final_grade == pytest.approx(8.5)
 
 
+@pytest.mark.parametrize(
+    ("moodle_rows", "expected_current_grade"),
+    [
+        (
+            [
+                {
+                    "courseid": 707,
+                    "coursename": "Quản trị doanh nghiệp CNTT",
+                    "shortname": "[TT]_HKII2025-2026_Quản trị doanh nghiệp CNTT_012012113701",
+                    "grade": "4.0",
+                },
+                {
+                    "courseid": 708,
+                    "coursename": "Quản trị doanh nghiệp CNTT",
+                    "shortname": "[TT]_HKI2026-2027_Quản trị doanh nghiệp CNTT_012012113707",
+                    "grade": "8.5",
+                },
+            ],
+            8.5,
+        ),
+        (
+            [
+                {
+                    "courseid": 708,
+                    "coursename": "Quản trị doanh nghiệp CNTT",
+                    "shortname": "[TT]_HKI2026-2027_Quản trị doanh nghiệp CNTT_012012113707",
+                    "grade": "8.5",
+                },
+                {
+                    "courseid": 707,
+                    "coursename": "Quản trị doanh nghiệp CNTT",
+                    "shortname": "[TT]_HKII2025-2026_Quản trị doanh nghiệp CNTT_012012113701",
+                    "grade": "4.0",
+                },
+            ],
+            8.5,
+        ),
+        (
+            [
+                {
+                    "courseid": 707,
+                    "coursename": "Quản trị doanh nghiệp CNTT",
+                    "shortname": "[TT]_HKII2025-2026_Quản trị doanh nghiệp CNTT_012012113701",
+                    "grade": "4.0",
+                }
+            ],
+            None,
+        ),
+    ],
+    ids=["old-term-first", "current-term-first", "old-term-only"],
+)
+def test_moodle_grades_merge_only_into_matching_registration_term(
+    tmp_path, moodle_rows, expected_current_grade
+):
+    service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
+    registration_semesters = service.merge_current_semester_courses(
+        [],
+        "Học kỳ 1 năm học 2026-2027",
+        [
+            {
+                "maHocPhan": "0120121137",
+                "maLopHocPhan": "012012113707",
+                "tenMonHoc": "Quản trị doanh nghiệp CNTT",
+                "soTinChi": 3,
+            }
+        ],
+    )
+
+    moodle_semesters = service.create_semester_from_moodle_grades(moodle_rows, {})
+    merged = service.merge_registration_semesters_into_moodle_grades(
+        moodle_semesters, registration_semesters
+    )
+
+    current = next(semester for semester in merged if "2026-2027" in semester.name)
+    assert len(current.courses) == 1
+    assert current.courses[0].credits == 3
+    if expected_current_grade is None:
+        assert current.courses[0].final_grade is None
+    else:
+        assert current.courses[0].final_grade == pytest.approx(expected_current_grade)
+
+    previous = next(semester for semester in merged if "2025-2026" in semester.name)
+    assert len(previous.courses) == 1
+    assert previous.courses[0].final_grade == pytest.approx(4.0)
+
+
 def test_current_semester_merge_matches_portal_term_and_vietnamese_course_name(tmp_path):
     service = AcademicGradeService(portal_client=MagicMock(), cache_dir=tmp_path)
     transcript = service._normalizer.normalize_transcript(

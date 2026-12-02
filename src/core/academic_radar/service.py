@@ -514,7 +514,16 @@ class AcademicGradeService:
         if registration is None:
             return list(moodle_semesters)
 
-        current = replace(moodle_semesters[0], name=registration.name)
+        # Older Moodle records do not always encode a term in their shortname.
+        # Preserve the legacy current-term fallback only when none of the fetched
+        # Moodle semesters has explicit semester metadata.
+        if (
+            len(moodle_semesters) == 1
+            and _normalized_semester_key(moodle_semesters[0].name)
+            == _normalized_semester_key("Học kỳ hiện tại")
+        ):
+            moodle_semesters = [replace(moodle_semesters[0], name=registration.name)]
+
         raw_courses = [
             {
                 "id": course.course_id,
@@ -526,7 +535,7 @@ class AcademicGradeService:
             for course in registration.courses
         ]
         merged = self.merge_current_semester_courses(
-            [current, *moodle_semesters[1:]], registration.name, raw_courses
+            moodle_semesters, registration.name, raw_courses
         )
         historical = [
             semester
@@ -614,11 +623,13 @@ class AcademicGradeService:
         courses_grades: list[dict[str, Any]],
         grade_items: dict[int | str, list[dict[str, Any]]],
     ) -> list[SemesterGradeData]:
-        """Converts raw Moodle courses and grade items into a SemesterGradeData."""
+        """Convert Moodle grades into semester groups using shortname metadata."""
         if not courses_grades:
             return []
 
-        courses: list[CourseGradeItem] = []
+        courses_by_semester: dict[str, list[CourseGradeItem]] = {}
+        semester_sort_keys: dict[str, tuple[int, int]] = {}
+        has_explicit_semester = False
         for cg in courses_grades:
             if not isinstance(cg, dict):
                 continue
@@ -632,6 +643,14 @@ class AcademicGradeService:
             ccode = cg.get("shortname") or cg.get("coursecode") or ""
             parsed_identity = parse_course_identity(str(ccode), str(cname))
             parsed_class_code = parsed_identity.course_code
+            semester_label = (
+                parsed_identity.semester_label
+                if parsed_identity.semester_sort_key != (0, 0)
+                else ""
+            )
+            if semester_label:
+                has_explicit_semester = True
+                semester_sort_keys[semester_label] = parsed_identity.semester_sort_key
             raw_grade = cg.get("rawgrade") if cg.get("rawgrade") is not None else cg.get("grade")
             final_grade = _safe_moodle_float(raw_grade)
 
@@ -680,18 +699,41 @@ class AcademicGradeService:
                 ),
                 class_code=parsed_class_code,
             )
-            courses.append(item)
+            courses_by_semester.setdefault(semester_label, []).append(item)
 
-        if not courses:
+        if not courses_by_semester:
             return []
 
-        sem = SemesterGradeData(
-            id=1,
-            name="Học kỳ hiện tại",
-            summary={},
-            courses=courses,
+        if not has_explicit_semester:
+            return [
+                SemesterGradeData(
+                    id=1,
+                    name="Học kỳ hiện tại",
+                    summary={},
+                    courses=courses_by_semester[""],
+                )
+            ]
+
+        # If metadata is present for only some courses, keep the unclassified
+        # rows separate so they cannot silently receive a grade from another term.
+        if "" in courses_by_semester:
+            courses_by_semester["Khác"] = courses_by_semester.pop("")
+            semester_sort_keys["Khác"] = (0, 0)
+
+        semester_labels = sorted(
+            courses_by_semester,
+            key=lambda label: semester_sort_keys.get(label, (0, 0)),
+            reverse=True,
         )
-        return [sem]
+        return [
+            SemesterGradeData(
+                id=index,
+                name=label,
+                summary={},
+                courses=courses_by_semester[label],
+            )
+            for index, label in enumerate(semester_labels, start=1)
+        ]
 
     def get_radar_profiles(
         self,
