@@ -99,6 +99,15 @@ _KEY_TRANSLATIONS = {
 def _translate_key(key: str) -> str:
     return _KEY_TRANSLATIONS.get(key, key)
 
+
+def _format_grade_for_display(text: str) -> str:
+    """Remove fractional padding and use a decimal comma without rounding."""
+    grade = text.strip()
+    if not re.fullmatch(r"[+-]?[0-9]+[.,][0-9]+", grade):
+        return text
+    return grade.rstrip("0").rstrip(".,").replace(".", ",")
+
+
 class DetailView(ft.Container):
     def __init__(
         self,
@@ -1586,6 +1595,8 @@ class DetailView(ft.Container):
 
                 translated_key = _translate_key(k)
                 translated_val = _translate_status(str(v))
+                if k in ("Điểm", "Grade"):
+                    translated_val = _format_grade_for_display(translated_val)
                 val_color = C.TEXT_PRIMARY
                 is_submission_status = (
                     k in ("Submission status", "Trạng thái nộp bài")
