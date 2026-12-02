@@ -15,6 +15,7 @@ import 'quiz_popup_policy.dart';
 import 'quiz_profile_storage.dart';
 import 'quiz_web_storage.dart';
 import 'quiz_webview_settings.dart';
+import 'quiz_zoom_memory.dart';
 
 export 'quiz_profile_storage.dart' show activeQuizWindowsProfilePaths;
 
@@ -25,6 +26,13 @@ const _blockedPopupDisposalTimeout = Duration(seconds: 5);
 const _cookiePayloadTimeout = Duration(seconds: 10);
 const _cookiePayloadLimit = 16 * 1024;
 const _maxSessionCookies = 32;
+
+/// How many times the quiz player re-applies the reader's zoom after a page
+/// load, how long it waits before re-reading the settled scale, and how long
+/// zoom recording stays paused afterwards.
+const int _zoomRestoreAttempts = 3;
+const Duration _zoomRestoreRetryDelay = Duration(milliseconds: 150);
+const Duration _zoomSettleDelay = Duration(milliseconds: 400);
 final _sessionKeyPattern = RegExp(r'^[0-9a-fA-F]{64}$');
 
 Uri? parseQuizBaseUri(String? value, {bool requireHttps = false}) {
@@ -230,6 +238,14 @@ class _UthQuizPlayerControlState extends State<UthQuizPlayerControl> {
   Uint8List? _pendingSessionPayload;
   Completer<Uint8List>? _sessionPayloadWaiter;
 
+  /// Keeps the reader's pinch/page zoom across Moodle page navigations.
+  final QuizZoomMemory _zoomMemory = QuizZoomMemory();
+  final QuizZoomStore _zoomStore = QuizZoomStore();
+  bool _zoomMemorySupported = false;
+  Timer? _zoomPersistTimer;
+  Timer? _zoomArmTimer;
+  double? _pendingZoomPersist;
+
   @override
   void initState() {
     super.initState();
@@ -237,8 +253,127 @@ class _UthQuizPlayerControlState extends State<UthQuizPlayerControl> {
     _sessionKey = widget.control.getString('session_key');
     _requireSession = widget.control.getBool('require_session', false)!;
     _trustedOrigin = parseQuizBaseUri(_initialUrl, requireHttps: _requireSession);
+    _zoomMemorySupported = supportsQuizZoomMemory();
     widget.control.addInvokeMethodListener(_invokeMethod);
+    unawaited(_loadPersistedZoom());
     unawaited(_prepare());
+  }
+
+  Future<void> _loadPersistedZoom() async {
+    if (!_zoomMemorySupported) return;
+    final saved = await _zoomStore.load();
+    if (_disposed) return;
+    _zoomMemory.seed(saved);
+  }
+
+  /// Restores the reader's zoom on the freshly committed Moodle document.
+  ///
+  /// Android (and iOS) reset the page scale on every navigation, so a student
+  /// who pinched in to read a question lost that zoom as soon as they pressed
+  /// "Trang tiếp". Applying it again here keeps the choice for the whole
+  /// attempt, not just the current page.
+  ///
+  /// The platform may settle its own reset slightly after `onLoadStop`, so the
+  /// restore converges over a few short attempts instead of trusting one read.
+  /// Each attempt re-reads the live scale, and a scale that has not moved yet
+  /// stops the loop instead of applying the multiplicative factor twice.
+  Future<void> _restoreRememberedZoom(
+    InAppWebViewController controller,
+    int mountGeneration,
+  ) async {
+    if (!_zoomMemorySupported ||
+        _disposed ||
+        _renderProcessGone ||
+        mountGeneration != _webViewGeneration) {
+      return;
+    }
+    _zoomArmTimer?.cancel();
+    double? lastObserved;
+    var restoreAttempted = false;
+    try {
+      for (var attempt = 0; attempt < _zoomRestoreAttempts; attempt++) {
+        if (_disposed ||
+            _renderProcessGone ||
+            mountGeneration != _webViewGeneration) {
+          return;
+        }
+        final current = await _readZoomScale(controller);
+        final factor = _zoomMemory.planRestore(current);
+        if (factor == null) return;
+        restoreAttempted = true;
+        try {
+          await controller.zoomBy(zoomFactor: factor);
+        } catch (_) {
+          return;
+        }
+        await Future<void>.delayed(_zoomRestoreRetryDelay);
+        if (_disposed || mountGeneration != _webViewGeneration) return;
+        lastObserved = await _readZoomScale(controller);
+        final outcome = _zoomMemory.resolveRestoreOutcome(
+          lastObserved,
+          previousScale: current,
+        );
+        if (outcome != QuizZoomRestoreOutcome.retry) return;
+      }
+    } finally {
+      if (restoreAttempted) _zoomMemory.finishRestore(lastObserved);
+      _scheduleZoomArm(mountGeneration);
+    }
+  }
+
+  Future<double?> _readZoomScale(InAppWebViewController controller) async {
+    try {
+      return await controller.getZoomScale();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Re-enables zoom recording once the document has settled.
+  ///
+  /// Nothing is being protected when the reader never zoomed, so recording
+  /// resumes immediately rather than dropping a very early pinch.
+  void _scheduleZoomArm(int mountGeneration) {
+    _zoomArmTimer?.cancel();
+    if (_zoomMemory.rememberedScale == null) {
+      _zoomMemory.armRecording();
+      return;
+    }
+    _zoomArmTimer = Timer(_zoomSettleDelay, () {
+      if (_disposed || mountGeneration != _webViewGeneration) return;
+      _zoomMemory.armRecording();
+    });
+  }
+
+  /// Records a reader pinch as a `getZoomScale()` value.
+  ///
+  /// Android reports raw device scale through `onScaleChanged` while
+  /// `getZoomScale()` returns the density-normalized value the restore path
+  /// divides by, so both sides are read from `getZoomScale()` and the ratio can
+  /// never mix units.
+  Future<void> _onZoomScaleChanged(InAppWebViewController controller) async {
+    if (!_zoomMemorySupported || _disposed || _renderProcessGone) return;
+    double? normalized;
+    try {
+      normalized = await controller.getZoomScale();
+    } catch (_) {
+      return;
+    }
+    if (_disposed || normalized == null) return;
+    _zoomMemory.recordScale(normalized);
+    final remembered = _zoomMemory.rememberedScale;
+    if (remembered != null) _scheduleZoomPersist(remembered);
+  }
+
+  void _scheduleZoomPersist(double scale) {
+    _pendingZoomPersist = scale;
+    _zoomPersistTimer?.cancel();
+    _zoomPersistTimer = Timer(const Duration(milliseconds: 600), () {
+      final pending = _pendingZoomPersist;
+      _pendingZoomPersist = null;
+      if (pending == null) return;
+      unawaited(_zoomStore.save(pending));
+    });
   }
 
   @override
@@ -840,9 +975,17 @@ class _UthQuizPlayerControlState extends State<UthQuizPlayerControl> {
                 onLoadStart: (controller, url) {
                   _enforceLoadOrigin(controller, url);
                   _checkSessionExpired(url);
+                  _zoomMemory.beginDocument();
                   _startLoadTimeout();
                 },
-                onLoadStop: (controller, url) => _stopLoadTimeout(),
+                onLoadStop: (controller, url) {
+                  _stopLoadTimeout();
+                  unawaited(
+                    _restoreRememberedZoom(controller, mountGeneration),
+                  );
+                },
+                onZoomScaleChanged: (controller, oldScale, newScale) =>
+                    unawaited(_onZoomScaleChanged(controller)),
                 onReceivedError: (controller, request, error) {
                   if (request.isForMainFrame == true) {
                     _loadTimer?.cancel();
@@ -887,6 +1030,13 @@ class _UthQuizPlayerControlState extends State<UthQuizPlayerControl> {
     _disposed = true;
     if (!_disposeSignal.isCompleted) _disposeSignal.complete();
     _loadTimer?.cancel();
+    _zoomPersistTimer?.cancel();
+    _zoomPersistTimer = null;
+    _zoomArmTimer?.cancel();
+    _zoomArmTimer = null;
+    final pendingZoom = _pendingZoomPersist;
+    _pendingZoomPersist = null;
+    if (pendingZoom != null) unawaited(_zoomStore.save(pendingZoom));
     widget.control.removeInvokeMethodListener(_invokeMethod);
     _sessionChannelSubscription?.cancel();
     _sessionChannelSubscription = null;
