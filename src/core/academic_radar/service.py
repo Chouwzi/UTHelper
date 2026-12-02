@@ -20,6 +20,7 @@ from core.academic_radar.models import (
     SemesterGradeData,
 )
 from core.academic_radar.normalizer import SemesterNormalizer
+from core.courses.shortname_parser import parse_portal_semester_label
 from core.demo_sandbox import is_demo_account, normalize_demo_username
 from core.maintenance import MaintenanceNotice, UthMaintenanceError
 from core.portal_client import PortalAuthenticationError, PortalClient
@@ -72,43 +73,51 @@ def _namespace_digest(username: str) -> str:
 
 
 def _normalized_semester_key(value: Any) -> tuple[str, ...]:
-    text = unicodedata.normalize("NFKD", str(value or "").casefold())
+    raw = str(value or "").strip()
+    parsed_label, _ = parse_portal_semester_label(raw)
+    text = parsed_label or raw
+    text = unicodedata.normalize("NFKD", text.casefold()).replace("đ", "d")
     text = "".join(char for char in text if not unicodedata.combining(char))
     text = re.sub(r"[^a-z0-9]+", " ", text).strip()
-    years = tuple(re.findall(r"20\d{2}", text)[-2:])
-    term_match = re.search(r"\b(?:hoc ky|hk|semester)\s*(i{1,3}|[1-3])\b", text)
-    if term_match:
-        term = {"i": "1", "ii": "2", "iii": "3"}.get(
-            term_match.group(1), term_match.group(1)
-        )
-    elif "he" in text or "summer" in text:
-        term = "summer"
-    else:
-        term = ""
-    if years and term:
-        return (*years, term)
     return (text,)
 
 
 def _same_academic_course(left: CourseGradeItem, right: CourseGradeItem) -> bool:
+    def normalize_code(code: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(code or "").casefold())
+
     left_codes = {
-        re.sub(r"[^a-z0-9]", "", str(code or "").casefold())
+        normalize_code(code)
         for code in (left.subject_code, left.course_code, left.class_code)
-    } - {""}
+        if code
+    }
     right_codes = {
-        re.sub(r"[^a-z0-9]", "", str(code or "").casefold())
+        normalize_code(code)
         for code in (right.subject_code, right.course_code, right.class_code)
-    } - {""}
-    for left_code in left_codes:
-        for right_code in right_codes:
-            if left_code == right_code or (
-                min(len(left_code), len(right_code)) >= 6
-                and (left_code.startswith(right_code) or right_code.startswith(left_code))
-            ):
-                return True
+        if code
+    }
+    if left_codes & right_codes:
+        return True
+
+    def class_code_matches_subject(class_code: str, subject_code: str) -> bool:
+        class_code = normalize_code(class_code)
+        subject_code = normalize_code(subject_code)
+        suffix = class_code[len(subject_code) :]
+        return bool(
+            subject_code
+            and len(suffix) == 2
+            and suffix.isdigit()
+            and class_code.startswith(subject_code)
+        )
+
+    if (
+        class_code_matches_subject(left.class_code, right.subject_code)
+        or class_code_matches_subject(right.class_code, left.subject_code)
+    ):
+        return True
 
     def normalize_name(name: str) -> str:
-        value = unicodedata.normalize("NFKD", str(name or "").casefold())
+        value = unicodedata.normalize("NFKD", str(name or "").casefold()).replace("đ", "d")
         value = "".join(char for char in value if not unicodedata.combining(char))
         return re.sub(r"[^a-z0-9]+", " ", value).strip()
 
@@ -161,8 +170,27 @@ class AcademicGradeService:
             logger.warning("Failed to read academic grades cache: %s", exc)
             return None
 
-    def _write_cache(self, raw_transcript: list[dict[str, Any]], username: str = "") -> None:
-        """Writes raw transcript to disk with today's cache date."""
+    @staticmethod
+    def _cached_current_semester(
+        cache: dict[str, Any] | None,
+    ) -> tuple[str, list[dict[str, Any]]] | None:
+        if not isinstance(cache, dict):
+            return None
+        current = cache.get("current_semester")
+        if not isinstance(current, dict) or not isinstance(current.get("courses"), list):
+            return None
+        return (
+            str(current.get("name") or ""),
+            [course for course in current["courses"] if isinstance(course, dict)],
+        )
+
+    def _write_cache(
+        self,
+        raw_transcript: list[dict[str, Any]],
+        username: str = "",
+        current_semester: tuple[str, list[dict[str, Any]]] | None = None,
+    ) -> None:
+        """Writes transcript and active-term registrations to the daily cache."""
         try:
             cache_file, _ = self._cache_paths(username)
             self._cache_dir.mkdir(parents=True, exist_ok=True)
@@ -171,9 +199,34 @@ class AcademicGradeService:
                 "updated_at": datetime.now().isoformat(),
                 "transcript": raw_transcript,
             }
+            if current_semester is not None:
+                name, courses = current_semester
+                payload["current_semester"] = {"name": name, "courses": courses}
             SafeFileIO.write_json_atomic(cache_file, payload)
         except Exception as exc:
             logger.warning("Failed to write academic grades cache: %s", exc)
+
+    def _normalize_academic_data(
+        self,
+        raw_transcript: list[dict[str, Any]],
+        current_semester: tuple[str, list[dict[str, Any]]] | None,
+    ) -> list[SemesterGradeData]:
+        semesters = self._normalizer.normalize_transcript(raw_transcript)
+        if current_semester is None:
+            return semesters
+        name, courses = current_semester
+        return self.merge_current_semester_courses(semesters, name, courses)
+
+    def _fetch_current_semester_registration(
+        self, username: str, password: str
+    ) -> tuple[str, list[dict[str, Any]]]:
+        name, courses = self._portal_client.fetch_current_semester_courses(
+            username, password
+        )
+        return (
+            str(name or ""),
+            [course for course in courses or [] if isinstance(course, dict)],
+        )
 
     def load_academic_data(
         self,
@@ -189,15 +242,18 @@ class AcademicGradeService:
         username, password = _resolve_credentials(username, password)
 
         if is_demo_account(username):
-            raw_transcript = self._portal_client.fetch_full_transcript(
-                username, password
-            )
+            try:
+                raw_transcript = self._portal_client.fetch_full_transcript(
+                    username, password
+                )
+                current_semester = self._fetch_current_semester_registration(
+                    username, password or ""
+                )
+            except PortalAuthenticationError:
+                self.clear_session()
+                raise
             self.last_load_source = "demo"
-            return (
-                self._normalizer.normalize_transcript(raw_transcript)
-                if raw_transcript
-                else []
-            )
+            return self._normalize_academic_data(raw_transcript or [], current_semester)
 
         if not username or not password:
             self.last_load_source = "empty"
@@ -205,35 +261,64 @@ class AcademicGradeService:
 
         today_str = date.today().isoformat()
         cache = self._read_cache(username)
+        cached_transcript = cache.get("transcript") if cache else None
+        if not isinstance(cached_transcript, list):
+            cached_transcript = None
+        cached_current_semester = self._cached_current_semester(cache)
 
-        if not force_refresh and cache and cache.get("cached_date") == today_str:
-            transcript = cache.get("transcript")
-            if isinstance(transcript, list) and transcript:
-                logger.info("Using cached academic transcript for today (%s)", today_str)
-                normalized_cached = self._normalizer.normalize_transcript(transcript)
-                if normalized_cached:
-                    self.last_load_source = "daily_cache"
-                    return normalized_cached
+        if (
+            not force_refresh
+            and cache
+            and cache.get("cached_date") == today_str
+            and cached_transcript is not None
+        ):
+            if cached_current_semester is not None:
+                logger.info("Using cached academic data for today (%s)", today_str)
+                self.last_load_source = "daily_cache"
+                return self._normalize_academic_data(
+                    cached_transcript, cached_current_semester
+                )
 
-        live_completed_empty = False
+            # Older cache versions stored only grades. Fetch the registration list
+            # once, then persist it beside the transcript for later tab opens.
+            try:
+                current_semester = self._fetch_current_semester_registration(
+                    username, password
+                )
+            except PortalAuthenticationError:
+                self.clear_session()
+                raise
+            except UthMaintenanceError as exc:
+                self.last_maintenance_notice = exc.notice
+                self._write_cache(cached_transcript, username, ("", []))
+                self.last_load_source = "daily_cache"
+                return self._normalizer.normalize_transcript(cached_transcript)
+            except Exception as exc:
+                logger.warning(
+                    "Portal current-semester fetch failed: %s; using daily transcript cache",
+                    exc,
+                )
+                self._write_cache(cached_transcript, username, ("", []))
+                self.last_load_source = "daily_cache"
+                return self._normalizer.normalize_transcript(cached_transcript)
+
+            self._write_cache(cached_transcript, username, current_semester)
+            self.last_load_source = "daily_cache"
+            return self._normalize_academic_data(cached_transcript, current_semester)
+
         try:
             logger.info("Fetching full academic transcript from Portal...")
             raw_transcript = self._portal_client.fetch_full_transcript(username, password)
             self.last_maintenance_notice = None
-            if raw_transcript:
-                logger.info("Successfully fetched %d semesters from Portal", len(raw_transcript))
-                self._write_cache(raw_transcript, username)
-                normalized_live = self._normalizer.normalize_transcript(raw_transcript)
-                self.last_load_source = "live" if normalized_live else "live_empty"
-                return normalized_live
-            live_completed_empty = True
         except UthMaintenanceError as exc:
             self.last_maintenance_notice = exc.notice
             logger.info(
                 "Portal academic transcript unavailable due to UTH maintenance; checking cached transcript"
             )
-            if cache and isinstance(cache.get("transcript"), list):
-                normalized_maint = self._normalizer.normalize_transcript(cache["transcript"])
+            if cached_transcript is not None:
+                normalized_maint = self._normalize_academic_data(
+                    cached_transcript, cached_current_semester
+                )
                 self.last_load_source = "stale_cache" if normalized_maint else "failed"
                 return normalized_maint
             raise
@@ -242,17 +327,45 @@ class AcademicGradeService:
             raise
         except Exception as exc:
             logger.warning("Portal academic fetch failed: %s; checking stale cache", exc)
-
-        # Fallback to stale cache if network failed
-        if not live_completed_empty and cache and isinstance(cache.get("transcript"), list):
-            logger.info("Falling back to stale academic transcript cache")
-            normalized_stale = self._normalizer.normalize_transcript(cache["transcript"])
-            if normalized_stale:
-                self.last_load_source = "stale_cache"
+            if cached_transcript is not None:
+                logger.info("Falling back to stale academic transcript cache")
+                normalized_stale = self._normalize_academic_data(
+                    cached_transcript, cached_current_semester
+                )
+                self.last_load_source = "stale_cache" if normalized_stale else "failed"
                 return normalized_stale
+            self.last_load_source = "failed"
+            return []
 
-        self.last_load_source = "live_empty" if live_completed_empty else "failed"
-        return []
+        raw_transcript = raw_transcript if isinstance(raw_transcript, list) else []
+        current_semester = cached_current_semester
+        try:
+            current_semester = self._fetch_current_semester_registration(
+                username, password
+            )
+            self.last_maintenance_notice = None
+        except PortalAuthenticationError:
+            self.clear_session()
+            raise
+        except UthMaintenanceError as exc:
+            self.last_maintenance_notice = exc.notice
+            logger.info(
+                "Portal current-semester registration unavailable due to UTH maintenance"
+            )
+            current_semester = ("", [])
+        except Exception as exc:
+            logger.warning("Portal current-semester fetch failed: %s", exc)
+            current_semester = ("", [])
+
+        if raw_transcript or current_semester is not None:
+            cache_transcript = raw_transcript or cached_transcript or []
+            self._write_cache(cache_transcript, username, current_semester)
+
+        normalized_live = self._normalize_academic_data(
+            raw_transcript or cached_transcript or [], current_semester
+        )
+        self.last_load_source = "live" if raw_transcript else "live_empty"
+        return normalized_live
 
     def merge_current_semester_courses(
         self,
@@ -263,7 +376,7 @@ class AcademicGradeService:
         """Add the active registration list to the transcript without inventing grades."""
         semester_name = str(semester_name or "").strip()
         raw_courses = [item for item in registered_courses if isinstance(item, dict)]
-        if not semester_name and not raw_courses:
+        if not raw_courses:
             return list(semesters)
 
         current_name = semester_name or "Học kỳ hiện tại"
