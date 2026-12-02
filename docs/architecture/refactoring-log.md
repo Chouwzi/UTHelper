@@ -2862,3 +2862,9 @@ rg -n "Wait-Process" scripts/test_windows_single_instance_e2e.ps1
 - Tightened semester and course identity matching to use Portal semester parsing, Vietnamese `đ` normalization, exact codes, and only numeric two-digit class-group suffixes. Authentication failures clear the Portal session and continue to propagate to the login flow.
 - An active semester with registered courses but no grades now reports that grades are unavailable instead of claiming stable performance. Overall semester count excludes semesters with no recorded grade data.
 - **Verification**: academic radar service/calculator/overall suites plus controller/remediation regressions: 141 passed; `ruff check src tests`: all checks passed. The full-suite attempt stops at unrelated `tests/e2e_courses/test_tier1_office_reader.py::test_f8_tier_a_and_pdf_tier_b_dark_light_toggle` (expected `eval_js` call missing); none of the changed files are in that failure.
+
+## Active semester review follow-up (2026-12-02)
+
+- Preserve separate lecture/lab courses when they share a display name but have conflicting known codes; only use name matching if at least one side has no stable course code.
+- When Portal returns an active registration list but no transcript grades, retain those registrations while falling back to Moodle grades in the same active semester. A transient registration refresh failure now preserves the last cached registration list and records that the daily request was attempted.
+- **Verification**: 145 academic radar/controller/remediation tests passed; `ruff check src tests` passed. Added service and `_show_grades()` regressions for conflicting course codes, Moodle fallback with active registrations (both live and cached), and stale registration preservation after a network failure.
