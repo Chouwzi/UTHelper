@@ -16,7 +16,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from diagnostics.models import AppPhase, CrashConsent, DiagnosticContext
+from diagnostics.models import (
+    AppPhase,
+    CrashConsent,
+    DiagnosticContext,
+    DiagnosticExecution,
+    DiagnosticMechanism,
+    DiagnosticScreen,
+    DiagnosticSource,
+)
+from diagnostics.redaction import build_report
 from diagnostics.runtime import DiagnosticRuntime, consume_flutter_records
 from diagnostics.spool import DiagnosticSpool
 from diagnostics.transport import _event_from_report
@@ -245,16 +254,18 @@ def test_runtime_imports_flutter_bridge_through_sanitized_report_path(tmp_path):
     runtime.close(clean=True)
 
 
-def test_flutter_bridge_keeps_reviewed_frames_without_forwarding_unknown_symbols(tmp_path):
+def test_flutter_bridge_keeps_reviewed_frames_and_flutter_source_without_unknown_symbols(tmp_path):
     bridge = tmp_path / "diagnostics" / "flutter-errors.jsonl"
     _write_flutter_bridge(
         bridge,
         _flutter_record(
             runtime_type="RangeError",
             symbols=[
-                "List.removeAt",
+                "_GrowableList.removeAt",
+                "Control.applyPatch.getPatchTarget",
                 "Control.applyPatch",
                 "FletBackend._onPatchControl",
+                "FletBackend._onPacket",
                 "PrivateValueThatMustNotReachSentry",
             ],
             phase="gui",
@@ -265,15 +276,25 @@ def test_flutter_bridge_keeps_reviewed_frames_without_forwarding_unknown_symbols
     try:
         (item,) = runtime.spool.pending()
         report = item.report
+        assert report.mechanism is DiagnosticMechanism.FLUTTER
+        assert report.execution is DiagnosticExecution.FLUTTER
+        assert report.data_source is DiagnosticSource.FLUTTER
+        assert report.screen is DiagnosticScreen.UNKNOWN
+        assert report.operation is None
+        assert report.breadcrumbs == ()
+
         event = _event_from_report(report)
         exception = event["exception"]["values"][0]
-        assert exception["type"] == "Flutter.RangeError.List.removeAt"
+        assert exception["type"] == "Flutter.RangeError._GrowableList.removeAt"
         assert event["contexts"]["diagnostic_state"]["screen"] == "unknown"
+        assert event["contexts"]["diagnostic_state"]["data_source"] == "flutter"
         assert "operation" not in event["contexts"]["diagnostic_state"]
         assert [frame["function"] for frame in exception["stacktrace"]["frames"]] == [
+            "FletBackend._onPacket",
             "FletBackend._onPatchControl",
             "Control.applyPatch",
-            "List.removeAt",
+            "Control.applyPatch.getPatchTarget",
+            "_GrowableList.removeAt",
         ]
         assert all(
             not frame["in_app"] and "lineno" not in frame
@@ -283,6 +304,90 @@ def test_flutter_bridge_keeps_reviewed_frames_without_forwarding_unknown_symbols
         assert not bridge.exists()
     finally:
         runtime.close(clean=True)
+
+
+def test_flutter_bridge_with_unclean_exit_and_windows_error_preserves_frames_and_native_evidence(
+    tmp_path,
+    monkeypatch,
+):
+    first = _runtime(tmp_path)
+    first.start()
+    first.close(clean=False)
+    next_now = NOW.replace(minute=8)
+    bridge = tmp_path / "diagnostics" / "flutter-errors.jsonl"
+    _write_flutter_bridge(
+        bridge,
+        _flutter_record(
+            runtime_type="RangeError",
+            symbols=[
+                "List.removeAt",
+                "Control.applyPatch",
+                "FletBackend._onPatchControl",
+            ],
+            phase="gui",
+        ),
+    )
+    win_event = ApplicationErrorEvent(
+        event_time=NOW.replace(second=50),
+        application_basename="UTHelper.exe",
+        faulting_module=r"C:\\Program Files\\UTHelper\\flutter_windows.dll",
+        exception_code="0xc0000005",
+    )
+    monkeypatch.setattr("diagnostics.windows_evidence.sys.platform", "win32")
+    runtime = _runtime(
+        tmp_path,
+        clock=lambda: next_now,
+        evidence_reader=lambda **_kwargs: (win_event,),
+    )
+    runtime.start()
+    try:
+        pending = runtime.spool.pending()
+        assert len(pending) == 1
+        flutter_report = pending[0].report
+        assert flutter_report.mechanism is DiagnosticMechanism.FLUTTER
+        assert flutter_report.execution is DiagnosticExecution.FLUTTER
+        assert flutter_report.data_source is DiagnosticSource.FLUTTER
+        assert flutter_report.native_exception_code is None
+        assert flutter_report.faulting_module is None
+        assert [frame.function for frame in flutter_report.frames] == [
+            "FletBackend._onPatchControl",
+            "Control.applyPatch",
+            "List.removeAt",
+        ]
+
+        # Native Windows Application Error evidence must still remain available
+        # for a real subsequent runtime exception instead of being consumed.
+        runtime.record_exception(RuntimeError("subsequent native crash"), AppPhase.GUI)
+        reports = [item.report for item in runtime.spool.pending()]
+        native_reports = [r for r in reports if r.mechanism is DiagnosticMechanism.WINDOWS]
+        assert len(native_reports) == 1
+        assert native_reports[0].native_exception_code == "0xc0000005"
+        assert native_reports[0].faulting_module == "flutter_windows.dll"
+    finally:
+        runtime.close(clean=True)
+
+
+def test_flutter_bridge_fingerprint_ignores_unclean_previous_exit():
+    base_ctx = _context(AppPhase.GUI, False)
+    unclean_ctx = _context(AppPhase.GUI, True)
+    exc = type("Flutter.RangeError.List.removeAt", (RuntimeError,), {})()
+    clean_report = build_report(
+        exc,
+        base_ctx,
+        mechanism=DiagnosticMechanism.FLUTTER,
+        execution=DiagnosticExecution.FLUTTER,
+        handled=False,
+        flutter_symbols=("List.removeAt", "Control.applyPatch"),
+    )
+    unclean_report = build_report(
+        exc,
+        unclean_ctx,
+        mechanism=DiagnosticMechanism.FLUTTER,
+        execution=DiagnosticExecution.FLUTTER,
+        handled=False,
+        flutter_symbols=("List.removeAt", "Control.applyPatch"),
+    )
+    assert clean_report.fingerprint == unclean_report.fingerprint
 
 
 def test_runtime_discards_flutter_bridge_before_opt_in(tmp_path):

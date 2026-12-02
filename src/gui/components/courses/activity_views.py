@@ -1016,10 +1016,16 @@ class QuizActivityView(_BasePaneActivityView):
 
         threading.Thread(target=_worker, name="CourseQuizFetch", daemon=True).start()
 
-    def _scroll_review_to_question(self, list_view: ft.ListView, q_num: str) -> None:
+    def _scroll_review_to_question(self, list_view: ft.ListView, target: str) -> None:
+        scroll_key = (
+            target
+            if target.startswith(("quiz-q-", "quiz-info-"))
+            else f"quiz-q-{target}"
+        )
+
         async def _do_scroll() -> None:
             try:
-                res = list_view.scroll_to(scroll_key=f"quiz-q-{q_num}", duration=220)
+                res = list_view.scroll_to(scroll_key=scroll_key, duration=220)
                 if inspect.isawaitable(res):
                     await res
             except Exception:
@@ -1048,7 +1054,35 @@ class QuizActivityView(_BasePaneActivityView):
             return C.WARNING
         return C.ACCENT
 
-    def _build_review_question_card(self, q: QuizReviewQuestion) -> ft.Control:
+    @staticmethod
+    def _assign_review_scroll_keys(
+        questions: list[QuizReviewQuestion],
+    ) -> dict[int, str]:
+        """Compute strictly unique ScrollKeys for every review card in one list."""
+        seen: set[str] = set()
+        key_by_index: dict[int, str] = {}
+        for idx, q in enumerate(questions):
+            if q.display_number == "Thông tin":
+                base = f"quiz-info-{q.slot or idx}"
+            else:
+                base = f"quiz-q-{q.display_number}"
+            candidate = base
+            if candidate in seen:
+                candidate = f"{base}-{idx}"
+                suffix = 1
+                while candidate in seen:
+                    candidate = f"{base}-{idx}-{suffix}"
+                    suffix += 1
+            seen.add(candidate)
+            key_by_index[idx] = candidate
+        return key_by_index
+
+    def _build_review_question_card(
+        self,
+        q: QuizReviewQuestion,
+        *,
+        scroll_key: Optional[str] = None,
+    ) -> ft.Control:
         accent = self._question_semantic_color(q.state_kind)
         is_info = q.display_number == "Thông tin"
         title_label = "Nội dung dẫn đề" if is_info else f"Câu {q.display_number}"
@@ -1335,8 +1369,9 @@ class QuizActivityView(_BasePaneActivityView):
                 )
             )
 
+        resolved_scroll_key = scroll_key or f"quiz-q-{q.display_number}"
         return ft.Container(
-            key=ft.ScrollKey(f"quiz-q-{q.display_number}"),
+            key=ft.ScrollKey(resolved_scroll_key),
             bgcolor=C.SURFACE,
             border=ft.Border.all(1, C.BORDER),
             border_radius=12,
@@ -1354,14 +1389,19 @@ class QuizActivityView(_BasePaneActivityView):
         self._in_review = True
         self._current_review = (att_info, report)
         all_questions = list(report.questions)
-        graded_questions = [q for q in all_questions if q.display_number != "Thông tin"]
+        scroll_keys_by_idx = self._assign_review_scroll_keys(all_questions)
+        graded_questions = [
+            (idx, q)
+            for idx, q in enumerate(all_questions)
+            if q.display_number != "Thông tin"
+        ]
         total_q = len(graded_questions)
         wrong_total = report.incorrect_count + report.unanswered_count
         accuracy = (report.correct_count / total_q) if total_q > 0 else 0.0
 
         query_l = self._review_search.strip().lower()
-        filtered: list[QuizReviewQuestion] = []
-        for q in all_questions:
+        filtered: list[tuple[int, QuizReviewQuestion]] = []
+        for idx, q in enumerate(all_questions):
             if self._review_filter == "wrong" and q.state_kind not in {"incorrect", "unanswered"}:
                 continue
             if self._review_filter == "correct" and q.state_kind != "correct":
@@ -1379,7 +1419,7 @@ class QuizActivityView(_BasePaneActivityView):
                 ).lower()
                 if query_l not in hay:
                     continue
-            filtered.append(q)
+            filtered.append((idx, q))
 
         def _set_filter(flt: str) -> None:
             self._review_filter = flt
@@ -1473,9 +1513,10 @@ class QuizActivityView(_BasePaneActivityView):
             )
 
         jump_badges: list[ft.Control] = []
-        for gq in graded_questions[:120]:
+        for gq_idx, gq in graded_questions[:120]:
             q_col = self._question_semantic_color(gq.state_kind)
             is_colored = gq.state_kind in {"correct", "incorrect", "unanswered", "partial"}
+            q_scroll_key = scroll_keys_by_idx[gq_idx]
             jump_badges.append(
                 ft.Container(
                     width=34,
@@ -1486,8 +1527,8 @@ class QuizActivityView(_BasePaneActivityView):
                     border_radius=6,
                     ink=True,
                     tooltip=f"Nhảy tới Câu {gq.display_number} ({gq.status_label or 'Đã chấm'})",
-                    on_click=lambda _e, qn=gq.display_number: self._scroll_review_to_question(
-                        review_list_view, qn
+                    on_click=lambda _e, sk=q_scroll_key: self._scroll_review_to_question(
+                        review_list_view, sk
                     ),
                     content=ft.Text(
                         gq.display_number,
@@ -1611,7 +1652,8 @@ class QuizActivityView(_BasePaneActivityView):
         )
 
         question_cards: list[ft.Control] = [
-            self._build_review_question_card(q) for q in filtered
+            self._build_review_question_card(q, scroll_key=scroll_keys_by_idx[idx])
+            for idx, q in filtered
         ]
         if not question_cards:
             question_cards.append(

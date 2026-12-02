@@ -23,10 +23,130 @@ Patched APIs (exhaustive list based on codebase audit):
 - ft.BorderRadius.only(tl, tr, ...)   - class method
 """
 
-import flet as ft
+import dataclasses
 import logging
+import threading
+import weakref
+
+import flet as ft
 
 logger = logging.getLogger(__name__)
+
+_SESSION_LOCKS_GUARD = threading.Lock()
+_SESSION_PATCH_LOCKS: "weakref.WeakKeyDictionary[object, threading.RLock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_session_patch_lock(session: object) -> threading.RLock:
+    with _SESSION_LOCKS_GUARD:
+        lock = _SESSION_PATCH_LOCKS.get(session)
+        if lock is None:
+            lock = threading.RLock()
+            _SESSION_PATCH_LOCKS[session] = lock
+        return lock
+
+
+def _list_has_duplicate_reconciliation_keys(
+    items: list[object],
+    frozen: bool,
+    get_control_key,
+) -> bool:
+    """Return True when Flet's keyed list reconciliation would collide on keys."""
+    if len(items) < 2:
+        return False
+    if not any(dataclasses.is_dataclass(obj) for obj in items):
+        return False
+    seen: set[tuple[str, object]] = set()
+    for obj in items:
+        if not dataclasses.is_dataclass(obj):
+            continue
+        explicit_key = get_control_key(obj)
+        if explicit_key is not None:
+            key: tuple[str, object] = ("k", explicit_key)
+        elif frozen:
+            continue
+        else:
+            key = ("id", id(obj))
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
+
+
+def _install_object_patch_duplicate_key_guard() -> bool:
+    """Guard Flet 0.86.x DiffBuilder against duplicate list reconciliation keys.
+
+    In Flet 0.86.5, ``DiffBuilder._compare_lists`` builds ``pos`` and
+    ``new_index_by_key`` dictionaries keyed by explicit control key or object
+    identity. Duplicate keys or duplicate control references overwrite earlier
+    entries and emit out-of-bounds Move/Remove operations that crash Flutter's
+    ``Control.applyPatch`` / ``List.removeAt``. Falling back to Flet's native
+    full-list replace only when duplicates exist preserves incremental diffing
+    for all normal unique-key lists while preventing RangeError crashes.
+    """
+    try:
+        from flet.controls import object_patch as _op
+    except Exception:
+        return False
+    builder_cls = getattr(_op, "DiffBuilder", None)
+    get_control_key = getattr(_op, "get_control_key", None)
+    if builder_cls is None or not callable(get_control_key):
+        return False
+    orig_compare_values = getattr(builder_cls, "_compare_values", None)
+    if orig_compare_values is None or getattr(
+        orig_compare_values, "_uthelper_dup_key_guarded", False
+    ):
+        return False
+
+    def _guarded_compare_values(self, parent, path, key, src, dst, frozen):
+        if (
+            isinstance(src, list)
+            and isinstance(dst, list)
+            and len(src) > 0
+            and len(dst) > 0
+            and (
+                _list_has_duplicate_reconciliation_keys(src, frozen, get_control_key)
+                or _list_has_duplicate_reconciliation_keys(dst, frozen, get_control_key)
+            )
+        ):
+            self._item_replaced(path, key, dst)
+            self._dataclass_removed(src)
+            self._dataclass_added(dst, parent, frozen)
+            return
+        return orig_compare_values(self, parent, path, key, src, dst, frozen)
+
+    _guarded_compare_values._uthelper_dup_key_guarded = True  # type: ignore[attr-defined]
+    builder_cls._compare_values = _guarded_compare_values
+    return True
+
+
+def _install_session_patch_lock_guard() -> bool:
+    """Serialize Flet Session.patch_control per session to prevent patch reordering.
+
+    In Flet 0.86.5, ``Session.patch_control`` computes the object diff (mutating
+    ``__prev_*`` snapshots), updates ``Session.__index``, and pushes the MsgPack
+    frame without a lock. Concurrent updates from different threads can interleave
+    diffing and wire delivery, causing Flutter ``Control.applyPatch`` to receive
+    patches out of order and crash with ``RangeError`` or ``NoSuchMethodError``.
+    """
+    try:
+        from flet.messaging.session import Session as _FletSession
+    except Exception:
+        return False
+    orig_patch_control = getattr(_FletSession, "patch_control", None)
+    if orig_patch_control is None or getattr(
+        orig_patch_control, "_uthelper_patch_lock_guarded", False
+    ):
+        return False
+
+    def _serialized_patch_control(self, *args, **kwargs):
+        with _get_session_patch_lock(self):
+            return orig_patch_control(self, *args, **kwargs)
+
+    _serialized_patch_control._uthelper_patch_lock_guarded = True  # type: ignore[attr-defined]
+    _FletSession.patch_control = _serialized_patch_control
+    return True
 
 
 def patch_flet():
@@ -216,6 +336,15 @@ def patch_flet():
             return color
         _Colors.with_opacity = _with_opacity
         _patched.append("ft.Colors.with_opacity")
+
+    # ══════════════════════════════════════════════════════════════
+    #  FLET 0.86.x OBJECT PATCH & SESSION CONCURRENCY HARDENING
+    # ══════════════════════════════════════════════════════════════
+
+    if _install_object_patch_duplicate_key_guard():
+        _patched.append("DiffBuilder._compare_values (duplicate-key guard)")
+    if _install_session_patch_lock_guard():
+        _patched.append("Session.patch_control (per-session serialization)")
 
     # ══════════════════════════════════════════════════════════════
     #  LOGGING

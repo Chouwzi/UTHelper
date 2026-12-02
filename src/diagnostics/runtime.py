@@ -682,18 +682,27 @@ class DiagnosticRuntime:
         flutter_symbols: tuple[str, ...],
     ) -> str | None:
         context = self.context(phase)
-        evidence = self._peek_windows_evidence(context)
+        # Imported Flutter bridge records describe an earlier Dart error, not a
+        # correlated native Windows Application Error. Never let pending native
+        # evidence overwrite mechanism/execution or strip Flutter stack frames.
+        evidence = (
+            None
+            if mechanism is DiagnosticMechanism.FLUTTER
+            else self._peek_windows_evidence(context)
+        )
         with self._lifecycle_lock:
-            data_source = self._data_source
             if mechanism is DiagnosticMechanism.FLUTTER:
                 # Imported bridge records describe an earlier run. Do not
-                # attribute them to the screen or action of this startup.
+                # attribute them to the screen, action, or data source of this
+                # startup.
                 screen = DiagnosticScreen.UNKNOWN
                 operation = None
+                data_source = DiagnosticSource.FLUTTER
                 breadcrumbs = ()
             else:
                 screen = self._screen
                 operation = self._operation
+                data_source = self._data_source
                 breadcrumbs = tuple(self._breadcrumbs)
         if evidence is not None:
             mechanism = DiagnosticMechanism.WINDOWS
