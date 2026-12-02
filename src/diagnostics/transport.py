@@ -16,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 
 import certifi
 
-from diagnostics.models import CrashConsent, DiagnosticMechanism, DiagnosticReport
+from diagnostics.models import CrashConsent, DiagnosticReport
 from diagnostics.release_config import PublicConfigError, validate_public_sentry_dsn
 from diagnostics.spool import DiagnosticSpool
 
@@ -170,14 +170,13 @@ def _validated_report(report: object) -> DiagnosticReport:
 
 
 def _event_from_report(report: DiagnosticReport) -> dict[str, Any]:
-    is_flutter = report.mechanism is DiagnosticMechanism.FLUTTER
     frames = [
         {
             "filename": frame.relative_path,
             "module": frame.module,
             "function": frame.function,
-            **({} if is_flutter else {"lineno": frame.line}),
-            "in_app": not is_flutter,
+            "lineno": frame.line,
+            "in_app": True,
         }
         for frame in report.frames
     ]

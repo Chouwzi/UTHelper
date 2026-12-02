@@ -641,7 +641,6 @@ class DiagnosticRuntime:
         mechanism: DiagnosticMechanism = DiagnosticMechanism.MANUAL,
         handled: bool = True,
         execution: DiagnosticExecution = DiagnosticExecution.UNKNOWN,
-        flutter_symbols: tuple[str, ...] = (),
     ) -> str | None:
         if not isinstance(exc, BaseException):
             return None
@@ -660,7 +659,6 @@ class DiagnosticRuntime:
                         mechanism=mechanism,
                         handled=handled,
                         execution=execution,
-                        flutter_symbols=flutter_symbols,
                     )
                 )
                 return reference if allowed else None
@@ -679,22 +677,14 @@ class DiagnosticRuntime:
         mechanism: DiagnosticMechanism,
         handled: bool,
         execution: DiagnosticExecution,
-        flutter_symbols: tuple[str, ...],
     ) -> str | None:
         context = self.context(phase)
         evidence = self._peek_windows_evidence(context)
         with self._lifecycle_lock:
+            screen = self._screen
+            operation = self._operation
             data_source = self._data_source
-            if mechanism is DiagnosticMechanism.FLUTTER:
-                # Imported bridge records describe an earlier run. Do not
-                # attribute them to the screen or action of this startup.
-                screen = DiagnosticScreen.UNKNOWN
-                operation = None
-                breadcrumbs = ()
-            else:
-                screen = self._screen
-                operation = self._operation
-                breadcrumbs = tuple(self._breadcrumbs)
+            breadcrumbs = tuple(self._breadcrumbs)
         if evidence is not None:
             mechanism = DiagnosticMechanism.WINDOWS
             execution = DiagnosticExecution.NATIVE
@@ -716,7 +706,6 @@ class DiagnosticRuntime:
             operation=operation,
             data_source=data_source,
             breadcrumbs=breadcrumbs,
-            flutter_symbols=flutter_symbols,
         )
         outcome = self.spool.enqueue(report)
         pending = self.spool.pending()
@@ -810,7 +799,6 @@ class DiagnosticRuntime:
                 mechanism=DiagnosticMechanism.FLUTTER,
                 handled=False,
                 execution=DiagnosticExecution.FLUTTER,
-                flutter_symbols=evidence.symbols,
             )
             if reference is None:
                 durable = False

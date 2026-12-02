@@ -41,9 +41,8 @@ only:
 - a fixed allow-list of installed dependency versions used by the app;
 - on a correlated Windows Application Error only, a normalized exception code
   and faulting module basename; and
-- for Flutter-runner failures, normalized runtime type and top symbol used for
-  grouping. Stack frames include only reviewed Dart and Flet symbol names, with
-  fixed source-relative filenames and no line number.
+- for Flutter-runner failures, normalized runtime type and stack symbols encoded
+  into the same sanitized exception grouping.
 
 For Sentry crash diagnostics, the event ID is random for one event. In crash
 reports, UTHelper creates no stable device identifier and sends no installation
