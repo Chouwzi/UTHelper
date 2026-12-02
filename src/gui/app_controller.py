@@ -7163,7 +7163,15 @@ class AppController:
             load_source = getattr(service, "last_load_source", None)
             if load_source is None:
                 load_source = "live" if semesters else "empty"
-            if semesters:
+            has_grade_data = getattr(service, "has_recorded_grades", None)
+            should_use_moodle_fallback = (
+                not semesters
+                or (
+                    callable(has_grade_data)
+                    and not has_grade_data(semesters)
+                )
+            )
+            if semesters and not should_use_moodle_fallback:
                 profiles = service.get_radar_profiles(semesters)
                 # Hiện bảng điểm ngay, không chờ API tiến độ tín chỉ
                 self.view_manager.show_academic_radar_data(semesters, profiles, None)
@@ -7223,6 +7231,16 @@ class AppController:
                         courses_grades or [], grade_items or {}
                     )
                     if moodle_semesters:
+                        if semesters and should_use_moodle_fallback:
+                            merge_registrations = getattr(
+                                service,
+                                "merge_registration_semesters_into_moodle_grades",
+                                None,
+                            )
+                            if callable(merge_registrations):
+                                moodle_semesters = merge_registrations(
+                                    moodle_semesters, semesters
+                                )
                         profiles = service.get_radar_profiles(moodle_semesters)
                         self.view_manager.show_academic_radar_data(moodle_semesters, profiles)
                         fallback_count = sum(
