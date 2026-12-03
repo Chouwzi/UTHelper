@@ -156,8 +156,9 @@ class TestWSToken:
         mock_settings.UTH_CREDENTIALS_ORIGIN = ""
 
         from core.client import MoodleClient
+        from core.moodle.capability_gate import WsCapabilityGate
 
-        client = MoodleClient()
+        client = MoodleClient(ws_gate=WsCapabilityGate(default_disabled_origins=()))
         client._post = MagicMock(return_value=(200, {"token": "thnn-token"}))
         with patch("config.save_settings"):
             assert client.login("thnn-user", "thnn-pass", force=True) is True

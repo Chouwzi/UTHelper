@@ -28,6 +28,10 @@ from core.moodle.ports import (
     UploadProgressEvent,
     WsCapabilityPort,
 )
+from core.moodle.session_store import (
+    MAX_SESSION_BLOB_UTF16LE_BYTES,
+    MoodleSessionStore,
+)
 
 __all__ = [
     "AMBIGUOUS_DISABLED_TTL_SECONDS",
@@ -39,6 +43,8 @@ __all__ = [
     "FormSubmitOutcome",
     "IDEMPOTENT_READ_AJAX_METHODS",
     "KeepAliveHTTPSHandler",
+    "MAX_SESSION_BLOB_UTF16LE_BYTES",
+    "MoodleSessionStore",
     "MoodleTransportPort",
     "PersistedSiteSession",
     "PublicSiteConfig",

@@ -5,6 +5,31 @@ from core.demo_sandbox import is_demo_account, normalize_demo_username
 from gui.components.terms_dialog import show_terms_dialog
 from gui.core.theme import C
 
+
+def format_login_error_message(
+    error_reason: str,
+    maintenance_notice=None,
+) -> str:
+    """Map MoodleClient login error codes to clear, non-misleading Vietnamese messages."""
+    reason = str(error_reason or "").strip().lower()
+    if reason == "maintenance":
+        window = str(getattr(maintenance_notice, "window_text", "") or "").strip()
+        if window:
+            return f"Hệ thống UTH đang bảo trì ({window}). Vui lòng thử lại sau."
+        return "Hệ thống UTH đang bảo trì. Vui lòng thử lại sau."
+    if reason == "quiz_session_active":
+        return "Đang có bài kiểm tra (Quiz) đang mở. Hãy đóng bài kiểm tra trước khi đăng nhập lại."
+    if reason == "network_error":
+        return "Không thể kết nối server. Kiểm tra mạng."
+    if reason == "missing_credentials":
+        return "Vui lòng nhập đầy đủ MSSV và mật khẩu."
+    if reason in {"server_error", "session_cookie_missing", "session_invalidated"}:
+        return "Máy chủ UTH tạm thời gặp sự cố xác thực. Vui lòng thử lại sau."
+    if reason == "untrusted_site":
+        return "Địa chỉ máy chủ Moodle không hợp lệ."
+    return "Sai mã số sinh viên hoặc mật khẩu."
+
+
 async def show_login_dialog(
     page: ft.Page,
     orchestrator,
@@ -188,12 +213,10 @@ async def show_login_dialog(
             loading_bar.visible = False
             # UX: Specific error messages based on failure reason
             error_reason = getattr(orchestrator.client, '_last_login_error', '')
-            if error_reason == 'network_error':
-                error_msg = "Không thể kết nối server. Kiểm tra mạng."
-            elif error_reason == 'missing_credentials':
-                error_msg = "Vui lòng nhập đầy đủ MSSV và mật khẩu."
-            else:
-                error_msg = "Sai mã số sinh viên hoặc mật khẩu."
+            maint_notice = getattr(orchestrator.client, 'last_maintenance_notice', None)
+            error_msg = format_login_error_message(
+                error_reason, maintenance_notice=maint_notice
+            )
             _show_error(error_msg)
 
     # --- Auto-clear error on typing ---

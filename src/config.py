@@ -121,6 +121,10 @@ _SECRET_FIELDS = {
     'TELEGRAM_BOT_TOKEN': 'telegram_bot_token',
 }
 
+# Secrets that must NEVER be persisted to or loaded from plaintext settings.json
+_NEVER_PLAINTEXT_SECRET_ATTRS = frozenset({'MOODLE_SESSION'})
+_MAX_MOODLE_SESSION_UTF16LE_BYTES = 2048
+
 
 
 class SecretStoreBackend(Protocol):
@@ -186,7 +190,9 @@ def hydrate_secrets(
     overwrite_non_empty: bool = True,
 ) -> None:
     """Populate in-memory settings secret attributes from a secure-store mapping."""
+    global _credential_epoch, _last_credential_fingerprint
     with _settings_save_lock:
+        non_session_changed = False
         for attr, key_suffix in _SECRET_FIELDS.items():
             if key_suffix in values:
                 raw = values[key_suffix]
@@ -195,8 +201,11 @@ def hydrate_secrets(
             else:
                 continue
             new_val = str(raw) if raw else ""
-            if not overwrite_non_empty and (getattr(settings, attr, "") or not new_val):
+            old_val = str(getattr(settings, attr, "") or "")
+            if not overwrite_non_empty and (old_val or not new_val):
                 continue
+            if attr not in _NEVER_PLAINTEXT_SECRET_ATTRS and new_val != old_val:
+                non_session_changed = True
             setattr(settings, attr, new_val)
         if (
             not _loaded_had_ws_token_username
@@ -208,6 +217,9 @@ def hydrate_secrets(
 
             if not _is_demo_account(settings.UTH_USERNAME):
                 settings.MOODLE_WS_TOKEN_USERNAME = settings.UTH_USERNAME.strip()
+        if non_session_changed:
+            _credential_epoch += 1
+            _last_credential_fingerprint = _current_credential_fingerprint(settings)
 
 
 def pop_pending_plaintext_migration() -> dict[str, str]:
@@ -279,6 +291,40 @@ _settings_save_lock = threading.RLock()
 _settings_io_lock = threading.RLock()
 _settings_subscriber_lock = threading.RLock()
 _settings_saved_subscribers: dict[object, Callable[[], None]] = {}
+_credential_epoch: int = 0
+_last_credential_fingerprint: tuple[str, ...] | None = None
+
+_CREDENTIAL_TRACKED_ATTRS = (
+    "UTH_USERNAME",
+    "UTH_PASSWORD",
+    "UTH_CREDENTIALS_ORIGIN",
+    "MOODLE_WS_TOKEN",
+    "MOODLE_WS_TOKEN_ORIGIN",
+    "MOODLE_WS_TOKEN_USERNAME",
+    "PORTAL_API_BASE",
+    "PORTAL_WEB_API_BASE",
+    "GMAIL_APP_PASSWORD",
+    "DISCORD_WEBHOOK_URL",
+    "TELEGRAM_BOT_TOKEN",
+)
+
+
+def _current_credential_fingerprint(cfg: object = None) -> tuple[str, ...]:
+    target = settings if cfg is None else cfg
+    return tuple(str(getattr(target, attr, "") or "") for attr in _CREDENTIAL_TRACKED_ATTRS)
+
+
+def get_credential_epoch() -> int:
+    """Return the monotonic credential mutation counter."""
+    with _settings_save_lock:
+        return _credential_epoch
+
+
+def read_moodle_session_blob() -> str:
+    """Read the current in-memory encrypted session envelope blob under state lock."""
+    with _settings_save_lock:
+        val = getattr(settings, "MOODLE_SESSION", "")
+        return str(val) if isinstance(val, str) else ""
 
 
 def subscribe_settings_saved(listener: Callable[[], None]) -> Callable[[], None]:
@@ -602,6 +648,8 @@ def load_settings() -> Settings:
             # Trích xuất secrets trước khi xác thực Pydantic
             for key in _SECRET_FIELDS:
                 val = data.pop(key, None)
+                if key in _NEVER_PLAINTEXT_SECRET_ATTRS:
+                    continue
                 if val and isinstance(val, str):
                     json_secrets[key] = val
             s = Settings(**migrate_settings_data(data))
@@ -658,6 +706,8 @@ settings = load_settings()
 if os.environ.get("UTH_TEST_MODE") == "1":
     # Prevent host developer AppData MSSV from leaking into unit tests that mock UTH_USERNAME + MOODLE_WS_TOKEN
     settings.MOODLE_WS_TOKEN_USERNAME = ""
+_last_credential_fingerprint = _current_credential_fingerprint(settings)
+
 
 def save_settings() -> bool:
     """Persist settings transactionally across secure storage and JSON storage.
@@ -667,6 +717,7 @@ def save_settings() -> bool:
     only — preventing AB-BA lock inversion with event-loop callbacks such as
     ``hydrate_secrets()`` or ``register_secret_backend()``.
     """
+    global _credential_epoch, _last_credential_fingerprint
     _logger = logging.getLogger(__name__)
     with _settings_io_lock:
         backend = _resolve_secret_backend()
@@ -674,7 +725,13 @@ def save_settings() -> bool:
             has_secure = _has_any_secure_backend()
             if backend is None:
                 backend = _secret_backend
+            cred_fp = _current_credential_fingerprint(settings)
+            if _last_credential_fingerprint != cred_fp:
+                _credential_epoch += 1
+                _last_credential_fingerprint = cred_fp
             data = settings.model_dump()
+            for never_attr in _NEVER_PLAINTEXT_SECRET_ATTRS:
+                data.pop(never_attr, None)
             desired_secrets = {
                 key_suffix: getattr(settings, attr, "")
                 for attr, key_suffix in _SECRET_FIELDS.items()
@@ -693,6 +750,8 @@ def save_settings() -> bool:
                     return False
             else:
                 for attr, value in raw_secret_attrs.items():
+                    if attr in _NEVER_PLAINTEXT_SECRET_ATTRS:
+                        continue
                     if value:
                         data[attr] = value
                 _logger.warning(
@@ -744,6 +803,7 @@ def save_settings() -> bool:
 
 def clear_persisted_secrets() -> bool:
     """Erase all persisted secrets from secure storage and in-memory settings."""
+    global _credential_epoch, _last_credential_fingerprint
     _logger = logging.getLogger(__name__)
     ok = True
     with _settings_io_lock:
@@ -757,6 +817,8 @@ def clear_persisted_secrets() -> bool:
                 setattr(settings, attr, "")
             settings.MOODLE_WS_TOKEN_USERNAME = ""
             settings.UTH_CREDENTIALS_ORIGIN = ""
+            _credential_epoch += 1
+            _last_credential_fingerprint = _current_credential_fingerprint(settings)
 
         empty_secrets = {key_suffix: "" for key_suffix in _SECRET_FIELDS.values()}
         if backend is not None:
@@ -791,5 +853,122 @@ def clear_persisted_secrets() -> bool:
                 except Exception:
                     pass
     return ok
+
+
+def update_moodle_session(
+    mutator: Callable[[str], str],
+    *,
+    expected_username: str,
+) -> bool:
+    """Atomically mutate ``MOODLE_SESSION`` in secure storage and RAM without touching JSON.
+
+    Strict lock hierarchy: ``_settings_io_lock`` FIRST -> ``_resolve_secret_backend()``
+    outside ``_settings_save_lock`` -> ``_settings_save_lock`` SECOND. If a concurrent
+    credential change or logout bumps ``_credential_epoch`` (or alters credentials) while
+    ``backend.write_all()`` is in flight, ALL ``_SECRET_FIELDS`` are rolled back to the
+    latest in-memory state before ``_settings_io_lock`` is released.
+    """
+    _logger = logging.getLogger(__name__)
+    expected_norm = str(expected_username or "").strip().casefold()
+    if not expected_norm or not callable(mutator):
+        return False
+
+    with _settings_io_lock:
+        backend = _resolve_secret_backend()
+        with _settings_save_lock:
+            if backend is None:
+                backend = _secret_backend
+            if not _has_any_secure_backend():
+                return False
+            active_norm = str(getattr(settings, "UTH_USERNAME", "") or "").strip().casefold()
+            if active_norm != expected_norm:
+                return False
+            epoch_before = _credential_epoch
+            cred_before = _current_credential_fingerprint(settings)
+            old_blob = str(getattr(settings, "MOODLE_SESSION", "") or "")
+            try:
+                new_blob = mutator(old_blob)
+            except Exception as exc:
+                _logger.warning(
+                    "Moodle session mutator failed: %s", type(exc).__name__
+                )
+                return False
+            if not isinstance(new_blob, str):
+                return False
+            if new_blob == old_blob:
+                return True
+            if len(new_blob.encode("utf-16-le")) > _MAX_MOODLE_SESSION_UTF16LE_BYTES:
+                _logger.warning(
+                    "Refusing oversized MOODLE_SESSION envelope (> %d bytes UTF-16LE)",
+                    _MAX_MOODLE_SESSION_UTF16LE_BYTES,
+                )
+                return False
+            desired_secrets = {
+                key_suffix: (
+                    new_blob
+                    if attr == "MOODLE_SESSION"
+                    else str(getattr(settings, attr, "") or "")
+                )
+                for attr, key_suffix in _SECRET_FIELDS.items()
+            }
+
+        # Blocking secure-store I/O runs with ONLY _settings_io_lock held.
+        if backend is not None:
+            try:
+                io_ok = bool(backend.write_all(desired_secrets))
+            except Exception as exc:
+                _logger.warning(
+                    "Native secret backend moodle_session write failed: %s",
+                    type(exc).__name__,
+                )
+                io_ok = False
+        else:
+            io_ok = _write_secret("moodle_session", new_blob)
+
+        rollback_secrets: dict[str, str] | None = None
+        is_full_clear = False
+        with _settings_save_lock:
+            current_norm = str(getattr(settings, "UTH_USERNAME", "") or "").strip().casefold()
+            cred_changed = (
+                _credential_epoch != epoch_before
+                or current_norm != expected_norm
+                or _current_credential_fingerprint(settings) != cred_before
+            )
+            if not cred_changed:
+                if io_ok:
+                    settings.MOODLE_SESSION = new_blob
+                    return True
+                return False
+            rollback_secrets = {
+                key_suffix: str(getattr(settings, attr, "") or "")
+                for attr, key_suffix in _SECRET_FIELDS.items()
+            }
+            if not current_norm:
+                rollback_secrets["moodle_session"] = ""
+            is_full_clear = (not current_norm) and all(
+                val == "" for val in rollback_secrets.values()
+            )
+
+        # Credential epoch or account changed mid-I/O: roll back ALL _SECRET_FIELDS
+        # before releasing _settings_io_lock so stale secrets cannot clobber the vault.
+        if rollback_secrets is not None:
+            if backend is not None:
+                cleared_via_clear = False
+                if is_full_clear and callable(getattr(backend, "clear", None)):
+                    try:
+                        cleared_via_clear = bool(backend.clear())
+                    except Exception:
+                        cleared_via_clear = False
+                if not cleared_via_clear:
+                    try:
+                        backend.write_all(rollback_secrets)
+                    except Exception as exc:
+                        _logger.warning(
+                            "Native secret backend rollback after epoch change failed: %s",
+                            type(exc).__name__,
+                        )
+            else:
+                _write_secret("moodle_session", rollback_secrets.get("moodle_session", ""))
+        return False
 
 
