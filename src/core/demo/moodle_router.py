@@ -11,6 +11,7 @@ from core.demo.moodle_fixtures import (
     DEMO_STUDENT_DISPLAY_MSSV,
     DEMO_STUDENT_FULLNAME,
     assignments_by_course,
+    bounded_month_due_ts,
     course_contents,
     courses_catalog,
     grade_items_for_course,
@@ -19,6 +20,8 @@ from core.demo.moodle_fixtures import (
     submission_status_payload,
     thnn_catalog,
 )
+
+_DEFAULT_DEMO_USER_ID = 990_001
 
 _WRITE_WS_FUNCTIONS = frozenset(
     {
@@ -429,46 +432,458 @@ def handle_ws_call(
     return {"warnings": []}
 
 
+def _build_demo_action_events(
+    origin: str, ref_now: datetime, *, is_thnn: bool
+) -> list[dict[str, Any]]:
+    now_ts = int(ref_now.timestamp())
+    if is_thnn:
+        thnn_course = thnn_catalog(origin, ref_now)[0]
+        due_assign = bounded_month_due_ts(ref_now)
+        due_quiz = now_ts + 120 * 3600
+        return [
+            {
+                "id": 801,
+                "name": "Bài viết luận: Technical Summary on Cloud Gateways tới hạn",
+                "modulename": "assign",
+                "instance": 2001,
+                "eventtype": "due",
+                "timestart": due_assign,
+                "timesort": due_assign,
+                "timeduration": 0,
+                "visible": 1,
+                "url": f"{origin}/mod/assign/view.php?id=2001",
+                "viewurl": f"{origin}/mod/assign/view.php?id=2001",
+                "action": {
+                    "name": "Add submission",
+                    "url": f"{origin}/mod/assign/view.php?id=2001",
+                    "itemcount": 1,
+                    "actionable": True,
+                },
+                "course": {"id": 201, "fullname": thnn_course["fullname"]},
+            },
+            {
+                "id": 802,
+                "name": "Vocabulary & Reading Quiz - Unit 3 closes",
+                "modulename": "quiz",
+                "instance": 2002,
+                "eventtype": "close",
+                "timestart": due_quiz,
+                "timesort": due_quiz,
+                "timeduration": 0,
+                "visible": 1,
+                "url": f"{origin}/mod/quiz/view.php?id=2002",
+                "viewurl": f"{origin}/mod/quiz/view.php?id=2002",
+                "action": {
+                    "name": "Attempt quiz",
+                    "url": f"{origin}/mod/quiz/view.php?id=2002",
+                    "itemcount": 1,
+                    "actionable": True,
+                },
+                "course": {"id": 201, "fullname": thnn_course["fullname"]},
+            },
+        ]
+
+    course_by_id = {int(c["id"]): c for c in courses_catalog(origin, ref_now)}
+    return [
+        {
+            "id": 9001,
+            "name": "Bài tập thực hành tuần 6: Xây dựng TCP Echo Server đa luồng tới hạn",
+            "modulename": "assign",
+            "instance": 101,
+            "eventtype": "due",
+            "timestart": now_ts + 8 * 3600,
+            "timesort": now_ts + 8 * 3600,
+            "timeduration": 0,
+            "visible": 1,
+            "url": f"{origin}/mod/assign/view.php?id=101",
+            "viewurl": f"{origin}/mod/assign/view.php?id=101",
+            "action": {
+                "name": "Thêm bài nộp",
+                "url": f"{origin}/mod/assign/view.php?id=101",
+                "itemcount": 1,
+                "actionable": True,
+            },
+            "course": {"id": 101, "fullname": course_by_id[101]["fullname"]},
+        },
+        {
+            "id": 9006,
+            "name": "Điểm danh chuyên cần Lập trình mạng",
+            "modulename": "attendance",
+            "instance": 106,
+            "eventtype": "attendance",
+            "timestart": now_ts + 26 * 3600,
+            "timesort": now_ts + 26 * 3600,
+            "timeduration": 0,
+            "visible": 1,
+            "url": f"{origin}/mod/attendance/view.php?id=106",
+            "viewurl": f"{origin}/mod/attendance/view.php?id=106",
+            "course": {"id": 101, "fullname": course_by_id[101]["fullname"]},
+        },
+        {
+            "id": 9002,
+            "name": "Thiết kế lược đồ phân mảnh ngang và nhân bản dữ liệu tới hạn",
+            "modulename": "assign",
+            "instance": 102,
+            "eventtype": "due",
+            "timestart": now_ts + 48 * 3600,
+            "timesort": now_ts + 48 * 3600,
+            "timeduration": 0,
+            "visible": 1,
+            "url": f"{origin}/mod/assign/view.php?id=102",
+            "viewurl": f"{origin}/mod/assign/view.php?id=102",
+            "action": {
+                "name": "Thêm bài nộp",
+                "url": f"{origin}/mod/assign/view.php?id=102",
+                "itemcount": 1,
+                "actionable": True,
+            },
+            "course": {"id": 102, "fullname": course_by_id[102]["fullname"]},
+        },
+        {
+            "id": 9005,
+            "name": "Kiểm tra trắc nghiệm Chương 1–2: Lập trình Socket đóng",
+            "modulename": "quiz",
+            "instance": 105,
+            "eventtype": "close",
+            "timestart": now_ts + 96 * 3600,
+            "timesort": now_ts + 96 * 3600,
+            "timeduration": 0,
+            "visible": 1,
+            "url": f"{origin}/mod/quiz/view.php?id=105",
+            "viewurl": f"{origin}/mod/quiz/view.php?id=105",
+            "action": {
+                "name": "Thực hiện bài trắc nghiệm",
+                "url": f"{origin}/mod/quiz/view.php?id=105",
+                "itemcount": 1,
+                "actionable": True,
+            },
+            "course": {"id": 101, "fullname": course_by_id[101]["fullname"]},
+        },
+        {
+            "id": 9003,
+            "name": "Lab 04: Cấu hình Content-Security-Policy & HttpOnly Session tới hạn",
+            "modulename": "assign",
+            "instance": 103,
+            "eventtype": "due",
+            "timestart": now_ts + 6 * 86400,
+            "timesort": now_ts + 6 * 86400,
+            "timeduration": 0,
+            "visible": 1,
+            "url": f"{origin}/mod/assign/view.php?id=103",
+            "viewurl": f"{origin}/mod/assign/view.php?id=103",
+            "action": {
+                "name": "Thêm bài nộp",
+                "url": f"{origin}/mod/assign/view.php?id=103",
+                "itemcount": 1,
+                "actionable": True,
+            },
+            "course": {"id": 103, "fullname": course_by_id[103]["fullname"]},
+        },
+    ]
+
+
+def _build_demo_monthly_events(
+    origin: str, ref_now: datetime, *, is_thnn: bool
+) -> list[dict[str, Any]]:
+    events = list(_build_demo_action_events(origin, ref_now, is_thnn=is_thnn))
+    if not is_thnn:
+        now_ts = int(ref_now.timestamp())
+        course_by_id = {int(c["id"]): c for c in courses_catalog(origin, ref_now)}
+        sub_due = bounded_month_due_ts(ref_now)
+        events.extend(
+            [
+                {
+                    "id": 9004,
+                    "name": "Báo cáo nhóm 01: Phân tích bề mặt tấn công ứng dụng Web tới hạn",
+                    "modulename": "assign",
+                    "instance": 104,
+                    "eventtype": "due",
+                    "timestart": sub_due,
+                    "timesort": sub_due,
+                    "timeduration": 0,
+                    "visible": 1,
+                    "url": f"{origin}/mod/assign/view.php?id=104",
+                    "viewurl": f"{origin}/mod/assign/view.php?id=104",
+                    "course": {"id": 103, "fullname": course_by_id[103]["fullname"]},
+                },
+                {
+                    "id": 9015,
+                    "name": "Kiểm tra trắc nghiệm Chương 1–2: Lập trình Socket mở",
+                    "modulename": "quiz",
+                    "instance": 105,
+                    "eventtype": "open",
+                    "timestart": now_ts - 3 * 86400,
+                    "timesort": now_ts - 3 * 86400,
+                    "timeduration": 0,
+                    "visible": 1,
+                    "url": f"{origin}/mod/quiz/view.php?id=105",
+                    "viewurl": f"{origin}/mod/quiz/view.php?id=105",
+                    "course": {"id": 101, "fullname": course_by_id[101]["fullname"]},
+                },
+            ]
+        )
+    return events
+
+
+def _build_courses_format_state(
+    cid: int, origin: str, ref_now: datetime
+) -> dict[str, Any]:
+    raw_sections = course_contents(cid, origin, ref_now)
+    sections: list[dict[str, Any]] = []
+    cms: list[dict[str, Any]] = []
+    for sec in raw_sections:
+        sec_num = _as_int(sec.get("section"), 0)
+        sec_mods = sec.get("modules") or []
+        cmlist = [str(m["id"]) for m in sec_mods]
+        sections.append(
+            {
+                "id": sec["id"],
+                "section": sec_num,
+                "title": sec["name"],
+                "visible": bool(sec.get("visible", 1)),
+                "hassummary": bool(sec.get("summary")),
+                "sectionurl": f"{origin}/course/view.php?id={cid}&amp;section={sec_num}",
+                "component": None,
+                "cmlist": cmlist,
+            }
+        )
+        for mod in sec_mods:
+            comp_mode = _as_int(mod.get("completion"), 0)
+            comp_data = mod.get("completiondata") or {}
+            comp_state = _as_int(comp_data.get("state"), 0)
+            cms.append(
+                {
+                    "id": mod["id"],
+                    "instance": mod.get("instance", 0),
+                    "module": mod["modname"],
+                    "name": mod["name"],
+                    "url": mod["url"],
+                    "completion": comp_mode,
+                    "completionstate": comp_state,
+                    "hascompletion": comp_mode > 0,
+                    "isautomatic": comp_mode == 2,
+                    "isoverallcomplete": bool(comp_state == 1) if comp_mode > 0 else False,
+                    "hasdelegatedsection": False,
+                }
+            )
+    return {
+        "course": {"id": cid, "numsections": len(sections)},
+        "section": sections,
+        "cm": cms,
+    }
+
+
 def handle_ajax_call(
     function: str,
     params: Mapping[str, Any],
     *,
     site_origin: str = THNN_ORIGIN,
     now: datetime | None = None,
+    user_id: int = _DEFAULT_DEMO_USER_ID,
 ) -> dict[str, Any]:
-    """Route a Moodle AJAX call (`thnn.ut.edu.vn`) in Demo Mode."""
+    """Route a Moodle AJAX call (`courses.ut.edu.vn` & `thnn.ut.edu.vn`) in Demo Mode."""
     fn = str(function or "").strip()
     if is_write_function(fn):
         return demo_read_only_ajax_error()
 
     ref_now = now or datetime.now()
     origin = (site_origin or THNN_ORIGIN).rstrip("/")
+    is_thnn = origin == THNN_ORIGIN
+
+    if fn == "core_session_time_remaining":
+        return {"error": False, "data": {"userid": int(user_id), "timeremaining": 3600}}
 
     if fn == "core_course_get_enrolled_courses_by_timeline_classification":
-        all_courses = thnn_catalog(origin, ref_now)
+        all_courses = (
+            thnn_catalog(origin, ref_now)
+            if is_thnn
+            else courses_catalog(origin, ref_now)
+        )
         offset = max(0, _as_int(params.get("offset"), 0))
-        limit = max(1, _as_int(params.get("limit"), 50))
-        sliced = all_courses[offset : offset + limit]
-        return {"error": False, "data": {"courses": sliced, "nextoffset": offset + len(sliced)}}
+        raw_limit = _as_int(params.get("limit"), 50)
+        sliced = (
+            all_courses[offset:]
+            if raw_limit <= 0
+            else all_courses[offset : offset + raw_limit]
+        )
+        return {
+            "error": False,
+            "data": {"courses": sliced, "nextoffset": offset + len(sliced)},
+        }
+
+    if fn == "core_calendar_get_action_events_by_timesort":
+        raw_events = _build_demo_action_events(origin, ref_now, is_thnn=is_thnn)
+        ts_from = _as_int(params.get("timesortfrom"), 0)
+        ts_to = _as_int(params.get("timesortto"), 0)
+        after_id = _as_int(params.get("aftereventid"), 0)
+        limit = max(1, _as_int(params.get("limitnum"), 50))
+        filtered = [
+            ev
+            for ev in raw_events
+            if (ts_from <= 0 or ev["timesort"] >= ts_from)
+            and (ts_to <= 0 or ev["timesort"] <= ts_to)
+            and (after_id <= 0 or ev["id"] > after_id)
+        ][:limit]
+        return {
+            "error": False,
+            "data": {
+                "events": filtered,
+                "firstid": filtered[0]["id"] if filtered else None,
+                "lastid": filtered[-1]["id"] if filtered else None,
+                "moreevents": False,
+            },
+        }
+
+    if fn == "core_calendar_get_calendar_monthly_view":
+        req_year = _as_int(params.get("year"), ref_now.year)
+        req_month = _as_int(params.get("month"), ref_now.month)
+        by_day: dict[int, list[dict[str, Any]]] = {}
+        for ev in _build_demo_monthly_events(origin, ref_now, is_thnn=is_thnn):
+            ev_dt = datetime.fromtimestamp(ev["timestart"])
+            if ev_dt.year == req_year and ev_dt.month == req_month:
+                by_day.setdefault(ev_dt.day, []).append(ev)
+        days = [
+            {
+                "mday": day,
+                "timestamp": int(datetime(req_year, req_month, day).timestamp()),
+                "events": day_events,
+            }
+            for day, day_events in sorted(by_day.items())
+        ]
+        weeks = [{"days": days}] if days else []
+        return {
+            "error": False,
+            "data": {
+                "year": req_year,
+                "month": req_month,
+                "courseid": _as_int(params.get("courseid"), 1),
+                "weeks": weeks,
+            },
+        }
 
     if fn == "core_courseformat_get_state":
-        cid = _as_int(params.get("courseid"), 201)
+        cid = _as_int(params.get("courseid"), 201 if is_thnn else 101)
+        if not is_thnn and cid != 201:
+            return {
+                "error": False,
+                "data": _build_courses_format_state(cid, origin, ref_now),
+            }
         return {
             "error": False,
             "data": {
                 "course": {"id": cid, "numsections": 2},
                 "section": [
-                    {"id": 2101, "section": 0, "title": "Course Announcements & Guidelines", "visible": True, "cmlist": ["2000", "2004"]},
-                    {"id": 2102, "section": 1, "title": "Unit 3: Cloud Computing & Distributed Telemetry", "visible": True, "cmlist": ["2003", "2002", "2001"]},
+                    {
+                        "id": 2101,
+                        "section": 0,
+                        "title": "Course Announcements & Guidelines",
+                        "visible": True,
+                        "hassummary": True,
+                        "sectionurl": f"{origin}/course/section.php?id=2101",
+                        "component": None,
+                        "cmlist": ["2000", "2004"],
+                    },
+                    {
+                        "id": 2102,
+                        "section": 1,
+                        "title": "Unit 3: Cloud Computing & Distributed Telemetry",
+                        "visible": True,
+                        "hassummary": True,
+                        "sectionurl": f"{origin}/course/section.php?id=2102",
+                        "component": None,
+                        "cmlist": ["2003", "2002", "2001"],
+                    },
                 ],
                 "cm": [
-                    {"id": 2000, "module": "forum", "name": "Thông báo học phần Tiếng Anh chuyên ngành CNTT", "url": f"{origin}/mod/forum/view.php?id=2000", "completion": 0, "completionstate": 0},
-                    {"id": 2004, "module": "page", "name": "Hướng dẫn viết bài luận kỹ thuật (Technical Writing)", "url": f"{origin}/mod/page/view.php?id=2004", "completion": 1, "completionstate": 1},
-                    {"id": 2003, "module": "resource", "name": "Unit 3 Reading: Cloud Architecture (PDF)", "url": f"{origin}/mod/resource/view.php?id=2003", "completion": 1, "completionstate": 1},
-                    {"id": 2002, "module": "quiz", "name": "Vocabulary & Reading Quiz - Unit 3", "url": f"{origin}/mod/quiz/view.php?id=2002", "completion": 2, "completionstate": 1},
-                    {"id": 2001, "module": "assign", "name": "Bài viết luận: Technical Summary on Cloud Gateways", "url": f"{origin}/mod/assign/view.php?id=2001", "completion": 2, "completionstate": 0},
+                    {
+                        "id": 2000,
+                        "instance": 2000,
+                        "module": "forum",
+                        "name": "Thông báo học phần Tiếng Anh chuyên ngành CNTT",
+                        "url": f"{origin}/mod/forum/view.php?id=2000",
+                        "completion": 0,
+                        "completionstate": 0,
+                        "hascompletion": False,
+                        "isautomatic": False,
+                        "isoverallcomplete": False,
+                        "hasdelegatedsection": False,
+                    },
+                    {
+                        "id": 2004,
+                        "instance": 2004,
+                        "module": "page",
+                        "name": "Hướng dẫn viết bài luận kỹ thuật (Technical Writing)",
+                        "url": f"{origin}/mod/page/view.php?id=2004",
+                        "completion": 1,
+                        "completionstate": 1,
+                        "hascompletion": True,
+                        "isautomatic": False,
+                        "isoverallcomplete": True,
+                        "hasdelegatedsection": False,
+                    },
+                    {
+                        "id": 2003,
+                        "instance": 2003,
+                        "module": "resource",
+                        "name": "Unit 3 Reading: Cloud Architecture (PDF)",
+                        "url": f"{origin}/mod/resource/view.php?id=2003",
+                        "completion": 1,
+                        "completionstate": 1,
+                        "hascompletion": True,
+                        "isautomatic": False,
+                        "isoverallcomplete": True,
+                        "hasdelegatedsection": False,
+                    },
+                    {
+                        "id": 2002,
+                        "instance": 2002,
+                        "module": "quiz",
+                        "name": "Vocabulary & Reading Quiz - Unit 3",
+                        "url": f"{origin}/mod/quiz/view.php?id=2002",
+                        "completion": 2,
+                        "completionstate": 1,
+                        "hascompletion": True,
+                        "isautomatic": True,
+                        "isoverallcomplete": True,
+                        "hasdelegatedsection": False,
+                    },
+                    {
+                        "id": 2001,
+                        "instance": 2001,
+                        "module": "assign",
+                        "name": "Bài viết luận: Technical Summary on Cloud Gateways",
+                        "url": f"{origin}/mod/assign/view.php?id=2001",
+                        "completion": 2,
+                        "completionstate": 0,
+                        "hascompletion": True,
+                        "isautomatic": True,
+                        "isoverallcomplete": False,
+                        "hasdelegatedsection": False,
+                    },
                 ],
             },
+        }
+
+    if fn == "core_course_get_updates_since":
+        return {"error": False, "data": {"instances": [], "warnings": []}}
+
+    if fn == "message_popup_get_popup_notifications":
+        return {"error": False, "data": {"notifications": [], "unreadcount": 0}}
+
+    if fn == "message_popup_get_unread_popup_notification_count":
+        return {"error": False, "data": 0}
+
+    if fn == "mod_forum_get_discussion_posts":
+        return {
+            "error": False,
+            "data": handle_ws_call(
+                fn,
+                params,
+                user_id=int(user_id),
+                username="uthelper_demo",
+                site_origin=origin,
+                now=ref_now,
+            ),
         }
 
     return {"error": False, "data": {}}

@@ -109,7 +109,15 @@ def test_moodle_client_demo_login_session_reads_and_mutation_guards(demo_env):
     )
     assert redirected is False
     assert final_url == "https://thnn.ut.edu.vn/mod/quiz/view.php?id=2002"
-    assert "quizattemptsummary" in html_text
+    assert "quizreviewsummary" in html_text
+    assert "card-header" in html_text
+
+    c_quiz_url, c_quiz_html, c_quiz_redir = client.open_session_url(
+        "/mod/quiz/view.php?id=105"
+    )
+    assert c_quiz_redir is False
+    assert c_quiz_url == "https://courses.ut.edu.vn/mod/quiz/view.php?id=105"
+    assert "quizattemptsummary" in c_quiz_html
 
     status, raw_url, ct, raw_bytes = client.open_session_raw(
         "/mod/attendance/view.php?id=106"
@@ -604,3 +612,265 @@ def test_academic_grade_service_empty_string_fallback_vs_explicit_empty_demo_pas
         grade_service.load_academic_data("uthelper_demo", "")
     with pytest.raises(PortalAuthError):
         grade_service.load_credit_progress("uthelper_demo", "")
+
+
+def test_demo_sandbox_serves_dual_origin_ajax_batch_and_realistic_43_45_html_offline(
+    demo_env,
+):
+    from core.course_grade_scraper import (
+        parse_course_grade_report,
+        parse_overview_grade_report,
+    )
+    from core.moodle.capability_gate import WsCapabilityGate
+    from core.moodle.quiz_overview_parser import parse_quiz_overview_html
+    from core.moodle.submission_web_gateway import WebSubmissionGateway
+    from core.moodle.web_course_provider import MoodleWebCourseProvider
+    from core.moodle.web_sync_adapter import MoodleWebSyncAdapter
+
+    settings.MOODLE_WS_TOKEN = ""
+    settings.MOODLE_WS_TOKEN_ORIGIN = ""
+
+    ws_gate = WsCapabilityGate(state_path=None)
+    ws_gate.record_ws_disabled("https://courses.ut.edu.vn", "enablewsdescription")
+    ws_gate.record_ws_disabled("https://thnn.ut.edu.vn", "enablewsdescription")
+
+    courses_client = MoodleClient("https://courses.ut.edu.vn", ws_gate=ws_gate)
+    thnn_client = MoodleClient("https://thnn.ut.edu.vn", ws_gate=ws_gate)
+
+    assert courses_client.login("uthelper_demo", demo_env, force=True) is True
+    assert thnn_client.login_session("uthelper_demo", demo_env, force=True) is True
+    assert settings.MOODLE_WS_TOKEN == ""
+
+    # 1. Dual-origin call_ajax_batch: all 8 read methods + read-only write guard + limit=0
+    batch_calls = [
+        ("core_session_time_remaining", {}),
+        (
+            "core_course_get_enrolled_courses_by_timeline_classification",
+            {"classification": "allincludinghidden", "limit": 0, "offset": 0, "sort": "fullname"},
+        ),
+        (
+            "core_calendar_get_action_events_by_timesort",
+            {"timesortfrom": 0, "timesortto": 0, "limitnum": 50},
+        ),
+        (
+            "core_calendar_get_calendar_monthly_view",
+            {"year": date.today().year, "month": date.today().month, "courseid": 1},
+        ),
+        ("core_courseformat_get_state", {"courseid": 101}),
+        ("core_course_get_updates_since", {"courseid": 101, "since": 1}),
+        ("message_popup_get_popup_notifications", {"useridto": DEMO_USER_ID}),
+        ("mod_forum_get_discussion_posts", {"discussionid": 3101}),
+        ("core_completion_update_activity_completion_status_manually", {"cmid": 101}),
+    ]
+    c_batch = courses_client.call_ajax_batch(batch_calls)
+    assert len(c_batch) == len(batch_calls)
+    assert [entry["index"] for entry in c_batch] == list(range(len(batch_calls)))
+    assert c_batch[0]["error"] is False and c_batch[0]["data"]["userid"] == DEMO_USER_ID
+    assert c_batch[1]["error"] is False and [c["id"] for c in c_batch[1]["data"]["courses"]] == [101, 102, 103]
+    assert c_batch[2]["error"] is False and len(c_batch[2]["data"]["events"]) >= 4
+    assert all("courses.ut.edu.vn" in ev["url"] for ev in c_batch[2]["data"]["events"])
+    assert c_batch[3]["error"] is False and any(
+        ev
+        for w in c_batch[3]["data"]["weeks"]
+        for d in w["days"]
+        for ev in d["events"]
+    )
+    assert c_batch[4]["error"] is False and c_batch[4]["data"]["course"]["id"] == 101
+    assert len(c_batch[4]["data"]["section"]) >= 2
+    assert len(c_batch[4]["data"]["cm"]) >= 6
+    assert c_batch[5]["error"] is False and c_batch[5]["data"]["instances"] == []
+    assert c_batch[6]["error"] is False and isinstance(c_batch[6]["data"]["notifications"], list)
+    assert c_batch[7]["error"] is False and len(c_batch[7]["data"]["posts"]) >= 1
+    assert c_batch[8]["error"] is True and c_batch[8]["errorcode"] == "demo_read_only"
+
+    t_batch = thnn_client.call_ajax_batch(
+        [
+            ("core_session_time_remaining", {}),
+            (
+                "core_course_get_enrolled_courses_by_timeline_classification",
+                {"classification": "allincludinghidden", "limit": 0, "offset": 0},
+            ),
+            (
+                "core_calendar_get_action_events_by_timesort",
+                {"timesortfrom": 0, "timesortto": 0, "limitnum": 50},
+            ),
+            (
+                "core_calendar_get_calendar_monthly_view",
+                {"year": date.today().year, "month": date.today().month, "courseid": 1},
+            ),
+            ("core_courseformat_get_state", {"courseid": 201}),
+        ]
+    )
+    assert t_batch[0]["data"]["userid"] == DEMO_USER_ID
+    assert [c["id"] for c in t_batch[1]["data"]["courses"]] == [201]
+    assert len(t_batch[2]["data"]["events"]) >= 2
+    assert all("thnn.ut.edu.vn" in ev["url"] for ev in t_batch[2]["data"]["events"])
+    assert any(
+        "thnn.ut.edu.vn" in str(ev.get("url") or "")
+        for w in t_batch[3]["data"]["weeks"]
+        for d in w["days"]
+        for ev in d["events"]
+    )
+    assert t_batch[4]["data"]["course"]["id"] == 201
+
+    # 2. MoodleWebSyncAdapter end-to-end offline on BOTH courses (4.3) and thnn (4.5)
+    courses_sync = MoodleWebSyncAdapter(
+        courses_client,
+        site_identity="courses",
+        is_moodle_45=False,
+        quiz_overview_parser=parse_quiz_overview_html,
+    ).fetch_site_activities(force_full_tier2=True)
+    assert courses_sync.ok is True
+    assert courses_sync.userid == DEMO_USER_ID
+    assert len(courses_sync.courses) == 3
+    by_url_c = {a["url"]: a for a in courses_sync.activities}
+    assert by_url_c["https://courses.ut.edu.vn/mod/assign/view.php?id=104"]["submission_status"] == "submitted"
+    assert by_url_c["https://courses.ut.edu.vn/mod/assign/view.php?id=101"]["submission_status"] == "not_submitted"
+    assert by_url_c["https://courses.ut.edu.vn/mod/quiz/view.php?id=105"]["submission_status"] == "graded"
+
+    thnn_sync = MoodleWebSyncAdapter(
+        thnn_client,
+        site_identity="thnn",
+        is_moodle_45=True,
+        quiz_overview_parser=parse_quiz_overview_html,
+    ).fetch_site_activities(force_full_tier2=True)
+    assert thnn_sync.ok is True
+    assert thnn_sync.userid == DEMO_USER_ID
+    assert len(thnn_sync.courses) == 1
+    by_url_t = {a["url"]: a for a in thnn_sync.activities}
+    assert by_url_t["https://thnn.ut.edu.vn/mod/assign/view.php?id=2001"]["submission_status"] == "not_submitted"
+    assert by_url_t["https://thnn.ut.edu.vn/mod/quiz/view.php?id=2002"]["submission_status"] == "graded"
+
+    # 3. MoodleWebCourseProvider end-to-end offline on BOTH origins (course/view.php enrichment + resource + grades)
+    web_courses = MoodleWebCourseProvider(courses_client, source="courses")
+    assert [c.id for c in web_courses.fetch_courses()] == [101, 102, 103]
+    c_sections = web_courses.fetch_course_sections(101)
+    assert len(c_sections) >= 2
+    assert any(sec.summary_html for sec in c_sections)
+    c_mods = [m for sec in c_sections for m in sec.modules]
+    label_mod = next(m for m in c_mods if m.cmid == 112)
+    assert "A.202" in label_mod.inline_html
+    pdf_mod = next(m for m in c_mods if m.cmid == 114)
+    pdf_atts = web_courses.resolve_module_attachments(pdf_mod)
+    assert len(pdf_atts) == 1
+    assert "/pluginfile.php/" in pdf_atts[0].file_url
+    pdf_bytes = courses_client.download_session_file(pdf_atts[0].file_url)
+    assert pdf_bytes is not None and pdf_bytes.startswith(b"%PDF-")
+    zip_mod = next(m for m in c_mods if m.cmid == 115)
+    zip_atts = web_courses.resolve_module_attachments(zip_mod)
+    assert len(zip_atts) == 1 and zip_atts[0].is_archive
+
+    web_thnn = MoodleWebCourseProvider(thnn_client, source="thnn")
+    assert [c.id for c in web_thnn.fetch_courses()] == [201]
+    t_sections = web_thnn.fetch_course_sections(201)
+    assert len(t_sections) >= 2
+    assert any(sec.summary_html for sec in t_sections)
+
+    # 4. Realistic Grade reports: user-grade detects is_course_total=True + overview-grade parses both origins
+    c_grade_html = courses_client.fetch_grade_report_html(101)
+    assert c_grade_html is not None
+    c_grade_report = parse_course_grade_report(c_grade_html, 101)
+    assert any(r.is_course_total and r.grade_value == pytest.approx(8.6) for r in c_grade_report.rows)
+
+    _, c_overview_html, c_ov_redir = courses_client.open_session_url("/grade/report/overview/index.php")
+    assert c_ov_redir is False
+    c_overview = parse_overview_grade_report(c_overview_html)
+    assert [row.course_id for row in c_overview] == [101, 102, 103]
+
+    _, t_overview_html, t_ov_redir = thnn_client.open_session_url("/grade/report/overview/index.php")
+    assert t_ov_redir is False
+    t_overview = parse_overview_grade_report(t_overview_html)
+    assert [row.course_id for row in t_overview] == [201]
+    assert t_overview[0].grade_value == pytest.approx(8.3)
+
+    # 5. Quiz dual-version HTML: Moodle 4.3 POST-form table (courses 105) vs Moodle 4.5 newest-first cards (thnn 2002)
+    c_q_url, c_q_html, _ = courses_client.open_session_url("/mod/quiz/view.php?id=105")
+    assert "<form" in c_q_html and "review.php" in c_q_html and "Làm lại" in c_q_html
+    c_q_parsed = parse_quiz_overview_html(c_q_html, c_q_url)
+    assert len(c_q_parsed.attempts) == 1
+    assert c_q_parsed.attempts[0].attempt_id == 701
+    assert c_q_parsed.attempts[0].state == "finished"
+    assert c_q_parsed.attempts[0].grade_value == pytest.approx(7.5)
+    assert c_q_parsed.attempts[0].review_permitted is True
+
+    t_q_url, t_q_html, _ = thnn_client.open_session_url("/mod/quiz/view.php?id=2002")
+    assert t_q_html.index("Attempt 2") < t_q_html.index("Attempt 1")
+    t_q_parsed = parse_quiz_overview_html(t_q_html, t_q_url)
+    assert [a.attempt_number for a in t_q_parsed.attempts] == [1, 2]
+    assert [a.attempt_id for a in t_q_parsed.attempts] == [2701, 2702]
+    assert t_q_parsed.attempts[-1].grade_value == pytest.approx(8.0)
+
+    # 6. WebSubmissionGateway + SubmissionWorkflow (web path): NO td.submissionstatusnew on unsubmitted; writes fail closed
+    c_gateway = WebSubmissionGateway(courses_client)
+    t_gateway = WebSubmissionGateway(thnn_client)
+
+    _, unsub_html, _ = courses_client.open_session_url("/mod/assign/view.php?id=101")
+    assert "submissionstatusnew" not in unsub_html
+    snap_101 = c_gateway.load_snapshot(101)
+    assert snap_101.raw_status == "new"
+    assert snap_101.can_edit is True
+
+    snap_104 = c_gateway.load_snapshot(104)
+    assert snap_104.raw_status == "submitted"
+    assert snap_104.submission_id == 9504
+    assert len(snap_104.remote_files) == 1
+    assert snap_104.remote_files[0].name == "Bao_cao_nhom_01.pdf"
+    sub_bytes = courses_client.download_session_file(snap_104.remote_files[0].url)
+    assert sub_bytes is not None and sub_bytes.startswith(b"%PDF-")
+
+    _, thnn_unsub_html, _ = thnn_client.open_session_url("/mod/assign/view.php?id=2001")
+    assert "submissionstatusnew" not in thnn_unsub_html
+    snap_2001 = t_gateway.load_snapshot(2001)
+    assert snap_2001.raw_status == "new"
+    assert snap_2001.can_edit is True
+
+    # Client-level web-session mutation primitives fail closed in Demo Mode
+    mp_body = courses_client.post_session_multipart(
+        "https://courses.ut.edu.vn/repository/repository_ajax.php?action=upload",
+        fields=[("sesskey", "demoSessKey2026")],
+        file_field="repo_upload_file",
+        filename="test.pdf",
+        raw_bytes=b"%PDF-1.4",
+    )
+    assert mp_body.get("errorcode") == "demo_read_only"
+    form_outcome = courses_client.post_session_form_no_redirect(
+        "https://courses.ut.edu.vn/mod/assign/view.php",
+        [("id", "101"), ("action", "savesubmission")],
+    )
+    assert form_outcome.ok is False and form_outcome.status == 403
+    assert form_outcome.error_code == "demo_read_only"
+
+    # SubmissionWorkflow auto-resolves WebSubmissionGateway when ws_gate is disabled,
+    # loads snapshot offline, and blocks writes with DEMO_READ_ONLY
+    web_workflow = SubmissionWorkflow(courses_client)
+    assert isinstance(web_workflow._gateway, WebSubmissionGateway)
+    wf_snap = web_workflow.load_snapshot(
+        SubmissionTarget("https://courses.ut.edu.vn/mod/assign/view.php?id=104", 103)
+    )
+    assert wf_snap.ok is True and wf_snap.snapshot is not None
+    assert wf_snap.snapshot.raw_status == "submitted"
+    wf_mut = web_workflow.mutate_files(
+        SubmissionTarget("https://courses.ut.edu.vn/mod/assign/view.php?id=101", 101),
+        FileMutationIntent(
+            operation=MutationOperation.ADD,
+            selected_files=(SelectedFile("bai_lam.pdf", 8, source_path=""),),
+        ),
+        selected_files=(SelectedSubmissionFile("bai_lam.pdf", b"%PDF-1.4"),),
+    )
+    assert wf_mut.ok is False and wf_mut.issue is not None
+    assert wf_mut.issue.code is SubmissionErrorCode.DEMO_READ_ONLY
+
+    # THNN SubmissionWorkflow also auto-resolves WebSubmissionGateway and fails closed on writes
+    thnn_workflow = SubmissionWorkflow(thnn_client)
+    assert isinstance(thnn_workflow._gateway, WebSubmissionGateway)
+    thnn_wf_snap = thnn_workflow.load_snapshot(
+        SubmissionTarget("https://thnn.ut.edu.vn/mod/assign/view.php?id=2001", 201)
+    )
+    assert thnn_wf_snap.ok is True and thnn_wf_snap.snapshot is not None
+    assert thnn_wf_snap.snapshot.raw_status == "new"
+    thnn_wf_fin = thnn_workflow.finalize_submission(
+        SubmissionTarget("https://thnn.ut.edu.vn/mod/assign/view.php?id=2001", 201),
+        FinalizeSubmissionIntent(accept_statement=True),
+    )
+    assert thnn_wf_fin.ok is False and thnn_wf_fin.issue is not None
+    assert thnn_wf_fin.issue.code is SubmissionErrorCode.DEMO_READ_ONLY

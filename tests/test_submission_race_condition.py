@@ -646,7 +646,7 @@ def test_assignment_always_mounts_status_control_before_snapshot(details):
         (
             lambda: None,
             456,
-            "Không thể kết nối Moodle trong ứng dụng. Hãy mở trong ứng dụng hoặc dùng nút mở bằng trình duyệt ngoài.",
+            "Không thể kết nối Moodle trong ứng dụng. Hãy mở trong ứng dụng hoặc dùng nút ở góc trên để mở bằng trình duyệt ngoài.",
         ),
     ],
 )
