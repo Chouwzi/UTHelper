@@ -17,9 +17,9 @@ class PersistedSiteSession:
     """Immutable snapshot of one Moodle origin's web cookie session."""
 
     cookie_name: str = "MoodleSession"
-    cookie_value: str = ""
-    moodle_id_cookie: str = ""
-    sesskey: str = ""
+    cookie_value: str = field(default="", repr=False)
+    moodle_id_cookie: str = field(default="", repr=False)
+    sesskey: str = field(default="", repr=False)
     user_id: int | None = None
     saved_at: float = 0.0
     secure: bool = True

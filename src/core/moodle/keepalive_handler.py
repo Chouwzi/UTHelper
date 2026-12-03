@@ -129,13 +129,13 @@ class _KeepAliveResponseWrapper:
         # 1. Connection & live socket must still exist.
         if conn is None or getattr(conn, "sock", None) is None:
             return False
-        # 2. Error statuses (>= 400) close unconditionally to prevent unread error poisoning.
+        # 2. Only 2xx/3xx statuses may reuse sockets (reject 1xx upgrades and >= 400 errors).
         r = self._resp
         try:
             status_code = int(getattr(r, "status", 500) or 500)
         except (TypeError, ValueError):
             return False
-        if status_code >= 400:
+        if not (200 <= status_code < 400):
             return False
         # 3. Server must keep HTTP/1.1 connection open.
         if bool(getattr(r, "will_close", True)) or getattr(r, "version", 0) != 11:
@@ -242,7 +242,7 @@ class KeepAliveHTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(
         self,
         *,
-        debuglevel: int | None = None,
+        debuglevel: int = 0,
         context: Any = None,
         check_hostname: bool | None = None,
         max_per_host: int = 4,
@@ -257,6 +257,14 @@ class KeepAliveHTTPSHandler(urllib.request.HTTPSHandler):
             context=context,
             check_hostname=check_hostname,
         )
+        # Python 3.11 leaves HTTPSHandler._context=None when context=None; populate explicitly
+        # via http.client._create_https_context(11) so ALPN ['http/1.1'] + PHA are always set.
+        if self._context is None:
+            self._context = http.client._create_https_context(
+                http.client.HTTPSConnection._http_vsn
+            )
+            if check_hostname is not None:
+                self._context.check_hostname = check_hostname
         self._pools: dict[tuple[str, int], queue.LifoQueue[tuple[float, Any]]] = {}
         self._lock = threading.Lock()
         self._pool_epoch: int = 0
@@ -328,10 +336,12 @@ class KeepAliveHTTPSHandler(urllib.request.HTTPSHandler):
         pool_key: tuple[str, int],
         host_header: str,
         timeout: Any,
+        *,
+        force_fresh: bool = False,
     ) -> tuple[Any, bool, int]:
         with self._lock:
             epoch = self._pool_epoch
-            q = self._pools.get(pool_key)
+            q = None if force_fresh else self._pools.get(pool_key)
         now = float(self._clock())
         sock_timeout = _effective_socket_timeout(timeout)
 
@@ -441,8 +451,14 @@ class KeepAliveHTTPSHandler(urllib.request.HTTPSHandler):
         encode_chunked = req.has_header("Transfer-encoding")
         method = req.get_method()
 
+        req_timeout = getattr(req, "timeout", socket._GLOBAL_DEFAULT_TIMEOUT)
         for attempt in range(2):
-            conn, was_warm, epoch = self._borrow_conn(pool_key, host, req.timeout)
+            conn, was_warm, epoch = self._borrow_conn(
+                pool_key,
+                host,
+                req_timeout,
+                force_fresh=(attempt > 0),
+            )
             if hasattr(conn, "set_debuglevel"):
                 conn.set_debuglevel(self._debuglevel)
 

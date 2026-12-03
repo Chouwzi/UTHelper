@@ -789,6 +789,11 @@ class MoodleClient:
         norm_origin = _url_origin(origin)
         if not norm_origin or self._is_demo_mode():
             return None
+        if moodle_site_from_origin(norm_origin) is None:
+            return None
+        configured_origin = self.moodle_site_origin
+        if configured_origin and norm_origin != configured_origin:
+            return None
 
         meta = self._get_open_session_meta_local()
         if getattr(meta, "_in_maint_probe", False):
@@ -903,7 +908,10 @@ class MoodleClient:
         if status != 403 or self._is_maintenance_root_path(url):
             return self._record_maintenance(notice)
         origin = _url_origin(url) or self.moodle_site_origin
-        if not origin:
+        if not origin or moodle_site_from_origin(origin) is None:
+            return None
+        configured_origin = self.moodle_site_origin
+        if configured_origin and origin != configured_origin:
             return None
         confirmed = self._confirm_site_wide_maintenance(origin)
         if confirmed is not None:

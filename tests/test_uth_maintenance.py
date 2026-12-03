@@ -1210,4 +1210,21 @@ def test_maintenance_passive_jsd_detected_but_subpath_403_verified_against_login
     assert sf_results == [None, None]
     assert len(probe_urls) == 1
 
+    # 8. Foreign-origin or cross-site subpath 403 MUST NOT fire a /login/index.php probe off-site.
+    probe_urls.clear()
+    client_foreign = MoodleClient(base_url="https://courses.ut.edu.vn")
+    for bad_url in (
+        "https://evil.example.com/webservice/rest/server.php",
+        "https://thnn.ut.edu.vn/webservice/rest/server.php",
+    ):
+        foreign_err = _make_http_error(
+            bad_url, 403, html_with_passive_jsd, gzip_compress=True
+        )
+        try:
+            assert client_foreign._inspect_http_error_for_maintenance(foreign_err, bad_url) is None
+        finally:
+            foreign_err.close()
+    assert probe_urls == []
+    assert client_foreign.last_maintenance_notice is None
+
 

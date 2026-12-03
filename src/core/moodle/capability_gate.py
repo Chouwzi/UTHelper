@@ -37,14 +37,28 @@ _STATE_SCHEMA_VERSION = 1
 
 
 def normalize_origin(origin: str) -> str:
-    """Normalize a URL or origin into ``scheme://netloc`` lowercase, or ``''`` if invalid."""
+    """Normalize a URL or origin into ``scheme://host[:port]`` lowercase, or ``''`` if invalid."""
     raw = str(origin or "").strip()
-    if not raw:
+    if not raw or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         return ""
-    parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
         return ""
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return ""
+    host_display = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    if port is not None and port != default_port:
+        return f"{scheme}://{host_display}:{port}"
+    return f"{scheme}://{host_display}"
 
 
 class SystemClock:
@@ -141,10 +155,16 @@ class WsCapabilityGate:
             raw_state = str(item.get("state") or "").upper()
             if raw_state not in {"CLOSED", "OPEN_DISABLED"}:
                 continue
+            raw_updated = item.get("updated_at")
+            raw_retry = item.get("retry_after_epoch")
+            if isinstance(raw_updated, bool) or isinstance(raw_retry, bool):
+                continue
             try:
-                updated_at = float(item.get("updated_at") or 0.0)
-                retry_after = float(item.get("retry_after_epoch") or 0.0)
+                updated_at = float(raw_updated or 0.0)
+                retry_after = float(raw_retry or 0.0)
             except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(updated_at) and math.isfinite(retry_after)):
                 continue
             loaded[norm] = _OriginEntry(
                 state="CLOSED" if raw_state == "CLOSED" else "OPEN_DISABLED",
@@ -170,7 +190,9 @@ class WsCapabilityGate:
                 for origin, entry in sorted(self._entries.items())
             },
         }
-        serialized = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+        serialized = json.dumps(
+            payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False
+        )
         tmp_path = self._state_path.with_name(
             f".{self._state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )

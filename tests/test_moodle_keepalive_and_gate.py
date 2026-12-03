@@ -256,6 +256,13 @@ def test_ports_protocols_and_dtos_are_pure_stdlib(tmp_path: Path) -> None:
     pub = PublicSiteConfig(origin="https://courses.ut.edu.vn", enable_web_services=False)
 
     assert session.cookie_name == "MoodleSession"
+    session_repr = repr(session)
+    assert "sess123" not in session_repr
+    assert "mid456" not in session_repr
+    assert "sk789" not in session_repr
+    import core.moodle as moodle_pkg
+
+    assert "PersistedSiteSession" in moodle_pkg.__all__
     assert outcome.redirected is True
     assert progress.sent_bytes == 65536
     assert pub.enable_web_services is False
@@ -594,6 +601,7 @@ def test_keepalive_handler_preserves_stdlib_ssl_context_headers_and_64k_blocksiz
         return conn
 
     handler = KeepAliveHTTPSHandler(connection_factory=factory)
+    assert handler._debuglevel == 0
     assert isinstance(handler._context, ssl.SSLContext)
     assert handler._context.verify_mode == ssl.CERT_REQUIRED
     assert handler._context.check_hostname is True
@@ -699,3 +707,87 @@ def test_ws_capability_gate_trips_and_probes_tool_mobile_get_public_config(tmp_p
     )
     assert pub_enabled is not None and pub_enabled.enable_web_services is True
     assert reloaded.is_ws_available("https://courses.ut.edu.vn") is True
+
+
+def test_warm_retry_forces_fresh_cold_socket_even_with_two_dead_pooled_sockets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _IdleSelector.calls = 0
+    _IdleSelector.return_events = []
+    monkeypatch.setattr(selectors, "DefaultSelector", _IdleSelector)
+
+    created: list[_FakeHTTPSConnection] = []
+
+    def factory(host: str, *, timeout: float, context: Any, blocksize: int) -> _FakeHTTPSConnection:
+        conn = _FakeHTTPSConnection(
+            host,
+            timeout=timeout,
+            context=context,
+            blocksize=blocksize,
+            responses=[_FakeHTTPResponse(b"fresh-cold-ok")],
+        )
+        created.append(conn)
+        return conn
+
+    handler = KeepAliveHTTPSHandler(connection_factory=factory)
+    pool_key = ("courses.ut.edu.vn", 443)
+    dead_warm_1 = _FakeHTTPSConnection(
+        "courses.ut.edu.vn",
+        response_errors=[http.client.RemoteDisconnected("stale #1")],
+    )
+    dead_warm_2 = _FakeHTTPSConnection(
+        "courses.ut.edu.vn",
+        response_errors=[http.client.RemoteDisconnected("stale #2")],
+    )
+    # Seed 2 dead warm sockets in the pool (simulating mass expiry after sleep/wake or Wi-Fi roam).
+    handler._return_conn(pool_key, dead_warm_2, handler.pool_epoch)
+    handler._return_conn(pool_key, dead_warm_1, handler.pool_epoch)
+
+    opener = urllib.request.build_opener(handler)
+    with opener.open(urllib.request.Request("https://courses.ut.edu.vn/my/"), timeout=10.0) as resp:
+        assert resp.read() == b"fresh-cold-ok"
+
+    # Attempt 0 hit dead_warm_1; Attempt 1 MUST dial fresh cold socket (NOT dead_warm_2).
+    assert dead_warm_1.closed is True
+    assert len(dead_warm_2.requests) == 0
+    assert len(created) == 1
+    handler.close()
+
+
+def test_can_reuse_rejects_1xx_status_and_capability_gate_rejects_userinfo_and_nan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _IdleSelector.calls = 0
+    _IdleSelector.return_events = []
+    monkeypatch.setattr(selectors, "DefaultSelector", _IdleSelector)
+
+    # 1. Keep-Alive rejects 1xx statuses (e.g. 101 Switching Protocols).
+    conn_101 = _FakeHTTPSConnection(
+        "courses.ut.edu.vn",
+        responses=[_FakeHTTPResponse(b"", status=101, reason="Switching Protocols")],
+    )
+    handler = KeepAliveHTTPSHandler(connection_factory=lambda *a, **kw: conn_101)
+    resp_101 = handler.https_open(urllib.request.Request("https://courses.ut.edu.vn/ws"))
+    resp_101.read()
+    resp_101.close()
+    assert conn_101.closed is True
+    assert sum(q.qsize() for q in handler._pools.values()) == 0
+    handler.close()
+
+    # 2. normalize_origin rejects userinfo, invalid ports, and control chars; strips default ports.
+    assert normalize_origin("https://user:secret@courses.ut.edu.vn/login") == ""
+    assert normalize_origin("https://courses.ut.edu.vn:99999/") == ""
+    assert normalize_origin("https://courses.ut.edu.vn:bad/") == ""
+    assert normalize_origin("https://COURSES.UT.EDU.VN:443/my/") == "https://courses.ut.edu.vn"
+    assert normalize_origin("https://courses.ut.edu.vn:8443/my/") == "https://courses.ut.edu.vn:8443"
+
+    # 3. Corrupt ws_capabilities.json with Infinity/NaN retry_after_epoch must be ignored (not brick WS forever).
+    corrupt_state = tmp_path / "ws_capabilities.json"
+    corrupt_state.write_text(
+        '{"version":1,"entries":{"https://courses.ut.edu.vn":'
+        '{"state":"OPEN_DISABLED","reason":"x","updated_at":1.0,"retry_after_epoch":Infinity}}}',
+        encoding="utf-8",
+    )
+    gate = WsCapabilityGate(state_path=corrupt_state, clock=_FakeClock())
+    assert gate.is_ws_available("https://courses.ut.edu.vn") is True
+
