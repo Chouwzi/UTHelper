@@ -4,11 +4,13 @@ import logging
 from pathlib import Path
 from typing import Callable, Optional, Dict, Any, List, Iterable
 from core import ws_functions
+from core.moodle.ports import WsCapabilityPort
 
 logger = logging.getLogger(__name__)
 
+
 class MoodleService:
-    """Lớp dịch vụ đóng gói các hành động gọi Web Service Moodle và cơ chế lưu cache."""
+    """Lớp dịch vụ đóng gói các hành động gọi Web Service / Web AJAX Moodle và cơ chế lưu cache."""
 
     def __init__(
         self,
@@ -17,9 +19,11 @@ class MoodleService:
         grade_report_error_getter: Optional[Callable[[], str]] = None,
         *,
         client: Any = None,
+        ws_gate: Optional[WsCapabilityPort] = None,
     ):
         self.call_ws_api = call_ws_api
         self._client = client if client is not None else getattr(call_ws_api, "__self__", None)
+        self._ws_gate = ws_gate
         self._grade_report_fetcher = grade_report_fetcher
         self._grade_report_error_getter = grade_report_error_getter
 
@@ -28,6 +32,33 @@ class MoodleService:
         if self._client is None:
             return None
         return getattr(self._client, "moodle_site_origin", None)
+
+    @property
+    def ws_gate(self) -> Optional[WsCapabilityPort]:
+        if self._ws_gate is not None:
+            return self._ws_gate
+        if self._client is not None:
+            return getattr(self._client, "ws_gate", None)
+        return None
+
+    def is_ws_available(self) -> bool:
+        """Return False when bound client's origin has WS disabled in ``WsCapabilityGate``."""
+        origin = self.moodle_site_origin
+        if not isinstance(origin, str) or not origin:
+            return True
+        gate = self.ws_gate
+        if gate is not None and callable(getattr(gate, "is_ws_available", None)):
+            return bool(gate.is_ws_available(origin))
+        return True
+
+    def _call_ajax_data(self, function: str, **params: Any) -> Any:
+        ajax_fn = getattr(self._client, "call_ajax_api", None)
+        if not callable(ajax_fn):
+            return None
+        resp = ajax_fn(function, **params)
+        if not isinstance(resp, dict) or resp.get("error"):
+            return None
+        return resp.get("data")
 
     @property
     def last_grade_report_error(self) -> str:
@@ -47,10 +78,29 @@ class MoodleService:
 
     def get_site_info(self) -> Optional[Dict[str, Any]]:
         """Lấy thông tin chung của tài khoản và cấu hình hệ thống e-learning."""
+        if not self.is_ws_available():
+            uid = self.get_current_user_id()
+            return {"userid": uid} if uid is not None else None
         return ws_functions.get_site_info(self.call_ws_api)
 
     def get_current_user_id(self) -> Optional[int]:
-        """Lấy Moodle user id hiện tại từ site info."""
+        """Lấy Moodle user id hiện tại từ site info (hoặc AJAX session khi WS tắt)."""
+        if not self.is_ws_available():
+            cached_uid = getattr(self._client, "userid", None)
+            if (
+                isinstance(cached_uid, int)
+                and not isinstance(cached_uid, bool)
+                and cached_uid > 1
+            ):
+                return cached_uid
+            data = self._call_ajax_data("core_session_time_remaining")
+            if isinstance(data, dict):
+                try:
+                    uid = int(data.get("userid"))
+                    return uid if uid > 1 else None
+                except (TypeError, ValueError):
+                    return None
+            return None
         info = self.get_site_info()
         if not info:
             return None
@@ -61,6 +111,15 @@ class MoodleService:
 
     def get_calendar_action_events(self, time_start: int = 0) -> Optional[List[Dict[str, Any]]]:
         """Lấy danh sách các sự kiện lịch cần xử lý (action events) kể từ mốc thời gian quy định."""
+        if not self.is_ws_available():
+            data = self._call_ajax_data(
+                "core_calendar_get_action_events_by_timesort",
+                timesortfrom=int(time_start or 0),
+                limitnum=50,
+            )
+            if isinstance(data, dict) and isinstance(data.get("events"), list):
+                return data["events"]
+            return None
         return ws_functions.get_calendar_action_events(self.call_ws_api, time_start)
 
     def get_action_events_by_timesort(
@@ -78,6 +137,11 @@ class MoodleService:
         }
         if after_event_id > 0:
             params["aftereventid"] = after_event_id
+        if not self.is_ws_available():
+            data = self._call_ajax_data(
+                "core_calendar_get_action_events_by_timesort", **params
+            )
+            return data if isinstance(data, dict) else None
         return self.call_ws_api(
             "core_calendar_get_action_events_by_timesort",
             **params,
@@ -85,10 +149,23 @@ class MoodleService:
 
     def get_enrolled_courses(self, classification: str = "all") -> Optional[List[Dict[str, Any]]]:
         """Lấy danh sách các môn học mà sinh viên đang đăng ký học."""
+        if not self.is_ws_available():
+            data = self._call_ajax_data(
+                "core_course_get_enrolled_courses_by_timeline_classification",
+                classification=classification,
+                limit=0,
+                offset=0,
+                sort="fullname",
+            )
+            if isinstance(data, dict) and isinstance(data.get("courses"), list):
+                return data["courses"]
+            return None
         return ws_functions.get_enrolled_courses(self.call_ws_api, classification)
 
     def get_user_courses(self, userid: int) -> Optional[List[Dict[str, Any]]]:
         """Lấy danh sách môn học của một user cụ thể."""
+        if not self.is_ws_available():
+            return self.get_enrolled_courses("allincludinghidden")
         return self.call_ws_api("core_enrol_get_users_courses", userid=userid)
 
     def get_assignments(self, course_ids: List[int]) -> Optional[Dict[str, Any]]:
@@ -200,7 +277,11 @@ class MoodleService:
 
     def download_file(self, url: str) -> Optional[bytes]:
         """Download an authenticated Moodle file payload via the bound client."""
-        if self._client is None or not hasattr(self._client, "download_file"):
+        if self._client is None:
+            return None
+        if not self.is_ws_available() and hasattr(self._client, "download_session_file"):
+            return self._client.download_session_file(url)
+        if not hasattr(self._client, "download_file"):
             return None
         return self._client.download_file(url)
 
@@ -355,10 +436,26 @@ class MoodleService:
 
     def get_unread_notification_count(self, userid: int) -> int:
         """Lấy số lượng thông báo Moodle chưa đọc của sinh viên."""
+        if not self.is_ws_available():
+            data = self._call_ajax_data(
+                "message_popup_get_unread_popup_notification_count",
+                useridto=userid,
+            )
+            return int(data) if isinstance(data, int) and not isinstance(data, bool) else 0
         return ws_functions.get_unread_notification_count(self.call_ws_api, userid)
 
     def get_course_updates_since(self, courseid: int, since: int) -> Optional[List[Dict[str, Any]]]:
         """Lấy danh sách các hoạt động thay đổi trong môn học kể từ một mốc thời gian (phục vụ Smart polling)."""
+        if not self.is_ws_available():
+            data = self._call_ajax_data(
+                "core_course_get_updates_since",
+                courseid=courseid,
+                since=since,
+                filter=["configuration", "completion", "gradeitems"],
+            )
+            if isinstance(data, dict) and isinstance(data.get("instances"), list):
+                return data["instances"]
+            return None
         return ws_functions.get_course_updates_since(self.call_ws_api, courseid, since)
 
     def get_course_contents(self, courseid: int) -> Optional[List[Dict[str, Any]]]:
@@ -371,6 +468,17 @@ class MoodleService:
 
     def set_activity_completion_manually(self, cmid: int, completed: bool) -> bool:
         """Cập nhật trạng thái hoàn thành thủ công của module."""
+        if not self.is_ws_available():
+            data = self._call_ajax_data(
+                "core_completion_update_activity_completion_status_manually",
+                cmid=int(cmid),
+                completed=1 if completed else 0,
+            )
+            return (
+                isinstance(data, dict)
+                and not data.get("warnings")
+                and data.get("status") is True
+            )
         return ws_functions.update_activity_completion_manually(
             self.call_ws_api, cmid, completed
         )
@@ -397,6 +505,14 @@ class MoodleService:
 
     def get_discussion_posts(self, discussion_id: int) -> List[Dict[str, Any]]:
         """Lấy bài viết trong chủ đề thảo luận."""
+        if not self.is_ws_available():
+            data = self._call_ajax_data(
+                "mod_forum_get_discussion_posts",
+                discussionid=int(discussion_id),
+            )
+            if isinstance(data, dict) and isinstance(data.get("posts"), list):
+                return [p for p in data["posts"] if isinstance(p, dict)]
+            return []
         return ws_functions.get_discussion_posts(self.call_ws_api, discussion_id)
 
     def get_choice_options(self, choice_id: int) -> List[Dict[str, Any]]:

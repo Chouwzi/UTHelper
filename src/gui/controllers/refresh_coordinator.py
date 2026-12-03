@@ -61,10 +61,13 @@ def _extract_item_cmid(item: dict[str, Any]) -> int | None:
     return None
 
 
+_UNVERIFIED_ACTION_EVENT_SOURCES: frozenset[str] = frozenset({"ws_api", "ajax_api"})
+
+
 def status_hydration_candidates(
     items: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Return only Courses cards whose student status still requires Moodle WS verification."""
+    """Return only Courses cards whose student status still requires Moodle verification."""
     candidates = []
     for item in items:
         if not item.get("url"):
@@ -92,15 +95,22 @@ def status_hydration_candidates(
             and (
                 raw_norm == "new"
                 or (
-                    item.get("source") == "ws_api"
+                    item.get("source") in _UNVERIFIED_ACTION_EVENT_SOURCES
                     and status == "not_submitted"
                     and not has_verified_status_data
                 )
             )
         )
+        is_unverified_quiz = (
+            activity_type == "quiz"
+            and status == "not_submitted"
+            and not (
+                item.get("source") == "web_quiz_api" and has_verified_status_data
+            )
+        )
         if (
             status == "unknown"
-            or (activity_type == "quiz" and status == "not_submitted")
+            or is_unverified_quiz
             or is_unverified_action_assign
         ):
             candidates.append(item)

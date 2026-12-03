@@ -2,6 +2,7 @@ import html as _html
 import re
 import urllib.parse as _urlparse
 from datetime import datetime
+from typing import Any
 from core.time_utils import parse_datetime
 from core.activity_status import normalize_submission_status
 from core.activity_time_policy import is_late_submission_active
@@ -614,9 +615,10 @@ def _parse_trusted_moodle_pluginfile_url(
 ) -> tuple[str, str] | None:
     """Validate an untrusted ``<img src>`` strictly against the trusted HTTPS Moodle origin.
 
-    Returns ``(normalized_ws_path, original_path)`` only when ``raw_url`` uses
+    Returns ``(normalized_session_path, original_path)`` only when ``raw_url`` uses
     ``https``, has no userinfo or control characters, matches ``trusted_origin``
-    exactly, and targets Moodle's ``/pluginfile.php`` endpoint.
+    exactly, and targets Moodle's ``/pluginfile.php`` endpoint. Never rewrites to
+    ``/webservice/pluginfile.php``.
     """
     if not raw_url or not trusted_origin:
         return None
@@ -646,16 +648,32 @@ def _parse_trusted_moodle_pluginfile_url(
     ):
         return None
 
-    ws_path = path
-    if not ws_path.startswith("/webservice/"):
-        ws_path = ws_path.replace("/pluginfile.php", "/webservice/pluginfile.php", 1)
-    return ws_path, path
+    session_path = path
+    if session_path == "/webservice/pluginfile.php":
+        session_path = "/pluginfile.php"
+    elif session_path.startswith("/webservice/pluginfile.php/"):
+        session_path = "/pluginfile.php/" + session_path[len("/webservice/pluginfile.php/") :]
+    return session_path, session_path
 
 
-def pre_cache_description_images(html_content: str) -> str:
+def _looks_like_html_payload(raw_bytes: bytes) -> bool:
+    head = raw_bytes.lstrip()[:64].lower()
+    return head.startswith((b"<!doctype html", b"<html", b"<head", b"<body"))
+
+
+def pre_cache_description_images(
+    html_content: str,
+    *,
+    client: Any = None,
+    clients_by_origin: dict[str, Any] | None = None,
+) -> str:
     """
     Tải xuống và cache toàn bộ ảnh từ description_html vào ổ đĩa local,
     thay thế URL mạng bằng đường dẫn tương đối để Flet hiển thị.
+
+    Hỗ trợ đồng thời cả ``courses.ut.edu.vn`` và ``thnn.ut.edu.vn`` qua phiên
+    ``/pluginfile.php`` (tuyệt đối không viết lại sang ``/webservice/pluginfile.php``
+    và không chèn ``?token=``).
     """
     if not html_content:
         return html_content
@@ -671,49 +689,45 @@ def pre_cache_description_images(html_content: str) -> str:
         return html_content
 
     from core.client import _SameMoodleOriginRedirectHandler, _is_same_moodle_origin_url
-    from core.moodle_sites import moodle_site_from_origin
+    from core.moodle_sites import moodle_site_from_origin, moodle_site_from_url
 
     cache_dir = _USER_DATA_DIR / "cache" / "images"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    token = settings.MOODLE_WS_TOKEN
-    base_url = settings.MOODLE_BASE_URL or "https://courses.ut.edu.vn"
-    trusted_site = moodle_site_from_origin(base_url)
-    if trusted_site is None:
-        return html_content
-    trusted_origin = trusted_site.origin
-    raw_token_owner = getattr(settings, "MOODLE_WS_TOKEN_USERNAME", "")
-    token_owner = raw_token_owner.strip() if isinstance(raw_token_owner, str) else ""
-    active_user = str(getattr(settings, "UTH_USERNAME", "") or "").strip()
-    token_matches_owner = not token_owner or (
-        bool(active_user) and token_owner.casefold() == active_user.casefold()
-    )
-    token_matches_origin = bool(
-        token
-        and token_matches_owner
-        and (
-            not getattr(settings, "MOODLE_WS_TOKEN_ORIGIN", "")
-            or settings.MOODLE_WS_TOKEN_ORIGIN == trusted_origin
-        )
-    )
+    resolved_clients: dict[str, Any] = {}
+    if isinstance(clients_by_origin, dict):
+        for orig_key, cli in clients_by_origin.items():
+            if cli is None:
+                continue
+            site_obj = moodle_site_from_origin(str(orig_key or ""))
+            if site_obj is not None:
+                resolved_clients[site_obj.origin] = cli
+    if client is not None:
+        cli_origin = str(getattr(client, "moodle_site_origin", "") or "")
+        site_obj = moodle_site_from_origin(cli_origin)
+        if site_obj is not None and site_obj.origin not in resolved_clients:
+            resolved_clients[site_obj.origin] = client
 
     for tag in img_tags:
-        src_match = re.search(r'src="([^"]+)"', tag)
+        src_match = re.search(r"""src=(["'])([^"']+)\1""", tag)
         if not src_match:
             continue
 
-        orig_url = src_match.group(1)
-        validated = _parse_trusted_moodle_pluginfile_url(orig_url, trusted_origin)
+        orig_url = src_match.group(2)
+        unescaped_url = _html.unescape(orig_url).strip()
+        trusted_site = moodle_site_from_url(unescaped_url)
+        if trusted_site is None:
+            continue
+        trusted_origin = trusted_site.origin
+        validated = _parse_trusted_moodle_pluginfile_url(unescaped_url, trusted_origin)
         if validated is None:
             continue
-        ws_path, orig_path = validated
+        session_path, orig_path = validated
 
-        public_ws_url = f"{trusted_origin}{ws_path}"
-        auth_url = public_ws_url
-        if token_matches_origin:
-            auth_url = f"{public_ws_url}?token={urllib.parse.quote(token, safe='')}"
-
-        url_hash = hashlib.sha256(orig_path.encode('utf-8')).hexdigest()
+        public_session_url = f"{trusted_origin}{session_path}"
+        url_hash = hashlib.sha256(
+            f"{trusted_origin}{orig_path}".encode("utf-8")
+        ).hexdigest()
         ext = os.path.splitext(orig_path)[1]
         if not ext or not re.fullmatch(r"\.[A-Za-z0-9]{1,5}", ext):
             ext = ".png"
@@ -724,31 +738,24 @@ def pre_cache_description_images(html_content: str) -> str:
         downloaded = True
         if not cache_file_path.exists():
             temporary_path = None
+            site_client = resolved_clients.get(trusted_origin)
             try:
-                logger.info("Downloading Moodle image: %s", orig_url)
-                req = urllib.request.Request(auth_url)
-                req.add_header('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
-                if urllib.request.urlopen is _DEFAULT_URLLIB_URLOPEN:
-                    opener = urllib.request.build_opener(
-                        _SameMoodleOriginRedirectHandler(trusted_origin)
+                logger.info("Downloading Moodle image: %s", public_session_url)
+                if (
+                    site_client is not None
+                    and callable(getattr(site_client, "download_session_file", None))
+                ):
+                    raw_bytes = site_client.download_session_file(
+                        public_session_url,
+                        max_bytes=_DESCRIPTION_IMAGE_MAX_BYTES,
                     )
-                    cm = opener.open(req, timeout=8)
-                else:
-                    cm = urllib.request.urlopen(req, timeout=8)
-                with cm as resp:
-                    geturl = getattr(resp, "geturl", None)
-                    final_url = str(geturl() or "") if callable(geturl) else ""
-                    if final_url and not _is_same_moodle_origin_url(final_url, trusted_origin):
-                        raise ValueError("Image response redirected outside trusted Moodle origin")
-                    if resp.status != 200:
-                        raise ValueError(f"Image response status was {resp.status}")
-                    headers = getattr(resp, "headers", None)
-                    content_type = ""
-                    if headers is not None and hasattr(headers, "get_content_type"):
-                        content_type = str(headers.get_content_type() or "").casefold()
-                    if content_type and not content_type.startswith("image/"):
-                        raise ValueError(f"Image response content type was {content_type}")
-
+                    if (
+                        not isinstance(raw_bytes, (bytes, bytearray))
+                        or len(raw_bytes) == 0
+                        or len(raw_bytes) > _DESCRIPTION_IMAGE_MAX_BYTES
+                        or _looks_like_html_payload(bytes(raw_bytes))
+                    ):
+                        raise ValueError("Invalid or empty session image response")
                     with tempfile.NamedTemporaryFile(
                         mode="wb",
                         prefix=f".{cache_filename}.",
@@ -757,23 +764,59 @@ def pre_cache_description_images(html_content: str) -> str:
                         delete=False,
                     ) as temporary_file:
                         temporary_path = Path(temporary_file.name)
-                        total_bytes = 0
-                        while True:
-                            chunk = resp.read(_DESCRIPTION_IMAGE_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            total_bytes += len(chunk)
-                            if total_bytes > _DESCRIPTION_IMAGE_MAX_BYTES:
-                                raise ValueError("Image response exceeded 8 MiB")
-                            temporary_file.write(chunk)
-                        if total_bytes == 0:
-                            raise ValueError("Image response was empty")
-
+                        temporary_file.write(raw_bytes)
                     os.replace(temporary_path, cache_file_path)
                     temporary_path = None
                     logger.info("Successfully cached image to %s", cache_file_path)
+                else:
+                    req = urllib.request.Request(public_session_url)
+                    req.add_header('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+                    if urllib.request.urlopen is _DEFAULT_URLLIB_URLOPEN:
+                        opener = urllib.request.build_opener(
+                            _SameMoodleOriginRedirectHandler(trusted_origin)
+                        )
+                        cm = opener.open(req, timeout=8)
+                    else:
+                        cm = urllib.request.urlopen(req, timeout=8)
+                    with cm as resp:
+                        geturl = getattr(resp, "geturl", None)
+                        final_url = str(geturl() or "") if callable(geturl) else ""
+                        if final_url and not _is_same_moodle_origin_url(final_url, trusted_origin):
+                            raise ValueError("Image response redirected outside trusted Moodle origin")
+                        if resp.status != 200:
+                            raise ValueError(f"Image response status was {resp.status}")
+                        headers = getattr(resp, "headers", None)
+                        content_type = ""
+                        if headers is not None and hasattr(headers, "get_content_type"):
+                            content_type = str(headers.get_content_type() or "").casefold()
+                        if content_type and not content_type.startswith("image/"):
+                            raise ValueError(f"Image response content type was {content_type}")
+
+                        with tempfile.NamedTemporaryFile(
+                            mode="wb",
+                            prefix=f".{cache_filename}.",
+                            suffix=".tmp",
+                            dir=cache_dir,
+                            delete=False,
+                        ) as temporary_file:
+                            temporary_path = Path(temporary_file.name)
+                            total_bytes = 0
+                            while True:
+                                chunk = resp.read(_DESCRIPTION_IMAGE_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                total_bytes += len(chunk)
+                                if total_bytes > _DESCRIPTION_IMAGE_MAX_BYTES:
+                                    raise ValueError("Image response exceeded 8 MiB")
+                                temporary_file.write(chunk)
+                            if total_bytes == 0:
+                                raise ValueError("Image response was empty")
+
+                        os.replace(temporary_path, cache_file_path)
+                        temporary_path = None
+                        logger.info("Successfully cached image to %s", cache_file_path)
             except Exception as e:
-                logger.warning("Failed to cache image %s: %s", orig_url, e)
+                logger.warning("Failed to cache image %s: %s", public_session_url, e)
                 downloaded = False
                 if temporary_path is not None:
                     try:
@@ -791,8 +834,8 @@ def pre_cache_description_images(html_content: str) -> str:
             new_tag = tag.replace(orig_url, assets_rel_path)
             html_content = html_content.replace(tag, new_tag)
         else:
-            # Never embed WS token into rendered HTML/Markdown on fallback
-            new_tag = tag.replace(orig_url, public_ws_url)
+            # Never embed WS token or /webservice/ into rendered HTML/Markdown on fallback
+            new_tag = tag.replace(orig_url, public_session_url)
             html_content = html_content.replace(tag, new_tag)
 
     # Chạy dọn dẹp cache sau mỗi lần tải ảnh mới

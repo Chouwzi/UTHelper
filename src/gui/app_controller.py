@@ -604,7 +604,7 @@ class AppController:
             self._perform_data_sync,
             interval_provider=get_sync_interval_minutes,
             last_success_provider=lambda: self._last_successful_sync_at,
-            can_sync_provider=self._has_sync_credentials,
+            can_sync_provider=self._can_background_sync,
         )
         
         # Events
@@ -5922,7 +5922,20 @@ class AppController:
         *,
         now: datetime | None = None,
     ) -> int:
-        """Warm card detail cache near-to-far with a single low-impact worker."""
+        """Warm card detail cache near-to-far with a single low-impact worker (WS mode only)."""
+        orch = getattr(self, "orchestrator", None)
+        client = getattr(orch, "client", None)
+        if client is not None and not is_demo_account(settings.UTH_USERNAME):
+            origin = getattr(client, "moodle_site_origin", "")
+            gate = getattr(client, "ws_gate", None) or getattr(orch, "_ws_gate", None)
+            if (
+                isinstance(origin, str)
+                and origin
+                and gate is not None
+                and callable(getattr(gate, "is_ws_available", None))
+                and not bool(gate.is_ws_available(origin))
+            ):
+                return 0
         candidates = card_detail_prefetch_candidates(activities, now=now)
         if not candidates or cancel_event.is_set():
             return 0
@@ -5934,17 +5947,50 @@ class AppController:
             False,
         )
 
-    def _has_detail_prefetch_credentials(self) -> bool:
+    def can_fetch_activity_detail(self) -> bool:
+        """Whether on-demand activity detail view can authenticate (WS or Web/AJAX session)."""
+        orch = getattr(self, "orchestrator", None)
+        for attr in ("client", "thnn_client"):
+            cli = getattr(orch, attr, None)
+            if cli is None:
+                continue
+            can_web = getattr(cli, "can_access_web_session", None)
+            if callable(can_web) and bool(can_web()):
+                return True
         if settings.MOODLE_WS_TOKEN:
             return True
-        if not is_demo_account(settings.UTH_USERNAME):
+        if is_demo_account(settings.UTH_USERNAME):
+            client = getattr(orch, "client", None)
+            return bool(getattr(client, "has_site_credentials", False))
+        return False
+
+    def should_background_prefetch_details(self) -> bool:
+        """Whether background full-detail prefetch is allowed (STRICTLY False when Non-WS)."""
+        orch = getattr(self, "orchestrator", None)
+        client = getattr(orch, "client", None)
+        if is_demo_account(settings.UTH_USERNAME):
+            return bool(getattr(client, "has_site_credentials", False))
+        if not settings.MOODLE_WS_TOKEN:
             return False
-        client = getattr(getattr(self, "orchestrator", None), "client", None)
-        return bool(getattr(client, "has_site_credentials", False))
+        if client is not None:
+            origin = getattr(client, "moodle_site_origin", "")
+            gate = getattr(client, "ws_gate", None) or getattr(orch, "_ws_gate", None)
+            if (
+                isinstance(origin, str)
+                and origin
+                and gate is not None
+                and callable(getattr(gate, "is_ws_available", None))
+                and not bool(gate.is_ws_available(origin))
+            ):
+                return False
+        return True
+
+    def _has_detail_prefetch_credentials(self) -> bool:
+        return self.should_background_prefetch_details()
 
     def _schedule_card_detail_warmup(self) -> bool:
-        """Schedule one ordered card-cache pass without affecting sync UI."""
-        if not self._has_detail_prefetch_credentials():
+        """Schedule one ordered card-cache pass without affecting sync UI (WS mode only)."""
+        if not self.should_background_prefetch_details():
             return False
         with self._data_lock:
             activities = list(self.all_data)
@@ -5963,8 +6009,8 @@ class AppController:
         ) is not None
 
     def _schedule_cached_detail_hydration(self, has_cached_snapshot: bool) -> bool:
-        """Hydrate incomplete cached cards immediately without blocking startup."""
-        if not has_cached_snapshot or not self._has_detail_prefetch_credentials():
+        """Hydrate incomplete cached cards immediately without blocking startup (WS mode only)."""
+        if not has_cached_snapshot or not self.should_background_prefetch_details():
             return False
         with self._data_lock:
             cached_items = list(self.all_data)
@@ -6193,6 +6239,22 @@ class AppController:
             return False
         return True
 
+    def _has_active_quiz_session_lease(self) -> bool:
+        orch = getattr(self, "orchestrator", None)
+        for attr in ("client", "thnn_client"):
+            cli = getattr(orch, attr, None)
+            lease_fn = getattr(cli, "_is_active_quiz_session_leased", None)
+            if callable(lease_fn):
+                try:
+                    if lease_fn():
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def _can_background_sync(self) -> bool:
+        return self._has_sync_credentials() and not self._has_active_quiz_session_lease()
+
     async def _perform_data_sync(self, trigger: str = "timer"):
         if self._is_loading:
             return
@@ -6276,7 +6338,12 @@ class AppController:
 
             # A failed or partial result must never replace the last good cache.
             if hasattr(self.orchestrator, "fetch_activity_outcome_async"):
-                outcome = await self.orchestrator.fetch_activity_outcome_async()
+                try:
+                    outcome = await self.orchestrator.fetch_activity_outcome_async(
+                        force_full_tier2=(trigger == "manual")
+                    )
+                except TypeError:
+                    outcome = await self.orchestrator.fetch_activity_outcome_async()
             elif hasattr(self.orchestrator, "get_latest_activities_async"):
                 result = await self.orchestrator.get_latest_activities_async()
                 outcome = FetchOutcome.complete(result or [])
@@ -6320,8 +6387,25 @@ class AppController:
             prefetch_statuses_fn = getattr(
                 self.orchestrator, "prefetch_activity_statuses", None
             )
-            if not is_demo_account(settings.UTH_USERNAME) and callable(
-                prefetch_statuses_fn
+            ws_available_for_prefetch = True
+            orch_client = getattr(getattr(self, "orchestrator", None), "client", None)
+            if orch_client is not None:
+                orch_origin = getattr(orch_client, "moodle_site_origin", "")
+                orch_gate = getattr(orch_client, "ws_gate", None) or getattr(
+                    getattr(self, "orchestrator", None), "_ws_gate", None
+                )
+                if (
+                    isinstance(orch_origin, str)
+                    and orch_origin
+                    and orch_gate is not None
+                    and callable(getattr(orch_gate, "is_ws_available", None))
+                    and not bool(orch_gate.is_ws_available(orch_origin))
+                ):
+                    ws_available_for_prefetch = False
+            if (
+                not is_demo_account(settings.UTH_USERNAME)
+                and ws_available_for_prefetch
+                and callable(prefetch_statuses_fn)
             ):
                 with self._data_lock:
                     pending_snap = dict(self._pending_updates)
@@ -6618,8 +6702,16 @@ class AppController:
                 return
             self._manual_sync_requested = False
             orch_ref = getattr(self, "orchestrator", None)
+            client_ref = getattr(orch_ref, "client", None) if orch_ref is not None else None
+            has_session_auth = bool(
+                client_ref.can_access_web_session()
+                if client_ref is not None
+                and callable(getattr(client_ref, "can_access_web_session", None))
+                else self._has_sync_credentials()
+            )
             if (
                 not is_demo_account(settings.UTH_USERNAME)
+                and not has_session_auth
                 and not str(getattr(settings, "MOODLE_WS_TOKEN", "") or "").strip()
                 and orch_ref is not None
                 and hasattr(orch_ref, "is_logged_in")
@@ -8675,8 +8767,27 @@ class AppController:
                 desc_html = details_map.get("description_html", "")
                 if desc_html:
                     from gui.core.utils import pre_cache_description_images
+
+                    image_clients: dict = {}
+                    orch_ref = getattr(self, "orchestrator", None)
+                    for attr in ("client", "thnn_client"):
+                        cli = getattr(orch_ref, attr, None)
+                        cli_origin = str(getattr(cli, "moodle_site_origin", "") or "")
+                        if cli is not None and cli_origin:
+                            image_clients[cli_origin] = cli
+
+                    def _cache_desc_images(html_body: str) -> str:
+                        if image_clients:
+                            try:
+                                return pre_cache_description_images(
+                                    html_body, clients_by_origin=image_clients
+                                )
+                            except TypeError:
+                                pass
+                        return pre_cache_description_images(html_body)
+
                     cached_html = await asyncio.to_thread(
-                        pre_cache_description_images,
+                        _cache_desc_images,
                         desc_html,
                     )
                     if not request_is_current():

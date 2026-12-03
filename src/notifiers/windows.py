@@ -593,7 +593,10 @@ class WindowsNotifier(BaseNotifier):
                         continue
                     wait_seconds = (due_at - datetime.now()).total_seconds()
                     if wait_seconds > 0:
-                        self._schedule_condition.wait(timeout=wait_seconds)
+                        max_wait = min(3600.0, float(threading.TIMEOUT_MAX) / 2.0)
+                        self._schedule_condition.wait(
+                            timeout=min(wait_seconds, max_wait)
+                        )
                         continue
 
                 self._deliver_pending(key, value)

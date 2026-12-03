@@ -6,6 +6,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Optional
 
+from core.quiz_player import _active_leases, _session_state
+
+
+def _has_any_active_quiz_session_lease() -> bool:
+    """Return True if any embedded quiz session lease is currently active."""
+    with _session_state:
+        return any(count > 0 for count in _active_leases.values())
+
 
 @dataclass(frozen=True)
 class FetchOutcome:
@@ -182,6 +190,8 @@ class ActivitySyncCoordinator:
         self._signal_wake()
 
     def _can_sync(self) -> bool:
+        if _has_any_active_quiz_session_lease():
+            return False
         if self._can_sync_provider is None:
             return True
         try:
