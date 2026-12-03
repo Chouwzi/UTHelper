@@ -14,6 +14,7 @@ Strictly zero imports from ``config``, ``platform_utils``, ``gui``, ``analytics`
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import html
 import re
 from typing import Any
@@ -331,6 +332,173 @@ def _parse_grade_pair(
     return grade_val, max_val
 
 
+_GRADE_MARKER_TOKENS = (
+    "/",
+    "out of",
+    "trên",
+    "trong tổng số",
+    "grade",
+    "điểm",
+    "%",
+)
+
+_EN_MONTHS: dict[str, int] = {
+    "january": 1,
+    "jan": 1,
+    "february": 2,
+    "feb": 2,
+    "march": 3,
+    "mar": 3,
+    "april": 4,
+    "apr": 4,
+    "may": 5,
+    "june": 6,
+    "jun": 6,
+    "july": 7,
+    "jul": 7,
+    "august": 8,
+    "aug": 8,
+    "september": 9,
+    "sep": 9,
+    "sept": 9,
+    "october": 10,
+    "oct": 10,
+    "november": 11,
+    "nov": 11,
+    "december": 12,
+    "dec": 12,
+}
+
+_VI_MONTH_WORDS: tuple[tuple[str, int], ...] = (
+    ("tháng mười hai", 12),
+    ("tháng mười một", 11),
+    ("tháng mười", 10),
+    ("tháng chín", 9),
+    ("tháng tám", 8),
+    ("tháng bảy", 7),
+    ("tháng sáu", 6),
+    ("tháng năm", 5),
+    ("tháng tư", 4),
+    ("tháng ba", 3),
+    ("tháng hai", 2),
+    ("tháng một", 1),
+    ("tháng giêng", 1),
+    ("tháng chạp", 12),
+)
+
+_DMY_MONTH_NAME_RE = re.compile(
+    r"\b(\d{1,2})\s+([a-zà-ỹ]+(?:\s+[a-zà-ỹ]+){0,2}|\d{1,2})\s*,?\s*(?:năm\s+)?(\d{4})\b",
+    re.IGNORECASE,
+)
+_MDY_MONTH_NAME_RE = re.compile(
+    r"\b([a-z]+)\s+(\d{1,2})\s*,\s*(\d{4})\b",
+    re.IGNORECASE,
+)
+_VI_NUMERIC_MONTH_RE = re.compile(
+    r"\b(\d{1,2})\s+(?:tháng|thg)\s*(\d{1,2})\s*,?\s*(?:năm\s+)?(\d{4})\b",
+    re.IGNORECASE,
+)
+_SLASH_DMY_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b")
+_ISO_YMD_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_TIME_HM_RE = re.compile(
+    r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm|sa|ch)?\b",
+    re.IGNORECASE,
+)
+
+
+def _has_grade_marker(text: str) -> bool:
+    low = str(text or "").casefold()
+    return any(tok in low for tok in _GRADE_MARKER_TOKENS)
+
+
+def _parse_moodle_date_to_epoch(text: str) -> int:
+    """Parse Moodle EN or VI `.activity-dates` strings into a local Unix epoch (0 on failure)."""
+    raw = " ".join(str(text or "").strip().split())
+    if not raw:
+        return 0
+    low = raw.casefold()
+
+    year = month = day = 0
+
+    # 1. Vietnamese word months: e.g. "Thứ hai, 1 Tháng mười hai 2025, 8:00 AM"
+    for vi_word, m_num in _VI_MONTH_WORDS:
+        if vi_word in low:
+            pat = re.compile(
+                rf"\b(\d{{1,2}})\s+{re.escape(vi_word)}\s*,?\s*(?:năm\s+)?(\d{{4}})\b",
+                re.IGNORECASE,
+            )
+            match = pat.search(low)
+            if match:
+                day = int(match.group(1))
+                month = m_num
+                year = int(match.group(2))
+                break
+
+    # 2. Vietnamese numeric month: "1 Tháng 12 2025" / "1 Thg 12 2025"
+    if not year:
+        m_vi_num = _VI_NUMERIC_MONTH_RE.search(low)
+        if m_vi_num:
+            day = int(m_vi_num.group(1))
+            month = int(m_vi_num.group(2))
+            year = int(m_vi_num.group(3))
+
+    # 3. English DD Month YYYY: "1 December 2025" / "12 Dec 2025"
+    if not year:
+        for match in _DMY_MONTH_NAME_RE.finditer(low):
+            cand_month = _EN_MONTHS.get(match.group(2).strip())
+            if cand_month is not None:
+                day = int(match.group(1))
+                month = cand_month
+                year = int(match.group(3))
+                break
+
+    # 4. English Month DD, YYYY: "December 1, 2025"
+    if not year:
+        m_mdy = _MDY_MONTH_NAME_RE.search(low)
+        if m_mdy:
+            cand_month = _EN_MONTHS.get(m_mdy.group(1).strip())
+            if cand_month is not None:
+                month = cand_month
+                day = int(m_mdy.group(2))
+                year = int(m_mdy.group(3))
+
+    # 5. ISO YYYY-MM-DD or DD/MM/YYYY
+    if not year:
+        m_iso = _ISO_YMD_RE.search(low)
+        if m_iso:
+            year = int(m_iso.group(1))
+            month = int(m_iso.group(2))
+            day = int(m_iso.group(3))
+    if not year:
+        m_slash = _SLASH_DMY_RE.search(low)
+        if m_slash:
+            day = int(m_slash.group(1))
+            month = int(m_slash.group(2))
+            year = int(m_slash.group(3))
+
+    if not (year and 1 <= month <= 12 and 1 <= day <= 31):
+        return 0
+
+    hour = minute = second = 0
+    m_time = _TIME_HM_RE.search(low)
+    if m_time:
+        hour = int(m_time.group(1))
+        minute = int(m_time.group(2))
+        second = int(m_time.group(3) or 0)
+        meridiem = (m_time.group(4) or "").casefold()
+        if meridiem in {"pm", "ch"} and hour < 12:
+            hour += 12
+        elif meridiem in {"am", "sa"} and hour == 12:
+            hour = 0
+
+    try:
+        dt = datetime(year, month, day, hour, minute, second)
+        ts = int(dt.timestamp())
+        return ts if ts > 0 else 0
+    except (ValueError, OSError, OverflowError):
+        return 0
+
+
 def _parse_duration_seconds(text: str) -> int:
     total = 0
     for amount_raw, unit_raw in _DURATION_UNIT_RE.findall(str(text or "")):
@@ -466,17 +634,30 @@ def _extract_review_target(
             canonical = _build_canonical_review_url(res_origin, attempt_id, cmid)
             return attempt_id, cmid, canonical, True, ""
 
-    # 3. No review link/form found -> check .noreviewmessage or explicit denial text
+    # 3. No review link/form found -> check .noreviewmessage or isolated non-table notice leaf
     norev_el = container.select_one(".noreviewmessage")
     notice = _clean_text(norev_el)
     if not notice:
-        raw_txt = _clean_text(container)
-        low_txt = raw_txt.casefold()
-        if any(
-            phrase in low_txt
-            for phrase in ("not permitted", "không được phép", "chưa cho phép")
-        ):
-            notice = raw_txt
+        denial_phrases = ("not permitted", "không được phép", "chưa cho phép")
+        tag_name = str(getattr(container, "name", "") or "").casefold()
+        if tag_name in {"td", "th"}:
+            raw_txt = _clean_text(container)
+            if any(phrase in raw_txt.casefold() for phrase in denial_phrases):
+                notice = raw_txt
+        else:
+            for leaf in container.select("p, span, div, small, em, strong"):
+                if leaf.find_parent("table") is not None or leaf.find("table") is not None:
+                    continue
+                if leaf.find(["p", "div"]) is not None:
+                    continue
+                leaf_txt = _clean_text(leaf)
+                if (
+                    leaf_txt
+                    and len(leaf_txt) <= 200
+                    and any(phrase in leaf_txt.casefold() for phrase in denial_phrases)
+                ):
+                    notice = leaf_txt
+                    break
     return 0, fallback_cmid, "", False, notice
 
 
@@ -577,10 +758,11 @@ def _parse_m405_attempt_cards(
             grade_text = scaled[-1] if scaled else grade_rows[-1]
         elif diem_rows:
             if len(diem_rows) >= 2:
-                marks_text = diem_rows[0]
+                marks_text = marks_rows[-1] if marks_rows else diem_rows[0]
                 scaled = [g for g in diem_rows if _is_scaled_grade_text(g)]
                 grade_text = scaled[-1] if scaled else diem_rows[-1]
             else:
+                marks_text = marks_rows[-1] if marks_rows else ""
                 grade_text = diem_rows[0]
         elif marks_rows:
             marks_text = marks_rows[-1]
@@ -767,7 +949,7 @@ def _parse_m403_attempt_table(
         if grade_text.casefold() in _DASH_VALUES:
             grade_text = ""
 
-        fallback_max = max_map.get("grade") if grade_idx is not None else max_map.get("marks")
+        fallback_max = max_map.get("grade") if grade_text else max_map.get("marks")
         grade_val, max_grade = _parse_grade_pair(
             grade_text or marks_text,
             fallback_max_grade=fallback_max,
@@ -1003,14 +1185,19 @@ def parse_quiz_overview_html(
             has_start_action = True
 
     # Final grade banner (#feedback h3 / .quizgradefeedback)
+    # Only extract grade values when explicit grade markers are present so
+    # teacher prose feedback (e.g., "Hoàn thành bài 2!") never triggers false "graded".
     final_grade_text = ""
     final_grade_value: float | None = None
     feedback_h3 = root.select_one("#feedback h3, .quizgradefeedback h3, #feedback")
     if feedback_h3 is not None:
         fb_txt = _clean_text(feedback_h3)
-        if fb_txt:
+        if fb_txt and _has_grade_marker(fb_txt):
             final_grade_text = fb_txt
             final_grade_value, _ = _parse_grade_pair(fb_txt)
+
+    time_open_epoch = _parse_moodle_date_to_epoch(time_open_text)
+    time_close_epoch = _parse_moodle_date_to_epoch(time_close_text)
 
     return ParsedQuizOverview(
         title=title,
@@ -1019,8 +1206,8 @@ def parse_quiz_overview_html(
         attempts=tuple(attempts),
         time_open_text=time_open_text,
         time_close_text=time_close_text,
-        time_open=0,
-        time_close=0,
+        time_open=time_open_epoch,
+        time_close=time_close_epoch,
         time_limit_text=time_limit_text,
         time_limit_seconds=time_limit_seconds,
         max_attempts=max_attempts,

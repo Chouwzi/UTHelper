@@ -889,6 +889,7 @@ def test_data_orchestrator_hydrates_dual_site_quiz_details_via_html(monkeypatch)
     )
     assert c_det["quiz_has_unfinished_attempt"] is True
     assert "quizaccess_seb" in c_det["quiz_security"]["activerulenames"]
+    assert c_det["open_time"].startswith("2025-12-01T08:00")
     assert courses_res["submission_status"] in {"graded", "submitted"}
 
     thnn_res = orch.fetch_full_details(
@@ -909,6 +910,7 @@ def test_data_orchestrator_hydrates_dual_site_quiz_details_via_html(monkeypatch)
     )
     assert t_det["quiz_attempts_remaining"] == 0
     assert t_det["quiz_has_unfinished_attempt"] is False
+    assert t_det["open_time"].startswith("2025-12-01T07:00")
     assert thnn_res["submission_status"] == "graded"
 
 
@@ -1012,7 +1014,11 @@ def test_guarded_open_quiz_activity_routes_thnn_and_post_close_does_single_get(
         reload_spy.assert_not_called()
         assert overlay._summary is not None
         assert [a.attempt_number for a in overlay._summary.attempts] == [1, 2]
-        close_ctrl._sync_resolved_activity_status_async.assert_awaited_once()
+        close_ctrl._sync_resolved_activity_status_async.assert_awaited_once_with(
+            activity["url"],
+            "graded",
+            expected_epoch=7,
+        )
 
     asyncio.run(_run_close())
 
@@ -1140,7 +1146,7 @@ def test_detail_view_native_quiz_review_button_courses_and_thnn():
         assert review_clicks[-1][1]["review_url"] == rev_url
         assert review_clicks[-1][1]["source_site"] == site_id
 
-    # When review_permitted is False -> hidden
+    # Attempted quiz with review_permitted=False -> shown DISABLED with muted tooltip
     view.update_detail(
         {
             "id": "courses:quiz-norev",
@@ -1149,10 +1155,41 @@ def test_detail_view_native_quiz_review_button_courses_and_thnn():
             "url": "https://courses.ut.edu.vn/mod/quiz/view.php?id=779484",
             "site_identity": "courses",
             "submission_status": "submitted",
-            "details": {"quiz_review_permitted": False, "quiz_review_url": ""},
+            "details": {
+                "quiz_review_permitted": False,
+                "quiz_review_url": "",
+                "quiz_attempts": [
+                    {
+                        "attempt_number": 1,
+                        "state": "finished",
+                        "review_permitted": False,
+                        "review_url": "",
+                    }
+                ],
+            },
+        }
+    )
+    assert view._quiz_review_btn.visible is True
+    assert view._quiz_review_btn.disabled is True
+    assert "chưa cho phép xem lại" in str(view._quiz_review_btn.tooltip).casefold()
+    clicks_before = len(review_clicks)
+    asyncio.run(view._open_quiz_review(None))
+    assert len(review_clicks) == clicks_before
+
+    # Unattempted quiz -> review button hidden and disabled flag reset
+    view.update_detail(
+        {
+            "id": "courses:quiz-fresh",
+            "type": "quiz",
+            "title": "Quiz Fresh",
+            "url": "https://courses.ut.edu.vn/mod/quiz/view.php?id=779485",
+            "site_identity": "courses",
+            "submission_status": "not_submitted",
+            "details": {},
         }
     )
     assert view._quiz_review_btn.visible is False
+    assert view._quiz_review_btn.disabled is False
 
 
 def test_quiz_overview_parser_has_zero_forbidden_imports():
@@ -1330,4 +1367,361 @@ def test_quiz_activity_view_renders_media_hint_banner_and_detail_view_native_dia
     ]
     assert any("Lần 2" in t for t in dlg_texts)
     assert any("âm thanh" in t.casefold() for t in dlg_texts)
+
+
+# ---------------------------------------------------------------------------
+# 7. Regressions for rev-quiz #90 Findings 1-4
+# ---------------------------------------------------------------------------
+
+
+def test_app_controller_dashboard_quiz_review_routes_thnn_guards_staleness_and_handles_denied():
+    async def _run():
+        shown_dialogs: list[tuple] = []
+        shown_notices: list[str] = []
+        webview_fallbacks: list[tuple] = []
+        fetch_calls: list[dict] = []
+
+        review_html = """<div id="region-main">
+          <div class="que truefalse correct">
+            <div class="info"><span class="qno">1</span><div class="state">Hoàn thành</div></div>
+            <div class="content"><div class="qtext">THNN Q1</div></div>
+          </div>
+        </div>"""
+        thnn_report = parse_quiz_review_html_page(
+            review_html, attempt_id=902, attempt_number=2, state_label="Đã hoàn thành"
+        )
+        denied_report = parse_quiz_review_html_page(
+            '<div id="region-main"><div class="noreviewmessage">Không được phép xem lại</div></div>',
+            attempt_id=903,
+            final_url="https://thnn.ut.edu.vn/mod/quiz/view.php?id=164518",
+        )
+
+        ctrl = AppController.__new__(AppController)
+        ctrl._account_epoch = 3
+        ctrl._open_url_in_app = lambda u, t="": webview_fallbacks.append((u, t))
+        ctrl.detail_view = SimpleNamespace(
+            visible=True,
+            _current_url="https://thnn.ut.edu.vn/mod/quiz/view.php?id=164518",
+            _view_generation=5,
+            show_native_quiz_review_dialog=lambda t, u, r: shown_dialogs.append((t, u, r)),
+            show_quiz_runtime_notice=lambda m: shown_notices.append(m),
+        )
+
+        # 1. THNN review routes via _course_activity_service with source="thnn"
+        ctrl._course_activity_service = SimpleNamespace(
+            fetch_quiz_review_report=lambda aid, **kw: (
+                fetch_calls.append({"aid": aid, **kw}) or thnn_report
+            )
+        )
+        activity = {
+            "title": "Unit 4",
+            "url": "https://thnn.ut.edu.vn/mod/quiz/view.php?id=164518",
+            "site_identity": "thnn",
+        }
+        attempt_meta = {
+            "attempt_id": 902,
+            "attempt_number": 2,
+            "state_label": "Đã hoàn thành",
+            "review_url": "https://thnn.ut.edu.vn/mod/quiz/review.php?attempt=902&cmid=164518&showall=1",
+            "source_site": "thnn",
+        }
+        await ctrl._open_dashboard_quiz_review(activity, attempt_meta)
+        assert len(fetch_calls) == 1
+        assert fetch_calls[0]["source"] == "thnn"
+        assert len(shown_dialogs) == 1
+        assert webview_fallbacks == []
+
+        # 2. review_not_permitted shows inline notice, NEVER falls through to WebView
+        ctrl._course_activity_service = SimpleNamespace(
+            fetch_quiz_review_report=lambda aid, **kw: denied_report
+        )
+        await ctrl._open_dashboard_quiz_review(activity, attempt_meta)
+        assert len(shown_notices) == 1
+        assert "không được phép" in shown_notices[0].casefold()
+        assert webview_fallbacks == []
+
+        # 3. Stale view_generation after await aborts silently
+        def _mutating_fetch(aid, **kw):
+            ctrl.detail_view._view_generation = 6
+            return thnn_report
+
+        ctrl._course_activity_service = SimpleNamespace(
+            fetch_quiz_review_report=_mutating_fetch
+        )
+        await ctrl._open_dashboard_quiz_review(activity, attempt_meta)
+        assert len(shown_dialogs) == 1  # unchanged!
+        assert webview_fallbacks == []
+
+    asyncio.run(_run())
+
+
+def test_detail_view_open_quiz_review_runs_off_ui_thread_guards_staleness_and_handles_denied():
+    import threading
+
+    async def _run():
+        main_tid = threading.get_ident()
+        parse_tids: list[int] = []
+        shown_dialogs: list[ft.AlertDialog] = []
+        webview_calls: list[tuple] = []
+
+        page = SimpleNamespace(
+            overlay=[],
+            web=False,
+            platform="windows",
+            width=1120,
+            height=760,
+            update=lambda: None,
+            show_dialog=lambda d: shown_dialogs.append(d),
+            pop_dialog=lambda: None,
+            run_task=lambda *_a: None,
+        )
+
+        # Case A: review_not_permitted shows notice without falling through to WebView
+        def denied_open(u):
+            parse_tids.append(threading.get_ident())
+            return (
+                "https://courses.ut.edu.vn/mod/quiz/view.php?id=779484",
+                '<div id="region-main"><div class="noreviewmessage">Review not permitted</div></div>',
+                False,
+            )
+
+        client = SimpleNamespace(
+            moodle_site_origin="https://courses.ut.edu.vn",
+            open_session_url=denied_open,
+        )
+        dview = DetailView(
+            page,
+            on_close=lambda: None,
+            get_client=lambda: client,
+            on_open_url=lambda u, t="": webview_calls.append((u, t)),
+        )
+        dview.update_detail(
+            {
+                "id": "courses:quiz",
+                "type": "quiz",
+                "title": "Midterm",
+                "url": "https://courses.ut.edu.vn/mod/quiz/view.php?id=779484",
+                "site_identity": "courses",
+                "details": {
+                    "quiz_review_permitted": True,
+                    "quiz_review_url": "https://courses.ut.edu.vn/mod/quiz/review.php?attempt=5611371&cmid=779484&showall=1",
+                    "quiz_review_attempt_id": 5611371,
+                },
+            }
+        )
+        await dview._open_quiz_review(None)
+        assert parse_tids and parse_tids[0] != main_tid
+        assert dview._quiz_runtime_notice.visible is True
+        assert "not permitted" in dview._quiz_runtime_notice.value.casefold()
+        assert webview_calls == []
+        assert shown_dialogs == []
+
+        # Case B: stale navigation during worker fetch aborts without showing dialog
+        def stale_open(u):
+            dview._view_generation += 1
+            return (
+                u,
+                '<div id="region-main"><div class="que truefalse correct"><div class="info"><span class="qno">1</span></div><div class="content"><div class="qtext">Q1</div></div></div></div>',
+                False,
+            )
+
+        client.open_session_url = stale_open
+        await dview._open_quiz_review(None)
+        assert shown_dialogs == []
+        assert webview_calls == []
+
+    asyncio.run(_run())
+
+
+def test_quiz_activity_view_emits_graded_for_scored_mcq_and_submitted_when_ungraded(
+    monkeypatch,
+):
+    monkeypatch.setattr(QuizActivityView, "_load_async", lambda _self: None)
+    emitted: list[tuple[str, str]] = []
+    mod = CourseModuleItem(
+        cmid=164518,
+        instance_id=0,
+        modname="quiz",
+        name="Unit 4",
+        section_id=1,
+        web_url="https://thnn.ut.edu.vn/mod/quiz/view.php?id=164518",
+    )
+    view = QuizActivityView(
+        source="thnn",
+        course_id=202,
+        module=mod,
+        activity_service=SimpleNamespace(),  # type: ignore[arg-type]
+        on_close=lambda: None,
+        on_open_webview=lambda _t, _u: None,
+        on_status_changed=lambda u, s: emitted.append((u, s)),
+    )
+
+    # Auto-graded MCQ -> emits "graded", never downgrades to "submitted"
+    view.apply_summary(
+        QuizActivitySummary(
+            cmid=164518,
+            quiz_id=0,
+            title="Unit 4",
+            web_url=mod.web_url,
+            attempts=(
+                QuizAttemptInfo(
+                    attempt_number=1,
+                    attempt_id=902,
+                    state="Đã hoàn thành",
+                    score_text="8,75 out of 10,00 (87,5%)",
+                    has_grade=True,
+                    grade_value=8.75,
+                ),
+            ),
+        )
+    )
+    assert emitted[-1] == (mod.web_url, "graded")
+
+    # Ungraded / essay waiting for grading -> emits "submitted"
+    view.apply_summary(
+        QuizActivitySummary(
+            cmid=164518,
+            quiz_id=0,
+            title="Unit 4",
+            web_url=mod.web_url,
+            attempts=(
+                QuizAttemptInfo(
+                    attempt_number=1,
+                    attempt_id=903,
+                    state="Đã hoàn thành",
+                    score_text="Not yet graded",
+                ),
+            ),
+        )
+    )
+    assert emitted[-1] == (mod.web_url, "submitted")
+
+
+def test_parser_edge_cases_feedback_prose_fallback_max_review_notice_and_dates():
+    # 1. #feedback prose ("Hoàn thành bài 2!") must NOT trigger final_grade_value or "graded"
+    # 2. 4.3 multi-col: blank grade cell + marks "18,00" must use Marks max (20.0), not Grade max (10.0)
+    # 3. Vietnamese .activity-dates parsed to real non-zero Unix epochs
+    html_prose = """<div id="region-main">
+      <div class="activity-dates">
+        <div><strong>Mở:</strong> Thứ Hai, 1 Tháng Mười Hai 2025, 8:00 SA</div>
+        <div><strong>Đóng:</strong> Chủ Nhật, 7 Tháng 12 2025, 11:59 CH</div>
+      </div>
+      <table class="quizattemptsummary">
+        <thead>
+          <tr><th>Làm lại</th><th>Trạng thái</th><th>Điểm / 20,00</th><th>Điểm / 10,00</th><th>Xem lại</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>1</td>
+            <td>Đã xong</td>
+            <td>18,00</td>
+            <td>-</td>
+            <td>Không được phép</td>
+          </tr>
+        </tbody>
+      </table>
+      <div id="feedback"><h3>Hoàn thành bài 2!</h3></div>
+    </div>"""
+    ov = parse_quiz_overview_html(
+        html_prose, "https://courses.ut.edu.vn/mod/quiz/view.php?id=555"
+    )
+    assert ov.final_grade_value is None
+    assert ov.final_grade_text == ""
+    assert ov.attempts[0].grade_value == 18.0
+    assert ov.attempts[0].max_grade == 20.0
+    assert ov.time_open > 0
+    assert ov.time_close > ov.time_open
+
+    # Unscored essay attempt + prose #feedback -> canonical_submission_status stays "submitted"
+    html_ungraded_prose = """<div id="region-main">
+      <table class="quizattemptsummary">
+        <thead><tr><th>Trạng thái</th><th>Điểm / 10,00</th><th>Xem lại</th></tr></thead>
+        <tbody><tr><td>Đã xong</td><td>Chưa được chấm</td><td></td></tr></tbody>
+      </table>
+      <div id="feedback"><h3>Hoàn thành bài 2!</h3></div>
+    </div>"""
+    ov_ungraded = parse_quiz_overview_html(
+        html_ungraded_prose, "https://courses.ut.edu.vn/mod/quiz/view.php?id=556"
+    )
+    assert ov_ungraded.final_grade_value is None
+    assert ov_ungraded.canonical_submission_status == "submitted"
+
+    # 4. 4.5 card with "Not permitted" outside .noreviewmessage must NOT dump whole table into review_notice,
+    #    and marks_rows + single diem_rows must preserve marks_text
+    html_card = """<div id="region-main">
+      <div class="activity-dates">
+        <div><strong>Opened:</strong> Monday, 1 December 2025, 8:00 AM</div>
+        <div><strong>Closed:</strong> Friday, 12 December 2025, 11:59 PM</div>
+      </div>
+      <div class="card">
+        <div class="card-header"><h4 class="card-title">Attempt 1</h4></div>
+        <div class="card-body">
+          <table class="quizreviewsummary">
+            <tbody>
+              <tr><th>Status</th><td>Finished</td></tr>
+              <tr><th>Duration</th><td>15 mins</td></tr>
+              <tr><th>Marks</th><td>16,00/20,00</td></tr>
+              <tr><th>Điểm</th><td>8,00 trên 10,00 (80%)</td></tr>
+            </tbody>
+          </table>
+          <p class="text-muted">Not permitted at this time</p>
+        </div>
+      </div>
+    </div>"""
+    ov45 = parse_quiz_overview_html(
+        html_card, "https://thnn.ut.edu.vn/mod/quiz/view.php?id=164518"
+    )
+    assert ov45.time_open > 0
+    assert ov45.time_close > ov45.time_open
+    assert ov45.attempts[0].marks_text == "16,00/20,00"
+    assert ov45.attempts[0].grade_value == 8.0
+    assert ov45.attempts[0].review_notice == "Not permitted at this time"
+    assert "Duration" not in ov45.attempts[0].review_notice
+    assert "16,00/20,00" not in ov45.attempts[0].review_notice
+
+
+def test_preflight_validation_failed_has_explicit_vietnamese_ui_messages():
+    async def _run():
+        page = SimpleNamespace(
+            overlay=[],
+            web=False,
+            platform="windows",
+            width=1120,
+            height=760,
+            update=lambda: None,
+            show_dialog=lambda _d: None,
+            pop_dialog=lambda: None,
+            run_task=lambda *_a: None,
+        )
+        dview = DetailView(page, on_close=lambda: None)
+        dview.update_detail(
+            {
+                "id": "courses:quiz:52",
+                "type": "quiz",
+                "title": "Quiz 52",
+                "url": "https://courses.ut.edu.vn/mod/quiz/view.php?id=52",
+            }
+        )
+        await dview._on_quiz_entry_unavailable(
+            {"url": "https://courses.ut.edu.vn/mod/quiz/view.php?id=52"},
+            "preflight_validation_failed",
+        )
+        assert dview._quiz_runtime_notice.visible is True
+        assert "điều kiện trước khi làm bài" in dview._quiz_runtime_notice.value.casefold()
+
+        notices: list[str] = []
+        ctrl = AppController.__new__(AppController)
+        ctrl._sync_quiz_immersive = Mock()
+        ctrl._active_course_quiz_overlay = lambda _a=None: SimpleNamespace(
+            reload=Mock(),
+            set_runtime_notice=lambda m: notices.append(m),
+        )
+        await ctrl._on_course_quiz_entry_unavailable(
+            {"url": "https://courses.ut.edu.vn/mod/quiz/view.php?id=52"},
+            "preflight_validation_failed",
+        )
+        assert notices and "điều kiện trước khi làm bài" in notices[0].casefold()
+
+    asyncio.run(_run())
+
 

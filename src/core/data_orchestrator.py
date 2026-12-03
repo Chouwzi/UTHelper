@@ -1569,7 +1569,15 @@ class DataOrchestrator:
             details["time_limit"] = overview.time_limit_text
         elif overview.time_limit_seconds > 0:
             details["time_limit"] = f"{overview.time_limit_seconds // 60} phút"
-        if overview.time_open_text and not details.get("open_time"):
+        if overview.time_open > 0 and not details.get("open_time"):
+            from datetime import datetime as _dt
+
+            try:
+                details["open_time"] = _dt.fromtimestamp(overview.time_open).isoformat()
+            except (OSError, OverflowError, ValueError):
+                if overview.time_open_text:
+                    details["open_time"] = overview.time_open_text
+        elif overview.time_open_text and not details.get("open_time"):
             details["open_time"] = overview.time_open_text
 
         quiz_info_lines = list(overview.quiz_info)

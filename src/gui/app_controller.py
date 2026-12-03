@@ -3684,6 +3684,7 @@ class AppController:
             get_account_epoch=lambda: getattr(self, "_account_epoch", 0),
             on_telemetry_submission=self._on_submission_telemetry,
             on_telemetry_quiz_action=self._on_quiz_telemetry,
+            on_open_quiz_review=self._open_dashboard_quiz_review,
         )
         self.calendar_view = CalendarView(
             self.page,
@@ -6861,6 +6862,7 @@ class AppController:
             "quiz_closed": "Bài kiểm tra hiện đã đóng.",
             "quiz_unavailable": "Bài kiểm tra hiện không thể mở.",
             "unsupported_action": "Bài kiểm tra hiện không thể mở trong ứng dụng.",
+            "preflight_validation_failed": "Không thể xác nhận điều kiện trước khi làm bài. Hãy mở trang web để kiểm tra.",
             "requires_safe_exam_browser": "Bài kiểm tra yêu cầu Safe Exam Browser. Hãy mở bằng trình duyệt.",
             "entry_in_progress": "Bài kiểm tra đang được thực hiện.",
             "entry_not_opened": "Không thể mở lượt làm bài.",
@@ -6916,6 +6918,96 @@ class AppController:
             return orig_open_quiz_activity(target_or_activity, *q_args, **q_kwargs)
 
         return _guarded_open_quiz_activity
+
+    async def _open_dashboard_quiz_review(
+        self, activity: dict, attempt_meta: dict
+    ) -> None:
+        """Open native quiz review from Dashboard DetailView for both Courses and THNN."""
+        from urllib.parse import urlsplit as _urlsplit
+
+        review_url = str(attempt_meta.get("review_url") or "").strip()
+        if not review_url:
+            return
+        title = str(activity.get("title") or "Xem lại bài làm")
+        source_site = str(attempt_meta.get("source_site") or "").strip().casefold()
+        if source_site not in {"courses", "thnn"}:
+            host = (_urlsplit(review_url).hostname or "").casefold()
+            source_site = "thnn" if host == "thnn.ut.edu.vn" else "courses"
+
+        detail_view = getattr(self, "detail_view", None)
+        start_account_epoch = getattr(self, "_account_epoch", 0)
+        expected_url = str(activity.get("url") or "")
+        start_view_gen = (
+            getattr(detail_view, "_view_generation", None)
+            if detail_view is not None
+            else None
+        )
+
+        def _is_still_current() -> bool:
+            if getattr(self, "_account_epoch", 0) != start_account_epoch:
+                return False
+            if detail_view is not None:
+                if not getattr(detail_view, "visible", True):
+                    return False
+                if expected_url and getattr(detail_view, "_current_url", "") != expected_url:
+                    return False
+                if (
+                    start_view_gen is not None
+                    and getattr(detail_view, "_view_generation", None) != start_view_gen
+                ):
+                    return False
+            return True
+
+        act_svc = getattr(self, "_course_activity_service", None)
+        fetch_review_fn = getattr(act_svc, "fetch_quiz_review_report", None)
+        if callable(fetch_review_fn):
+            try:
+                report = await asyncio.to_thread(
+                    fetch_review_fn,
+                    int(attempt_meta.get("attempt_id") or 0),
+                    source=source_site,
+                    review_url=review_url,
+                    attempt_number=int(attempt_meta.get("attempt_number") or 1),
+                    state_label=str(attempt_meta.get("state_label") or ""),
+                )
+            except Exception:
+                logger.debug(
+                    "Dashboard native quiz review fetch failed; falling back to WebView",
+                    exc_info=True,
+                )
+                report = None
+
+            if not _is_still_current():
+                return
+
+            if report is not None:
+                if report.questions and detail_view is not None:
+                    show_dlg = getattr(
+                        detail_view, "show_native_quiz_review_dialog", None
+                    ) or getattr(
+                        detail_view, "_show_native_quiz_review_dialog", None
+                    )
+                    if callable(show_dlg):
+                        show_dlg(title, review_url, report)
+                        return
+                if getattr(report, "review_not_permitted", False):
+                    if detail_view is not None:
+                        show_notice = getattr(
+                            detail_view, "show_quiz_runtime_notice", None
+                        )
+                        if callable(show_notice):
+                            show_notice(
+                                getattr(report, "notice", "")
+                                or "Giảng viên chưa cho phép xem lại chi tiết bài làm này."
+                            )
+                    return
+
+        if not _is_still_current():
+            return
+
+        open_in_app = getattr(self, "_open_url_in_app", None)
+        if callable(open_in_app):
+            open_in_app(review_url, f"Xem lại: {title}")
 
     async def _on_quiz_player_closed(self, activity: dict | None) -> None:
         """Refresh quiz state from Moodle in a single GET after the native player is released."""
@@ -7009,16 +7101,12 @@ class AppController:
                     mod_stub,
                     course_id=course_id_val,
                 )
-                att_list = getattr(summary, "attempts", None) or ()
-                att_statuses = [
-                    normalize_submission_status(att.state) for att in att_list
-                ]
-                resolved_status = ""
-                if "graded" in att_statuses:
-                    resolved_status = "graded"
-                elif any(st in COMPLETED_SUBMISSION_STATUSES for st in att_statuses):
-                    resolved_status = "submitted"
-                if resolved_status:
+                from core.courses.activity_service import (
+                    resolve_quiz_summary_submission_status,
+                )
+
+                resolved_status = resolve_quiz_summary_submission_status(summary)
+                if resolved_status in COMPLETED_SUBMISSION_STATUSES:
                     await self._sync_resolved_activity_status_async(
                         url,
                         resolved_status,

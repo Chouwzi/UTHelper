@@ -1771,16 +1771,13 @@ class QuizActivityView(_BasePaneActivityView):
         self._current_review = None
         self._title_text.value = summary.title
         if callable(getattr(self, "_on_status_changed", None)) and summary.attempts:
-            from core.activity_status import (
-                COMPLETED_SUBMISSION_STATUSES,
-                normalize_submission_status,
+            from core.activity_status import COMPLETED_SUBMISSION_STATUSES
+            from core.courses.activity_service import (
+                resolve_quiz_summary_submission_status,
             )
 
-            if any(
-                normalize_submission_status(att.state)
-                in COMPLETED_SUBMISSION_STATUSES
-                for att in summary.attempts
-            ):
+            resolved_status = resolve_quiz_summary_submission_status(summary)
+            if resolved_status in COMPLETED_SUBMISSION_STATUSES:
                 quiz_url = (
                     summary.web_url
                     or self._module.web_url
@@ -1788,7 +1785,7 @@ class QuizActivityView(_BasePaneActivityView):
                 )
                 if quiz_url:
                     try:
-                        self._on_status_changed(quiz_url, "submitted")
+                        self._on_status_changed(quiz_url, resolved_status)
                     except Exception:
                         pass
         controls: list[ft.Control] = []

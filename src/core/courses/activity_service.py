@@ -121,6 +121,72 @@ class QuizAttemptInfo:
     review_url: str = ""
     review_permitted: bool = True
     review_notice: str = ""
+    has_grade: bool = False
+    grade_value: Optional[float] = None
+
+
+_UNGRADED_SCORE_VALUES = frozenset({"", "-", "–", "—", "--", "n/a"})
+_UNGRADED_SCORE_PHRASES = (
+    "not yet graded",
+    "chưa được chấm",
+    "chưa chấm",
+    "chưa có điểm",
+    "not graded",
+)
+
+
+def _score_text_has_numeric_grade(score_text: str) -> bool:
+    cleaned = " ".join(str(score_text or "").strip().split())
+    low = cleaned.casefold()
+    if low in _UNGRADED_SCORE_VALUES:
+        return False
+    if any(phrase in low for phrase in _UNGRADED_SCORE_PHRASES):
+        return False
+    return bool(re.search(r"\d", cleaned))
+
+
+def resolve_quiz_summary_submission_status(summary: Any) -> str:
+    """Resolve canonical submission status (``graded``/``submitted``/...) from a quiz summary."""
+    attempts = getattr(summary, "attempts", None) or ()
+    if not attempts:
+        return "unknown"
+    from core.activity_status import (
+        COMPLETED_SUBMISSION_STATUSES,
+        normalize_submission_status,
+    )
+
+    normalized_states = [
+        normalize_submission_status(getattr(att, "state", ""))
+        for att in attempts
+    ]
+    has_completed = any(
+        st in COMPLETED_SUBMISSION_STATUSES for st in normalized_states
+    )
+    has_graded = any(
+        st == "graded"
+        or (
+            st in COMPLETED_SUBMISSION_STATUSES
+            and (
+                getattr(att, "grade_value", None) is not None
+                or bool(getattr(att, "has_grade", False))
+                or _score_text_has_numeric_grade(
+                    str(getattr(att, "score_text", "") or "")
+                )
+            )
+        )
+        for att, st in zip(attempts, normalized_states)
+    )
+    if has_graded:
+        return "graded"
+    if has_completed:
+        return "submitted"
+    if "in_progress" in normalized_states:
+        return "in_progress"
+    if "overdue" in normalized_states:
+        return "overdue"
+    if "abandoned" in normalized_states:
+        return "abandoned"
+    return "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1891,6 +1957,8 @@ class CourseActivityService:
                     review_url=_safe_http_url(review_url),
                     review_permitted=bool(att.review_permitted and review_url),
                     review_notice=str(att.review_notice or ""),
+                    has_grade=att.grade_value is not None,
+                    grade_value=att.grade_value,
                 )
             )
         intro_src = str(getattr(overview, "intro_html", "") or module.description_html or "")
@@ -1975,6 +2043,7 @@ class CourseActivityService:
                         max_sum = quiz_meta.get("sumgrades")
                         max_grade = quiz_meta.get("grade")
                         score_text = ""
+                        grade_val_f: Optional[float] = None
                         if sumgrades is not None:
                             try:
                                 sg_f = float(sumgrades)
@@ -1982,10 +2051,13 @@ class CourseActivityService:
                                 mg_f = float(max_grade) if max_grade is not None else 0.0
                                 if ms_f > 0 and mg_f > 0 and abs(ms_f - mg_f) > 1e-6:
                                     scaled = (sg_f / ms_f) * mg_f
+                                    grade_val_f = scaled
                                     score_text = f"{_format_score_num(scaled)} / {_format_score_num(mg_f)}"
                                 elif max_sum is not None:
+                                    grade_val_f = sg_f
                                     score_text = f"{sumgrades} / {max_sum}"
                                 else:
+                                    grade_val_f = sg_f
                                     score_text = str(sumgrades)
                             except (TypeError, ValueError):
                                 score_text = (
@@ -2011,6 +2083,11 @@ class CourseActivityService:
                                 time_submitted=fin_str,
                                 review_url=rev_url,
                                 review_permitted=bool(rev_url),
+                                has_grade=(
+                                    grade_val_f is not None
+                                    or _score_text_has_numeric_grade(score_text)
+                                ),
+                                grade_value=grade_val_f,
                             )
                         )
                     if attempts:
