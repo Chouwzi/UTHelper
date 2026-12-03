@@ -1249,3 +1249,436 @@ def test_client_download_file_routes_to_session_when_non_ws_and_allows_html_file
         )
         == b"<html><p>Notes</p></html>"
     )
+
+
+def test_rev_sync_1_non_ws_blocks_orchestrator_prefetch_and_controller_post_sync_prefetch(
+    monkeypatch,
+):
+    gate = WsCapabilityGate()
+    gate.record_ws_disabled("https://courses.ut.edu.vn", "enablewsdescription")
+    monkeypatch.setattr(config.settings, "UTH_USERNAME", "2251120001")
+    monkeypatch.setattr(config.settings, "UTH_PASSWORD", "secret")
+    monkeypatch.setattr(config.settings, "UTH_CREDENTIALS_ORIGIN", "https://courses.ut.edu.vn")
+    monkeypatch.setattr(config.settings, "MOODLE_WS_TOKEN", "")
+
+    orch = DataOrchestrator()
+    orch._ws_gate = gate
+    orch.client.set_ws_gate(gate)
+    orch.thnn_client.set_ws_gate(gate)
+
+    html_calls: list[str] = []
+    monkeypatch.setattr(
+        orch.client,
+        "open_session_url",
+        lambda u: html_calls.append(u) or (u, "<div id='region-main'></div>", False),
+    )
+    monkeypatch.setattr(
+        orch.thnn_client,
+        "open_session_url",
+        lambda u: html_calls.append(u) or (u, "<div id='region-main'></div>", False),
+    )
+
+    courses_item = {
+        "url": "https://courses.ut.edu.vn/mod/assign/view.php?id=101",
+        "type": "assignment",
+        "site_identity": "courses",
+        "course_id": 10,
+    }
+    thnn_item = {
+        "url": "https://thnn.ut.edu.vn/mod/quiz/view.php?id=202",
+        "type": "quiz",
+        "site_identity": "thnn",
+        "course_id": 20,
+    }
+
+    # Builder Check #1: 0 background /mod/*/view.php calls in Non-WS mode or on THNN
+    assert orch.prefetch_one_detail(courses_item) is False
+    assert orch.prefetch_one_detail(thnn_item) is False
+    assert orch.prefetch_all_details([courses_item, thnn_item], workers=1) == 0
+    assert html_calls == []
+
+    # Even if courses WS gate is CLOSED, THNN items are skipped in prefetch_all_details
+    open_gate = WsCapabilityGate()
+    orch._ws_gate = open_gate
+    orch.client.set_ws_gate(open_gate)
+    assert orch.prefetch_one_detail(thnn_item) is False
+    assert html_calls == []
+
+    # _warm_card_details_async returns 0 when client exists and MOODLE_WS_TOKEN is empty
+    ctrl = AppController.__new__(AppController)
+    warm_calls = []
+    ctrl.orchestrator = SimpleNamespace(
+        client=SimpleNamespace(moodle_site_origin="https://courses.ut.edu.vn", ws_gate=open_gate),
+        prefetch_all_details=lambda *a, **k: warm_calls.append((a, k)) or 1,
+    )
+    assert (
+        asyncio.run(
+            ctrl._warm_card_details_async(
+                [courses_item],
+                threading.Event(),
+            )
+        )
+        == 0
+    )
+    assert warm_calls == []
+
+
+def test_rev_sync_2_redirected_open_session_url_never_corrupts_quiz_to_not_submitted():
+    now_dt = datetime(2026, 12, 3, 10, 0, 0)
+    curr_ts = int(datetime(2026, 12, 15, 23, 59, 0).timestamp())
+    origin = "https://thnn.ut.edu.vn"
+    parser_calls: list[str] = []
+
+    def parser(html_text: str, final_url: str):
+        parser_calls.append(final_url)
+        return SimpleNamespace(attempts=[], final_grade="")
+
+    def batch(calls):
+        out = []
+        for idx, (fn, args) in enumerate(calls):
+            if fn == "core_session_time_remaining":
+                out.append({"index": idx, "error": False, "data": {"userid": 55, "timeremaining": 3600}})
+            elif fn == "core_course_get_enrolled_courses_by_timeline_classification":
+                out.append({"index": idx, "error": False, "data": {"courses": [{"id": 7, "fullname": "EN"}], "nextoffset": 1}})
+            elif fn == "core_calendar_get_action_events_by_timesort":
+                out.append({"index": idx, "error": False, "data": {"events": [], "moreevents": False}})
+            elif fn == "core_calendar_get_calendar_monthly_view":
+                evs = (
+                    [
+                        {
+                            "id": 9911,
+                            "name": "Redirected Quiz closes",
+                            "modulename": "quiz",
+                            "eventtype": "close",
+                            "timestart": curr_ts,
+                            "timesort": curr_ts,
+                            "url": f"{origin}/mod/quiz/view.php?id=8811",
+                            "course": {"id": 7, "fullname": "EN"},
+                        }
+                    ]
+                    if args["month"] == 12
+                    else []
+                )
+                out.append({"index": idx, "error": False, "data": {"weeks": [{"days": [{"events": evs}]}]}})
+        return out
+
+    class _RedirectTransport(_FakeWebTransport):
+        def open_session_url(self, url: str) -> tuple[str, str, bool]:
+            self.opened_urls.append(url)
+            return ("https://sso.external.example/login", "", True)
+
+    transport = _RedirectTransport(origin, batch_handler=batch, server_date_ts=1_796_292_100)
+    adapter = MoodleWebSyncAdapter(
+        transport,
+        "thnn",
+        is_moodle_45=True,
+        quiz_overview_parser=parser,
+        clock=_FixedClock(now_dt),
+    )
+
+    res = adapter.fetch_site_activities(
+        include_past_due=False,
+        fetch_months=1,
+        last_server_ts=None,
+        force_full_tier2=True,
+    )
+
+    assert parser_calls == []
+    assert res.activities[0]["submission_status"] == "unknown"
+
+
+def test_rev_sync_3_non_monotonic_action_event_pagination_and_short_updates_since_fail_closed():
+    now_dt = datetime(2026, 12, 3, 10, 0, 0)
+    origin = "https://courses.ut.edu.vn"
+    due_ts = int(datetime(2026, 12, 10, 23, 59, 0).timestamp())
+
+    # Page 1 lastid=500 -> Page 2 lastid=200 (lower than 500!) -> Page 3 lastid=900
+    pages = {
+        0: {
+            "events": [
+                {
+                    "id": 500,
+                    "name": "Ev 500",
+                    "modulename": "assign",
+                    "eventtype": "due",
+                    "timestart": due_ts,
+                    "timesort": due_ts,
+                    "url": f"{origin}/mod/assign/view.php?id=500",
+                    "course": {"id": 10, "fullname": "C10"},
+                    "action": {"actionable": True},
+                }
+            ],
+            "moreevents": True,
+            "lastid": 500,
+        },
+        500: {
+            "events": [
+                {
+                    "id": 200,
+                    "name": "Ev 200",
+                    "modulename": "assign",
+                    "eventtype": "due",
+                    "timestart": due_ts + 60,
+                    "timesort": due_ts + 60,
+                    "url": f"{origin}/mod/assign/view.php?id=200",
+                    "course": {"id": 20, "fullname": "C20"},
+                    "action": {"actionable": True},
+                }
+            ],
+            "moreevents": True,
+            "lastid": 200,
+        },
+        200: {
+            "events": [
+                {
+                    "id": 900,
+                    "name": "Ev 900",
+                    "modulename": "assign",
+                    "eventtype": "due",
+                    "timestart": due_ts + 120,
+                    "timesort": due_ts + 120,
+                    "url": f"{origin}/mod/assign/view.php?id=900",
+                    "course": {"id": 30, "fullname": "C30"},
+                    "action": {"actionable": True},
+                }
+            ],
+            "moreevents": False,
+            "lastid": 900,
+        },
+    }
+
+    def batch(calls):
+        out = []
+        for idx, (fn, args) in enumerate(calls):
+            if fn == "core_session_time_remaining":
+                out.append({"index": idx, "error": False, "data": {"userid": 42, "timeremaining": 3600}})
+            elif fn == "core_course_get_enrolled_courses_by_timeline_classification":
+                out.append(
+                    {
+                        "index": idx,
+                        "error": False,
+                        "data": {
+                            "courses": [
+                                {"id": 10, "fullname": "C10"},
+                                {"id": 20, "fullname": "C20"},
+                                {"id": 30, "fullname": "C30"},
+                            ],
+                            "nextoffset": 3,
+                        },
+                    }
+                )
+            elif fn == "core_calendar_get_action_events_by_timesort":
+                after_id = int(args.get("aftereventid") or 0)
+                out.append({"index": idx, "error": False, "data": pages[after_id]})
+            elif fn == "core_calendar_get_calendar_monthly_view":
+                out.append({"index": idx, "error": False, "data": {"weeks": []}})
+            elif fn == "core_course_get_updates_since":
+                # Simulate truncated response: only return 1 item for 3 courses!
+                if idx == 0:
+                    out.append({"index": 0, "error": False, "data": {"instances": [], "warnings": []}})
+        return out
+
+    transport = _FakeWebTransport(
+        origin,
+        batch_handler=batch,
+        html_pages={
+            f"{origin}/mod/assign/index.php?id=20": (
+                f"{origin}/mod/assign/index.php?id=20",
+                '<div id="region-main"><table class="generaltable"><tbody>'
+                '<tr><td><a href="view.php?id=200">Ev 200</a></td><td>10 Dec</td><td>Submitted for grading</td><td>-</td></tr>'
+                "</tbody></table></div>",
+            ),
+            f"{origin}/mod/assign/index.php?id=30": (
+                f"{origin}/mod/assign/index.php?id=30",
+                '<div id="region-main"><table class="generaltable"><tbody>'
+                '<tr><td><a href="view.php?id=900">Ev 900</a></td><td>10 Dec</td><td>Submitted for grading</td><td>10 / 10</td></tr>'
+                "</tbody></table></div>",
+            ),
+        },
+        server_date_ts=1_796_292_500,
+    )
+    adapter = MoodleWebSyncAdapter(transport, "courses", is_moodle_45=False, clock=_FixedClock(now_dt))
+
+    res = adapter.fetch_site_activities(
+        include_past_due=False,
+        fetch_months=1,
+        last_server_ts=1_796_292_000,
+        force_full_tier2=False,
+    )
+
+    by_url = {a["url"]: a for a in res.activities}
+    assert set(by_url) == {
+        f"{origin}/mod/assign/view.php?id=500",
+        f"{origin}/mod/assign/view.php?id=200",
+        f"{origin}/mod/assign/view.php?id=900",
+    }
+    # Course 10 was pruned (instances=[]), while truncated courses 20 & 30 failed closed and hydrated!
+    assert not any("id=10" in u for u in transport.opened_urls)
+    assert by_url[f"{origin}/mod/assign/view.php?id=200"]["submission_status"] == "submitted"
+    assert by_url[f"{origin}/mod/assign/view.php?id=900"]["submission_status"] == "graded"
+
+
+def test_rev_sync_4_hostname_lookalike_per_site_force_full_tier2_and_service_batch(monkeypatch):
+    # Exact hostname check rejects lookalike evilthnn.ut.edu.vn
+    assert (
+        DataOrchestrator._is_thnn_activity(
+            {"url": "https://evilthnn.ut.edu.vn/mod/assign/view.php?id=1"}
+        )
+        is False
+    )
+    assert (
+        DataOrchestrator._is_thnn_activity(
+            {"url": "https://thnn.ut.edu.vn/mod/assign/view.php?id=1"}
+        )
+        is True
+    )
+    assert (
+        DataOrchestrator._is_thnn_activity(
+            {"url": "https://sub.thnn.ut.edu.vn/mod/assign/view.php?id=1"}
+        )
+        is True
+    )
+
+    # Per-site force_full_tier2: deferring thnn preserves pending thnn full reconcile
+    gate = WsCapabilityGate()
+    gate.record_ws_disabled("https://courses.ut.edu.vn", "enablewsdescription")
+    monkeypatch.setattr(config.settings, "UTH_USERNAME", "2251120001")
+    monkeypatch.setattr(config.settings, "UTH_PASSWORD", "secret")
+    monkeypatch.setattr(config.settings, "UTH_CREDENTIALS_ORIGIN", "https://courses.ut.edu.vn")
+    monkeypatch.setattr(config.settings, "MOODLE_WS_TOKEN", "")
+
+    orch = DataOrchestrator()
+    orch._ws_gate = gate
+    orch.client.set_ws_gate(gate)
+    orch.thnn_client.set_ws_gate(gate)
+    orch._force_full_tier2_sites = {"courses", "thnn"}
+
+    def _ok_batch(calls, **_kw):
+        out = []
+        for idx, (fn, _args) in enumerate(calls):
+            if fn == "core_session_time_remaining":
+                out.append({"index": idx, "error": False, "data": {"userid": 42, "timeremaining": 3600}})
+            elif fn == "core_course_get_enrolled_courses_by_timeline_classification":
+                out.append({"index": idx, "error": False, "data": {"courses": [], "nextoffset": 0}})
+            elif fn == "core_calendar_get_action_events_by_timesort":
+                out.append({"index": idx, "error": False, "data": {"events": [], "moreevents": False}})
+            elif fn == "core_calendar_get_calendar_monthly_view":
+                out.append({"index": idx, "error": False, "data": {"weeks": []}})
+        return out
+
+    monkeypatch.setattr(orch.client, "call_ajax_batch", _ok_batch)
+    monkeypatch.setattr(orch.thnn_client, "call_ajax_batch", _ok_batch)
+
+    thnn_lease = quiz_session_key("thnn", "2251120001")
+    with acquire_quiz_session_lease(thnn_lease):
+        assert orch._fetch_via_web_sync() == []
+    # courses reconciled full Tier-2 -> cleared; thnn was deferred -> MUST stay pending!
+    assert "courses" not in orch._force_full_tier2_sites
+    assert "thnn" in orch._force_full_tier2_sites
+
+    # MoodleService._call_ajax_data prefers call_ajax_batch when available
+    batch_calls = []
+
+    class _BatchClient:
+        moodle_site_origin = "https://courses.ut.edu.vn"
+        ws_gate = gate
+
+        def call_ws_api(self, *_a, **_k):
+            raise AssertionError("WS should not be called")
+
+        def call_ajax_batch(self, calls):
+            batch_calls.append(list(calls))
+            return [{"index": 0, "error": False, "data": {"courses": [{"id": 1}]}}]
+
+        def call_ajax_api(self, *_a, **_k):
+            raise AssertionError("call_ajax_batch should be preferred")
+
+    svc = MoodleService(_BatchClient().call_ws_api, client=_BatchClient())
+    assert svc.get_enrolled_courses() == [{"id": 1}]
+    assert len(batch_calls) == 1
+
+
+def test_rev_sync_1b_perform_data_sync_skips_background_prefetch_when_non_ws(monkeypatch):
+    from core.sync_coordinator import FetchOutcome
+
+    gate = WsCapabilityGate()
+    gate.record_ws_disabled("https://courses.ut.edu.vn", "enablewsdescription")
+    monkeypatch.setattr(config.settings, "UTH_USERNAME", "2251120001")
+    monkeypatch.setattr(config.settings, "UTH_PASSWORD", "secret")
+    monkeypatch.setattr(config.settings, "UTH_CREDENTIALS_ORIGIN", "https://courses.ut.edu.vn")
+    monkeypatch.setattr(config.settings, "MOODLE_WS_TOKEN", "")
+
+    closed_prev_month_quiz = {
+        "id": "8101",
+        "title": "Closed Nov Quiz",
+        "course": "CS",
+        "course_name": "CS",
+        "course_id": 10,
+        "deadline": "2026-11-20 23:59:00",
+        "url": "https://courses.ut.edu.vn/mod/quiz/view.php?id=4001",
+        "type": "quiz",
+        "urgency": "overdue",
+        "source": "web_quiz_api",
+        "submission_status": "unknown",
+        "details": {},
+        "site_identity": "courses",
+    }
+
+    async def fake_fetch_outcome(*, force_full_tier2: bool = False):
+        del force_full_tier2
+        return FetchOutcome.complete([closed_prev_month_quiz])
+
+    scheduled_fns = []
+    ctrl = AppController.__new__(AppController)
+    ctrl._is_loading = False
+    ctrl._account_epoch = 1
+    ctrl._sync_generation = 1
+    ctrl._prefetch_epoch = 0
+    ctrl._prefetch_cancel_event = threading.Event()
+    ctrl._card_detail_warm_cancel_event = None
+    ctrl._data_lock = threading.Lock()
+    ctrl._pending_updates = {}
+    ctrl.all_data = []
+    ctrl._skeleton_visible = True
+    ctrl._android_background = None
+    ctrl._telemetry = None
+    ctrl._course_cache_store = None
+    ctrl.notifier = None
+    ctrl.refresh_btn = SimpleNamespace(disabled=False)
+    ctrl.empty_state = SimpleNamespace(visible=False)
+    ctrl.error_state = SimpleNamespace(visible=False)
+    ctrl._data_cache = SimpleNamespace(
+        load=lambda: ([], None),
+        save_server_snapshot=lambda _data: True,
+        load_snapshot=lambda: SimpleNamespace(last_successful_sync_at=None),
+    )
+    ctrl.orchestrator = SimpleNamespace(
+        client=SimpleNamespace(
+            moodle_site_origin="https://courses.ut.edu.vn",
+            ws_gate=gate,
+            can_access_web_session=lambda: True,
+        ),
+        thnn_client=SimpleNamespace(
+            moodle_site_origin="https://thnn.ut.edu.vn",
+            ws_gate=gate,
+            can_access_web_session=lambda: True,
+        ),
+        is_logged_in=True,
+        fetch_activity_outcome_async=fake_fetch_outcome,
+        get_cached_details_snapshot=lambda: {},
+        prefetch_activity_statuses=lambda *_a, **_k: pytest.fail("WS status prefetch must not run in Non-WS"),
+    )
+    ctrl._diag_breadcrumb = lambda *_a, **_k: None
+    ctrl._set_sync_status = lambda *_a, **_k: None
+    ctrl._safe_page_update = lambda *_a, **_k: None
+    ctrl._clear_uth_maintenance_banner = lambda *_a, **_k: None
+    ctrl._update_footer = lambda *_a, **_k: None
+    ctrl._show_snackbar = lambda *_a, **_k: None
+    ctrl._restore_refresh_button = lambda *_a, **_k: None
+    ctrl._clear_skeletons = lambda *_a, **_k: None
+    ctrl._safe_run_task = lambda fn, *a, **k: scheduled_fns.append(getattr(fn, "__name__", str(fn)))
+
+    asyncio.run(ctrl._perform_data_sync("timer"))
+
+    assert "_prefetch_details_async" not in scheduled_fns
+    assert "_warm_card_details_async" not in scheduled_fns

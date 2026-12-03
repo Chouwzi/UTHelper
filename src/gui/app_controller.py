@@ -5926,6 +5926,8 @@ class AppController:
         orch = getattr(self, "orchestrator", None)
         client = getattr(orch, "client", None)
         if client is not None and not is_demo_account(settings.UTH_USERNAME):
+            if not settings.MOODLE_WS_TOKEN:
+                return 0
             origin = getattr(client, "moodle_site_origin", "")
             gate = getattr(client, "ws_gate", None) or getattr(orch, "_ws_gate", None)
             if (
@@ -6599,17 +6601,18 @@ class AppController:
 
             if not _epoch_is_current():
                 return
-            self._prefetch_cancel_event.clear()
-            with self._data_lock:
-                prefetch_copy = status_hydration_candidates(list(self.all_data))
-            if prefetch_copy:
-                self._safe_run_task(
-                    self._prefetch_details_async,
-                    prefetch_copy,
-                    self._prefetch_epoch,
-                )
-            else:
-                self._schedule_card_detail_warmup()
+            if self.should_background_prefetch_details():
+                self._prefetch_cancel_event.clear()
+                with self._data_lock:
+                    prefetch_copy = status_hydration_candidates(list(self.all_data))
+                if prefetch_copy:
+                    self._safe_run_task(
+                        self._prefetch_details_async,
+                        prefetch_copy,
+                        self._prefetch_epoch,
+                    )
+                else:
+                    self._schedule_card_detail_warmup()
             elapsed = time.time() - fetch_start_time
             duration = (
                 "lt_250ms" if elapsed < 0.25

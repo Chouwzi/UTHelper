@@ -69,7 +69,7 @@ class DataOrchestrator:
         self._last_thnn_fetch_ts_by_account: dict[str, float] = {}
         self._last_server_ts_by_site: dict[tuple[str, str], int] = {}
         self._last_full_tier2_at_by_site: dict[tuple[str, str], float] = {}
-        self._force_full_tier2_next: bool = False
+        self._force_full_tier2_sites: set[str] = set()
         self._quiz_overview_parser = None
         self._web_sync_adapters: dict[str, tuple[int, MoodleWebSyncAdapter]] = {}
         self._ws_parallel_timeout: float = 25.0
@@ -154,7 +154,7 @@ class DataOrchestrator:
                         self._last_server_ts_by_site.clear()
                     if hasattr(self, "_last_full_tier2_at_by_site"):
                         self._last_full_tier2_at_by_site.clear()
-            self._force_full_tier2_next = True
+                    self._force_full_tier2_sites = {"courses", "thnn"}
             if hasattr(self, "_detail_lock"):
                 self.clear_detail_cache()
             client = getattr(self, "client", None)
@@ -296,7 +296,7 @@ class DataOrchestrator:
                         self._last_server_ts_by_site.clear()
                     if hasattr(self, "_last_full_tier2_at_by_site"):
                         self._last_full_tier2_at_by_site.clear()
-            self._force_full_tier2_next = True
+                    self._force_full_tier2_sites = {"courses", "thnn"}
             if hasattr(self, "_detail_lock"):
                 self.clear_detail_cache()
             for client_attr in ("client", "thnn_client"):
@@ -368,6 +368,36 @@ class DataOrchestrator:
                 fut.cancel()
             pool.shutdown(wait=False, cancel_futures=True)
 
+    @staticmethod
+    def _is_thnn_activity(activity_data: Dict[str, Any]) -> bool:
+        if (
+            activity_data.get("site_identity") == "thnn"
+            or activity_data.get("source") == "thnn_sync"
+        ):
+            return True
+        raw_url = str(activity_data.get("url") or "").strip()
+        if not raw_url:
+            return False
+        host = (urlsplit(raw_url).hostname or "").casefold()
+        return host == "thnn.ut.edu.vn" or host.endswith(".thnn.ut.edu.vn")
+
+    def _mark_force_full_tier2_for_url(self, url: str) -> None:
+        site_key = "thnn" if self._is_thnn_activity({"url": url}) else "courses"
+        lock = getattr(self, "_thnn_lock", None)
+        if lock is not None:
+            with lock:
+                sites = getattr(self, "_force_full_tier2_sites", None)
+                if not isinstance(sites, set):
+                    sites = set()
+                    self._force_full_tier2_sites = sites
+                sites.add(site_key)
+        else:
+            sites = getattr(self, "_force_full_tier2_sites", None)
+            if not isinstance(sites, set):
+                sites = set()
+                self._force_full_tier2_sites = sites
+            sites.add(site_key)
+
     def update_cached_submission_status(self, url: str, new_status: str):
         """Cập nhật trạng thái nộp bài trực tiếp trong cache để đồng bộ giao diện."""
         canonical_status = normalize_submission_status(new_status)
@@ -382,7 +412,7 @@ class DataOrchestrator:
                     status_data = details.get("status_data", {})
                     if isinstance(status_data, dict):
                         status_data["Trạng thái nộp bài"] = canonical_status
-        self._force_full_tier2_next = True
+        self._mark_force_full_tier2_for_url(url)
 
     def invalidate_detail_cache(self, url: str):
         """Xóa cache chi tiết của một URL cụ thể (khi có tác vụ ghi như nộp/xóa bài)."""
@@ -390,7 +420,7 @@ class DataOrchestrator:
             self._detail_cache.pop(url, None)
             self._detail_cache_saved_at.pop(url, None)
             self._detail_cache_lru.pop(url, None)
-        self._force_full_tier2_next = True
+        self._mark_force_full_tier2_for_url(url)
         logger.debug("Đã invalidate cache chi tiết cho URL: %s", url)
 
     def _get_userid(self) -> Optional[int]:
@@ -533,6 +563,9 @@ class DataOrchestrator:
             last_full_mono = float(
                 self._last_full_tier2_at_by_site.get((account_key, site_key), 0.0)
             )
+            pending_force_site = site_key in getattr(
+                self, "_force_full_tier2_sites", set()
+            )
 
         if self._is_client_quiz_leased(client_obj):
             return SiteSyncResult(
@@ -562,7 +595,7 @@ class DataOrchestrator:
         now_mono = time.monotonic()
         should_force_full = bool(
             force_full_tier2
-            or getattr(self, "_force_full_tier2_next", False)
+            or pending_force_site
             or last_server_ts is None
             or last_full_mono <= 0.0
             or (now_mono - last_full_mono) >= _TIER2_FULL_RECONCILE_INTERVAL_SECONDS
@@ -615,6 +648,8 @@ class DataOrchestrator:
                     self._last_full_tier2_at_by_site[(account_key, site_key)] = (
                         time.monotonic()
                     )
+                    if isinstance(getattr(self, "_force_full_tier2_sites", None), set):
+                        self._force_full_tier2_sites.discard(site_key)
                 if site_key == "courses":
                     if site_result.courses:
                         self._courses_cache = list(site_result.courses)
@@ -670,7 +705,6 @@ class DataOrchestrator:
         if isinstance(thnn_res, SiteSyncResult) and thnn_res.activities:
             combined.extend(thnn_res.activities)
 
-        self._force_full_tier2_next = False
         self.is_logged_in = True
         self._last_fetch_ts = int(time.time())
         logger.info(
@@ -1623,10 +1657,7 @@ class DataOrchestrator:
                 cache_generation = self._detail_cache_generation
 
         try:
-            is_thnn = (
-                activity_data.get("site_identity") == "thnn"
-                or urlsplit(str(url)).netloc.lower().endswith("thnn.ut.edu.vn")
-            )
+            is_thnn = self._is_thnn_activity(activity_data)
             target_client = self.thnn_client if is_thnn else self.client
             demo_mode = is_demo_account(getattr(settings, "UTH_USERNAME", ""))
             ws_usable = (
@@ -1736,10 +1767,7 @@ class DataOrchestrator:
         # Xác định cmid và course_id từ activity_data
         url = str(activity_data.get("url") or "")
         activity_type = activity_data.get("type", "other")
-        if (
-            activity_data.get("site_identity") == "thnn"
-            or urlsplit(url).netloc.lower().endswith("thnn.ut.edu.vn")
-        ):
+        if self._is_thnn_activity(activity_data):
             # Tránh gửi nhầm cmid/course_id của THNN sang Moodle WS của courses.ut.edu.vn.
             return None
         
@@ -2012,6 +2040,7 @@ class DataOrchestrator:
         """
         Prefetch chi tiết một hoạt động vào cache. Trả về True nếu đã cache sẵn hoặc fetch thành công.
         Dùng cho background prefetch - không raise exception.
+        Builder Check #1: tuyệt đối không cào nền HTML ``/mod/*/view.php`` ở chế độ Non-WS hoặc THNN.
         """
         self._sync_account_scope()
         url = activity_data.get("url")
@@ -2019,6 +2048,13 @@ class DataOrchestrator:
             return True
         if not force_refresh and self._get_cached_detail(url) is not None:
             return True
+        is_thnn = self._is_thnn_activity(activity_data)
+        target_client = self.thnn_client if is_thnn else self.client
+        if is_thnn or (
+            not is_demo_account(getattr(settings, "UTH_USERNAME", ""))
+            and not self._is_ws_available_for(target_client)
+        ):
+            return False
         try:
             self.fetch_full_details(activity_data, force_refresh, cache_generation)
             return self._get_cached_detail(url) is not None
@@ -2028,16 +2064,30 @@ class DataOrchestrator:
     def prefetch_all_details(self, activities: List[Dict[str, Any]], workers: int = 4,
                               cancel_flag=None, force_refresh: bool = False) -> int:
         """
-        Prefetch chi tiết tất cả hoạt động bằng ThreadPoolExecutor.
+        Prefetch chi tiết tất cả hoạt động bằng ThreadPoolExecutor (WS mode only).
         cancel_flag: callable trả về True khi cần dừng.
         force_refresh: bỏ qua cache, load lại từ đầu
         Trả về số lượng đã fetch thành công.
         """
         self._sync_account_scope()
+        if not is_demo_account(getattr(settings, "UTH_USERNAME", "")) and not self._is_ws_available_for(
+            self.client
+        ):
+            return 0
         if force_refresh:
-            pending = [a for a in activities if a.get("url")]
+            pending = [
+                a
+                for a in activities
+                if a.get("url") and not self._is_thnn_activity(a)
+            ]
         else:
-            pending = [a for a in activities if a.get("url") and self._get_cached_detail(a["url"]) is None]
+            pending = [
+                a
+                for a in activities
+                if a.get("url")
+                and not self._is_thnn_activity(a)
+                and self._get_cached_detail(a["url"]) is None
+            ]
             
         if not pending:
             return 0

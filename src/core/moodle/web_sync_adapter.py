@@ -713,16 +713,16 @@ class MoodleWebSyncAdapter:
         ]
         page_events = list(events)
         more = bool(first_data.get("moreevents", len(page_events) >= _ACTION_EVENTS_PAGE_LIMIT))
-        after_event_id = 0
+        seen_last_ids: set[int] = set()
         raw_last = first_data.get("lastid")
         if not raw_last and page_events:
             raw_last = page_events[-1].get("id")
         last_id = _coerce_int(raw_last, 0)
 
         for _ in range(_MAX_PAGINATION_PAGES - 1):
-            if not more or last_id <= after_event_id:
+            if not more or last_id <= 0 or last_id in seen_last_ids:
                 break
-            after_event_id = last_id
+            seen_last_ids.add(last_id)
             page_resp = self._transport.call_ajax_batch(
                 [
                     (
@@ -731,7 +731,7 @@ class MoodleWebSyncAdapter:
                             "timesortfrom": timesort_from,
                             "timesortto": timesort_to,
                             "limitnum": _ACTION_EVENTS_PAGE_LIMIT,
-                            "aftereventid": after_event_id,
+                            "aftereventid": last_id,
                         },
                     )
                 ]
@@ -774,8 +774,15 @@ class MoodleWebSyncAdapter:
             for cid in course_ids
         ]
         responses = self._transport.call_ajax_batch(calls)
+        has_seq = isinstance(responses, Sequence) and not isinstance(
+            responses, (str, bytes)
+        )
         changed: set[int] = set()
-        for cid, resp in zip(course_ids, responses):
+        for idx, cid in enumerate(course_ids):
+            if not has_seq or idx >= len(responses):
+                changed.add(cid)
+                continue
+            resp = responses[idx]
             if not isinstance(resp, Mapping) or resp.get("error"):
                 changed.add(cid)
                 continue
@@ -819,8 +826,10 @@ class MoodleWebSyncAdapter:
         fallback_cmids: list[int] = []
 
         try:
-            final_url, html_text, _ = self._transport.open_session_url(index_url)
-            soup = BeautifulSoup(html_text or "", "html.parser")
+            final_url, html_text, redirected = self._transport.open_session_url(index_url)
+            if redirected or not html_text:
+                return
+            soup = BeautifulSoup(html_text, "html.parser")
             root = soup.select_one("#region-main") or soup
             for tr in root.select("table tr"):
                 if tr.find("th") is not None and tr.find("td") is None:
@@ -897,8 +906,10 @@ class MoodleWebSyncAdapter:
                 continue
             view_url = f"{origin}/mod/assign/view.php?id={cmid}"
             try:
-                _furl, view_html, _ = self._transport.open_session_url(view_url)
-                soup = BeautifulSoup(view_html or "", "html.parser")
+                _furl, view_html, redirected = self._transport.open_session_url(view_url)
+                if redirected or not view_html:
+                    continue
+                soup = BeautifulSoup(view_html, "html.parser")
                 root = soup.select_one("#region-main") or soup
                 v_status, v_status_data, v_grade = _parse_assign_view_status_table(root)
                 if v_status != "unknown":
@@ -922,7 +933,9 @@ class MoodleWebSyncAdapter:
     ) -> None:
         view_url = f"{origin}/mod/quiz/view.php?id={cmid}"
         try:
-            final_url, html_text, _ = self._transport.open_session_url(view_url)
+            final_url, html_text, redirected = self._transport.open_session_url(view_url)
+            if redirected or not html_text:
+                return
             if self._quiz_overview_parser is not None:
                 parsed = self._quiz_overview_parser(html_text, final_url)
                 status, grade_text = _resolve_status_from_quiz_parser_result(parsed)
@@ -996,8 +1009,10 @@ class MoodleWebSyncAdapter:
         index_url = f"{origin}/mod/quiz/index.php?id={course_id}"
         graded_cmids: set[int] = set()
         try:
-            final_url, html_text, _ = self._transport.open_session_url(index_url)
-            soup = BeautifulSoup(html_text or "", "html.parser")
+            final_url, html_text, redirected = self._transport.open_session_url(index_url)
+            if redirected or not html_text:
+                return
+            soup = BeautifulSoup(html_text, "html.parser")
             root = soup.select_one("#region-main") or soup
 
             for table in root.select("table"):

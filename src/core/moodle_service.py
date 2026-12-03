@@ -52,6 +52,17 @@ class MoodleService:
         return True
 
     def _call_ajax_data(self, function: str, **params: Any) -> Any:
+        batch_fn = getattr(self._client, "call_ajax_batch", None)
+        if callable(batch_fn):
+            batch_res = batch_fn([(function, params)])
+            if (
+                isinstance(batch_res, list)
+                and batch_res
+                and isinstance(batch_res[0], dict)
+                and not batch_res[0].get("error")
+            ):
+                return batch_res[0].get("data")
+            return None
         ajax_fn = getattr(self._client, "call_ajax_api", None)
         if not callable(ajax_fn):
             return None
