@@ -1056,3 +1056,158 @@ def test_cross_slice_calendar_portal_403_maintenance_triggers_app_banner_preserv
     finally:
         clear_global_webview_occlusion()
 
+
+def test_maintenance_passive_jsd_detected_but_subpath_403_verified_against_login_root(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "MOODLE_BASE_URL", "https://courses.ut.edu.vn")
+    monkeypatch.setattr(settings, "UTH_USERNAME", "2251120001")
+    monkeypatch.setattr(settings, "UTH_PASSWORD", "secret-pass")
+    monkeypatch.setattr(settings, "UTH_CREDENTIALS_ORIGIN", "https://courses.ut.edu.vn")
+    monkeypatch.setattr(settings, "MOODLE_WS_TOKEN", "ws-token")
+    monkeypatch.setattr(settings, "MOODLE_WS_TOKEN_ORIGIN", "https://courses.ut.edu.vn")
+    monkeypatch.setattr(settings, "MOODLE_WS_TOKEN_USERNAME", "2251120001")
+
+    # 1. Real 01h00-04h00 HTML with Cloudflare's passive jsd/main.js beacon MUST be detected.
+    html_with_passive_jsd = (
+        LIVE_UTH_403_MAINTENANCE_HTML
+        + "<script>(function(){var s=document.createElement('script');"
+        "s.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';})();</script>"
+    )
+    notice_real = detect_uth_maintenance(
+        status=403,
+        body=html_with_passive_jsd,
+        content_type="text/html; charset=UTF-8",
+        source="courses",
+        now_utc=datetime(2026, 12, 3, 19, 5, 0, tzinfo=timezone.utc),
+    )
+    assert notice_real is not None
+    assert notice_real.source == "courses"
+
+    # 2. Active interactive Cloudflare challenge path (/cdn-cgi/challenge-platform/h/ or orchestrate/chl_page) -> None.
+    active_cf_html = (
+        "<html><head><title>Hệ thống tạm ngưng</title></head><body>"
+        "<script src='/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1'></script>"
+        "</body></html>"
+    )
+    notice_active_cf = detect_uth_maintenance(
+        status=403,
+        body=active_cf_html,
+        content_type="text/html; charset=UTF-8",
+        source="courses",
+    )
+    assert notice_active_cf is None
+
+    # 3. Subpath /webservice/rest/server.php 403 when GET /login/index.php returns 200 OK -> NOT maintenance (cached 30s).
+    probe_urls: list[str] = []
+    login_mode = {"state": "up"}
+
+    def fake_urlopen(req, timeout=15):
+        del timeout
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url.endswith("/login/index.php"):
+            probe_urls.append(url)
+            if login_mode["state"] == "up":
+                headers = Message()
+                headers["Content-Type"] = "text/html; charset=utf-8"
+                raw = b"<html><head><title>Log in</title></head><body><form></form></body></html>"
+                return SimpleNamespace(
+                    status=200,
+                    headers=headers,
+                    info=lambda: headers,
+                    geturl=lambda: url,
+                    read=lambda _amt=-1: raw,
+                    close=lambda: None,
+                )
+            if login_mode["state"] == "timeout":
+                raise TimeoutError("root probe timed out")
+            raise _make_http_error(url, 403, html_with_passive_jsd, gzip_compress=True)
+        raise _make_http_error(url, 403, html_with_passive_jsd, gzip_compress=True)
+
+    monkeypatch.setattr("core.client._urlopen", fake_urlopen)
+
+    client = MoodleClient(base_url="https://courses.ut.edu.vn")
+    assert client.call_ws_api("core_webservice_get_site_info") is None
+    assert client.last_maintenance_notice is None
+    assert len(probe_urls) == 1
+
+    # Second subpath 403 hits 30s "up" cache -> 0 extra root probes.
+    assert client.call_ws_api("core_webservice_get_site_info") is None
+    assert client.last_maintenance_notice is None
+    assert len(probe_urls) == 1
+
+    # 4. Root probe timeout fails safe (does NOT fabricate maintenance).
+    client_timeout = MoodleClient(base_url="https://courses.ut.edu.vn")
+    login_mode["state"] = "timeout"
+    assert client_timeout.call_ws_api("core_webservice_get_site_info") is None
+    assert client_timeout.last_maintenance_notice is None
+
+    # 5. When /login/index.php ALSO returns 403 maintenance HTML with passive jsd -> confirmed maintenance!
+    client_down = MoodleClient(base_url="https://courses.ut.edu.vn")
+    login_mode["state"] = "maintenance"
+    assert client_down.call_ws_api("core_webservice_get_site_info") is None
+    assert client_down.last_maintenance_notice is not None
+    assert client_down.last_maintenance_notice.source == "courses"
+
+    # 6. Direct root /login/index.php 403 promotes immediately without firing a recursive root probe.
+    probe_urls.clear()
+    client_root = MoodleClient(base_url="https://courses.ut.edu.vn")
+    root_err = _make_http_error(
+        "https://courses.ut.edu.vn/login/index.php",
+        403,
+        html_with_passive_jsd,
+        gzip_compress=True,
+    )
+    try:
+        direct_notice = client_root._inspect_http_error_for_maintenance(
+            root_err, "https://courses.ut.edu.vn/login/index.php"
+        )
+    finally:
+        root_err.close()
+    assert direct_notice is not None
+    assert probe_urls == []
+
+    # 7. SingleFlight coalesces concurrent subpath 403 probes into 1 /login/index.php GET.
+    probe_urls.clear()
+    login_mode["state"] = "up"
+    sf_barrier = threading.Barrier(2)
+
+    def slow_up_urlopen(req, timeout=15):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url.endswith("/login/index.php"):
+            import time as _time
+
+            _time.sleep(0.05)
+        return fake_urlopen(req, timeout=timeout)
+
+    monkeypatch.setattr("core.client._urlopen", slow_up_urlopen)
+    client_sf = MoodleClient(base_url="https://courses.ut.edu.vn")
+    sf_results: list[object] = []
+
+    def sf_worker() -> None:
+        sf_barrier.wait()
+        err = _make_http_error(
+            "https://courses.ut.edu.vn/webservice/rest/server.php",
+            403,
+            html_with_passive_jsd,
+            gzip_compress=True,
+        )
+        try:
+            sf_results.append(
+                client_sf._inspect_http_error_for_maintenance(
+                    err, "https://courses.ut.edu.vn/webservice/rest/server.php"
+                )
+            )
+        finally:
+            err.close()
+
+    t1 = threading.Thread(target=sf_worker)
+    t2 = threading.Thread(target=sf_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert sf_results == [None, None]
+    assert len(probe_urls) == 1
+
+

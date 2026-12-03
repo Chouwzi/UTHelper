@@ -433,6 +433,12 @@ def _read_html_response_bytes(response, max_bytes: int = 2 * 1024 * 1024) -> byt
         if len(out) > max_bytes or (decompressor.unconsumed_tail and len(out) >= max_bytes):
             raise ValueError("Moodle web response was too large")
         if decompressor.eof:
+            # Drain trailing HTTP chunked EOF terminator (0\r\n\r\n) so HTTPResponse.isclosed()
+            # flips True and Keep-Alive can safely reuse the socket.
+            try:
+                response.read(1)
+            except Exception:
+                pass
             break
     try:
         tail = decompressor.flush((max_bytes + 1) - len(out))
@@ -746,8 +752,163 @@ class MoodleClient:
         self._record_session_login_error("maintenance")
         return notice
 
+    _MAINT_ROOT_PATHS = frozenset({"", "/", "/login/index.php"})
+    _MAINT_PROBE_UP_TTL = 30.0
+    _MAINT_PROBE_DOWN_TTL = 15.0
+    _MAINT_PROBE_TIMEOUT = 5.0
+    _MAINT_PROBE_MAX_BYTES = 65536
+
+    def _get_maint_probe_state(
+        self,
+    ) -> tuple[
+        threading.Lock,
+        dict[str, tuple[float, Optional[MaintenanceNotice]]],
+        dict[str, threading.Event],
+    ]:
+        lock = self._get_lock("_maint_probe_lock")
+        cache = getattr(self, "_maint_probe_cache", None)
+        if cache is None:
+            cache = {}
+            self._maint_probe_cache = cache
+        inflight = getattr(self, "_maint_probe_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._maint_probe_inflight = inflight
+        return lock, cache, inflight
+
+    @classmethod
+    def _is_maintenance_root_path(cls, url: str) -> bool:
+        raw = str(url or "").strip()
+        if not raw:
+            return True
+        parsed = urllib.parse.urlsplit(raw)
+        return parsed.path in cls._MAINT_ROOT_PATHS
+
+    def _confirm_site_wide_maintenance(self, origin: str) -> Optional[MaintenanceNotice]:
+        """Verify a subpath 403 against ``GET {origin}/login/index.php`` without recursion."""
+        norm_origin = _url_origin(origin)
+        if not norm_origin or self._is_demo_mode():
+            return None
+
+        meta = self._get_open_session_meta_local()
+        if getattr(meta, "_in_maint_probe", False):
+            return None
+
+        lock, cache, inflight = self._get_maint_probe_state()
+        now = time.monotonic()
+        owned_event: threading.Event | None = None
+        wait_event: threading.Event | None = None
+        with lock:
+            cached = cache.get(norm_origin)
+            if cached is not None and now < cached[0]:
+                return cached[1]
+            wait_event = inflight.get(norm_origin)
+            if wait_event is None:
+                owned_event = threading.Event()
+                inflight[norm_origin] = owned_event
+
+        if wait_event is not None:
+            wait_event.wait()
+            with lock:
+                cached = cache.get(norm_origin)
+                if cached is not None and time.monotonic() < cached[0]:
+                    return cached[1]
+            return None
+
+        assert owned_event is not None
+        probe_url = f"{norm_origin}/login/index.php"
+        probe_req = urllib.request.Request(
+            probe_url,
+            headers={
+                "User-Agent": _DEFAULT_UA,
+                "Accept": "text/html",
+                "Accept-Encoding": "gzip",
+            },
+            method="GET",
+        )
+        confirmed: Optional[MaintenanceNotice] = None
+        should_cache = False
+        cache_ttl = self._MAINT_PROBE_UP_TTL
+        meta._in_maint_probe = True
+        try:
+            resp = None
+            try:
+                resp = _urlopen(probe_req, timeout=self._MAINT_PROBE_TIMEOUT)
+                probe_status = int(getattr(resp, "status", 200) or 200)
+                probe_body, probe_ct = read_bounded_error_body(
+                    resp, max_bytes=self._MAINT_PROBE_MAX_BYTES
+                )
+            finally:
+                if resp is not None:
+                    _close_response_quietly(resp)
+            detected = detect_uth_maintenance(
+                status=probe_status,
+                body=probe_body,
+                content_type=probe_ct,
+                source=self._maintenance_source(probe_url),
+            )
+            if detected is not None:
+                confirmed = detected
+                cache_ttl = self._MAINT_PROBE_DOWN_TTL
+            should_cache = True
+        except urllib.error.HTTPError as probe_exc:
+            try:
+                probe_body, probe_ct = read_bounded_error_body(
+                    probe_exc, max_bytes=self._MAINT_PROBE_MAX_BYTES
+                )
+            finally:
+                _close_response_quietly(probe_exc)
+            if probe_exc.code in (403, 502, 503):
+                detected = detect_uth_maintenance(
+                    status=int(probe_exc.code),
+                    body=probe_body,
+                    content_type=probe_ct,
+                    source=self._maintenance_source(probe_url),
+                )
+                if detected is not None:
+                    confirmed = detected
+                    cache_ttl = self._MAINT_PROBE_DOWN_TTL
+            should_cache = True
+        except Exception:
+            # Fail-safe on timeout/network failure: never fabricate maintenance from a subpath 403.
+            confirmed = None
+            should_cache = False
+        finally:
+            meta._in_maint_probe = False
+            with lock:
+                if should_cache:
+                    cache[norm_origin] = (time.monotonic() + cache_ttl, confirmed)
+                if inflight.get(norm_origin) is owned_event:
+                    inflight.pop(norm_origin, None)
+                owned_event.set()
+        return confirmed
+
     def _clear_maintenance(self) -> None:
         self.last_maintenance_notice = None
+        origin = self.moodle_site_origin
+        if origin:
+            lock, cache, _ = self._get_maint_probe_state()
+            with lock:
+                cached = cache.get(origin)
+                if cached is not None and cached[1] is not None:
+                    cache.pop(origin, None)
+
+    def _confirm_subpath_maintenance_if_needed(
+        self,
+        *,
+        status: int,
+        notice: MaintenanceNotice,
+        url: str,
+    ) -> Optional[MaintenanceNotice]:
+        if status != 403 or self._is_maintenance_root_path(url):
+            return self._record_maintenance(notice)
+        origin = _url_origin(url) or self.moodle_site_origin
+        if not origin:
+            return None
+        confirmed = self._confirm_site_wide_maintenance(origin)
+        if confirmed is not None:
+            return self._record_maintenance(confirmed)
+        return None
 
     def _inspect_http_error_for_maintenance(
         self, exc: urllib.error.HTTPError, url: str = ""
@@ -755,15 +916,23 @@ class MoodleClient:
         if exc.code not in (403, 502, 503):
             return None
         err_body, err_ct = read_bounded_error_body(exc)
+        target_url = (
+            url
+            or str(getattr(exc, "url", "") or getattr(exc, "filename", "") or "")
+        )
         notice = detect_uth_maintenance(
             status=exc.code,
             body=err_body,
             content_type=err_ct,
-            source=self._maintenance_source(url),
+            source=self._maintenance_source(target_url),
         )
-        if notice is not None:
-            self._record_maintenance(notice)
-        return notice
+        if notice is None:
+            return None
+        return self._confirm_subpath_maintenance_if_needed(
+            status=int(exc.code),
+            notice=notice,
+            url=target_url,
+        )
 
     def _inspect_payload_for_maintenance(
         self,
@@ -781,7 +950,11 @@ class MoodleClient:
                 source=self._maintenance_source(url),
             )
             if notice is not None:
-                return self._record_maintenance(notice)
+                return self._confirm_subpath_maintenance_if_needed(
+                    status=int(status),
+                    notice=notice,
+                    url=url,
+                )
         if 200 <= status < 400:
             self._clear_maintenance()
         return None
@@ -1569,7 +1742,11 @@ class MoodleClient:
                         source=self._maintenance_source(target_url),
                     )
                     if maint_notice is not None:
-                        self._record_maintenance(maint_notice)
+                        self._confirm_subpath_maintenance_if_needed(
+                            status=int(exc.code),
+                            notice=maint_notice,
+                            url=str(exc.geturl() or target_url),
+                        )
                     return int(exc.code), str(exc.geturl() or target_url), err_ct, err_body
                 finally:
                     exc.close()

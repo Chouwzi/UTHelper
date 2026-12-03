@@ -46,7 +46,8 @@ _PAREN_NOTE_RE = re.compile(r"\([^)]*\)")
 _CLOUDFLARE_CHALLENGE_MARKERS: tuple[str, ...] = (
     "_cf_chl_opt",
     "cf-browser-verification",
-    "cdn-cgi/challenge-platform",
+    "cdn-cgi/challenge-platform/h/",
+    "orchestrate/chl_page",
     "just a moment...",
     "attention required! | cloudflare",
 )
