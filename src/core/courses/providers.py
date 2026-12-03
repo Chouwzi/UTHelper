@@ -811,7 +811,7 @@ class ThnnCourseProvider:
         )
 
     def fetch_course_grades(self, course_id: int) -> list[CourseGradeItem]:
-        """Parse THNN user gradebook HTML from ``/grade/report/user/index.php``."""
+        """Parse THNN user gradebook HTML via the unified 4.3/4.5 gradebook scraper."""
         if self._client is None:
             return []
         base = self._base_url()
@@ -824,53 +824,9 @@ class ThnnCourseProvider:
         if redirected_cross_origin or not html_text:
             return []
 
-        soup = BeautifulSoup(html_text, BS4_PARSER)
-        table = soup.select_one("table.user-grade")
-        if table is None:
-            return []
+        from core.course_grade_scraper import parse_course_grade_report
 
-        def _cell_text(row: Any, selector: str) -> str:
-            cell = row.select_one(selector)
-            if cell is None:
-                return ""
-            return " ".join(cell.get_text(" ", strip=True).split())
-
-        grades: list[CourseGradeItem] = []
-        for idx, row in enumerate(table.select("tbody tr")):
-            classes = {str(cls) for cls in (row.get("class") or [])}
-            name_cell = row.select_one("th.column-itemname, td.column-itemname")
-            if name_cell is None:
-                continue
-            item_name = " ".join(name_cell.get_text(" ", strip=True).split())
-            if not item_name:
-                continue
-            grade_val = _cell_text(row, "td.column-grade")
-            range_val = _cell_text(row, "td.column-range")
-            pct_val = _cell_text(row, "td.column-percentage")
-            weight_val = _cell_text(row, "td.column-weight")
-            feedback_val = _cell_text(row, "td.column-feedback")
-            # Skip pure category header rows that carry neither grade nor range nor percentage
-            is_course_total = "level1" in classes and "baggt" in classes
-            if not any((grade_val, range_val, pct_val, weight_val, feedback_val)) and not is_course_total:
-                continue
-            item_module = (
-                "course"
-                if is_course_total
-                else ("category" if "baggt" in classes else "mod")
-            )
-            grades.append(
-                CourseGradeItem(
-                    id=idx + 1,
-                    item_name=item_name,
-                    item_module=item_module,
-                    grade_formatted=grade_val or "-",
-                    range_formatted=range_val,
-                    percentage=pct_val,
-                    weight=weight_val,
-                    feedback_html=_sanitize_course_html(feedback_val),
-                )
-            )
-        return grades
+        return parse_course_grade_report(html_text, course_id=int(course_id)).to_course_grade_items()
 
     def download_file(
         self,

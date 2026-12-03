@@ -4,11 +4,13 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from pathlib import Path
+import re
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from core.maintenance import MaintenanceNotice, UthMaintenanceError
 from core.safe_file_io import SafeFileIO
@@ -35,6 +37,45 @@ class ScheduleAuthenticationError(RuntimeError):
     """Credential rejection recognized by schedule coordinators."""
 
 
+_SENSITIVE_PORTAL_QUERY_KEYS = frozenset({"token", "access_token", "jwt", "sesskey"})
+_RAW_JWT_QUERY_RE = re.compile(
+    r"([?&])(?:token|access_token|jwt|sesskey)=[^&#\s]*",
+    re.IGNORECASE,
+)
+
+
+def sanitize_portal_link(url: str) -> str:
+    """Strip Portal ``?token=...`` JWTs while preserving non-secret parameters like ``idnumber``."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        filtered_query = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if k.strip().casefold() not in _SENSITIVE_PORTAL_QUERY_KEYS
+        ]
+        cleaned_fragment = parsed.fragment
+        if cleaned_fragment and any(
+            f"{sk}=" in cleaned_fragment.casefold()
+            for sk in _SENSITIVE_PORTAL_QUERY_KEYS
+        ):
+            cleaned_fragment = _RAW_JWT_QUERY_RE.sub("", f"?{cleaned_fragment}").lstrip("?&")
+        return urlunsplit(
+            (
+                parsed.scheme,
+                parsed.netloc,
+                parsed.path,
+                urlencode(filtered_query, doseq=True),
+                cleaned_fragment,
+            )
+        )
+    except ValueError:
+        cleaned = _RAW_JWT_QUERY_RE.sub(r"\1", raw)
+        return re.sub(r"[?&]+$", "", cleaned)
+
+
 @dataclass(frozen=True)
 class ClassSession:
     session_id: str
@@ -48,9 +89,9 @@ class ClassSession:
     period_end: int | None
     cancelled: bool
     note: str
-    # Not persisted: Portal links embed short-lived personal tokens.
-    link: str = ""
-    meeting_url: str = ""
+    # Not persisted or exposed in repr: Portal links may carry short-lived personal JWTs.
+    link: str = field(default="", repr=False)
+    meeting_url: str = field(default="", repr=False)
     subject_code: str = ""
     lecturer: str = ""
     has_outline: bool = False
@@ -286,8 +327,8 @@ def parse_portal_week(
         session = sessions[0]
         session = replace(
             session,
-            link=str(row.get("link") or "").strip(),
-            meeting_url=str(row.get("text1") or "").strip(),
+            link=sanitize_portal_link(str(row.get("link") or "").strip()),
+            meeting_url=sanitize_portal_link(str(row.get("text1") or "").strip()),
             subject_code=str(row.get("maMonHoc") or "").strip(),
             lecturer=str(row.get("giangVien") or "").strip(),
             has_outline=bool(row.get("haveOutlineFile")),

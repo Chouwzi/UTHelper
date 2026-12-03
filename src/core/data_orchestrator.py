@@ -452,18 +452,69 @@ class DataOrchestrator:
             return courses, changes
 
     def check_grade_changes(self) -> List:
-        """Check for grade changes using GradeMonitor.
+        """Check for grade changes across both ``courses`` and ``thnn`` sites.
 
-        Returns:
-            List of GradeChange objects if changes detected, empty list otherwise.
+        Uses ``/grade/report/overview/index.php`` over authenticated web session on
+        ``thnn`` and on ``courses`` whenever Web Services are unavailable, while
+        strictly respecting each site's ``QuizSessionLease`` and
+        ``InteractiveWebSessionLease``.
         """
         self._sync_account_scope()
-        userid = self._get_userid()
-        if userid is None:
-            return []
-        return self.grade_monitor.check_for_changes(
-            self.moodle_service, userid
+        all_changes: List = []
+
+        # 1. courses.ut.edu.vn
+        courses_client = getattr(self, "client", None)
+        courses_origin = (
+            str(getattr(courses_client, "moodle_site_origin", "") or "").strip()
+            if courses_client is not None
+            else ""
         )
+        ws_gate = getattr(courses_client, "ws_gate", None) if courses_client is not None else None
+        ws_available = (
+            ws_gate is None or not courses_origin or bool(ws_gate.is_ws_available(courses_origin))
+        )
+
+        if ws_available:
+            userid = self._get_userid()
+            if userid is not None:
+                all_changes.extend(
+                    self.grade_monitor.check_for_changes(
+                        self.moodle_service, userid, site_id="courses"
+                    )
+                )
+            elif courses_client is not None:
+                can_web_fn = getattr(courses_client, "can_access_web_session", None)
+                if not callable(can_web_fn) or can_web_fn():
+                    all_changes.extend(
+                        self.grade_monitor.check_web_overview_changes(
+                            courses_client, site_id="courses"
+                        )
+                    )
+        elif courses_client is not None:
+            can_web_fn = getattr(courses_client, "can_access_web_session", None)
+            if not callable(can_web_fn) or can_web_fn():
+                all_changes.extend(
+                    self.grade_monitor.check_web_overview_changes(
+                        courses_client, site_id="courses"
+                    )
+                )
+
+        # 2. thnn.ut.edu.vn
+        thnn_client = getattr(self, "thnn_client", None)
+        if thnn_client is not None:
+            can_thnn_fn = getattr(
+                thnn_client,
+                "can_access_web_session",
+                getattr(thnn_client, "can_authenticate_html_session", None),
+            )
+            if not callable(can_thnn_fn) or can_thnn_fn():
+                all_changes.extend(
+                    self.grade_monitor.check_web_overview_changes(
+                        thnn_client, site_id="thnn"
+                    )
+                )
+
+        return all_changes
     
 
     def _should_sync_thnn(self, now_ts: float) -> bool:
