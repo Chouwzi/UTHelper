@@ -1343,14 +1343,22 @@ class DataOrchestrator:
 
         try:
             # WS API (stateless, không kick browser)
-            if settings.MOODLE_WS_TOKEN or (
-                is_demo_account(getattr(settings, "UTH_USERNAME", ""))
-                and bool(
-                    getattr(
-                        getattr(self, "client", None),
-                        "has_site_credentials",
-                        False,
-                    )
+            ws_available = True
+            client_obj = getattr(self, "client", None)
+            ws_gate = getattr(client_obj, "ws_gate", None)
+            if ws_gate is not None and callable(getattr(ws_gate, "is_ws_available", None)):
+                origin = getattr(client_obj, "moodle_site_origin", "") or ""
+                if origin:
+                    try:
+                        ws_available = bool(ws_gate.is_ws_available(origin))
+                    except Exception:
+                        ws_available = True
+
+            if ws_available and (
+                settings.MOODLE_WS_TOKEN
+                or (
+                    is_demo_account(getattr(settings, "UTH_USERNAME", ""))
+                    and bool(getattr(client_obj, "has_site_credentials", False))
                 )
             ):
                 ws_result = self._fetch_detail_via_ws(activity_data)
@@ -1358,7 +1366,12 @@ class DataOrchestrator:
                     self._set_cached_detail(url, ws_result, cache_generation)
                     return ws_result
 
-            logger.debug("WS API không lấy được chi tiết cho %s.", url)
+            web_result = self._fetch_detail_via_web(activity_data)
+            if web_result:
+                self._set_cached_detail(url, web_result, cache_generation)
+                return web_result
+
+            logger.debug("WS/Web API không lấy được chi tiết cho %s.", url)
             return activity_data
         finally:
             if owned_inflight is not None:
@@ -1366,6 +1379,66 @@ class DataOrchestrator:
                     if self._detail_inflight.get(url) is owned_inflight:
                         self._detail_inflight.pop(url, None)
                     owned_inflight.set()
+
+    def _fetch_detail_via_web(self, activity_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Fetch assignment detail + prefetched SubmissionSnapshot in ONE GET view.php."""
+        url = str(activity_data.get("url") or "").strip()
+        if not url:
+            return None
+        if self._detail_module_name(activity_data) != "assign":
+            return None
+        cmid = self._extract_cmid_from_activity(activity_data)
+        if not cmid:
+            return None
+
+        is_thnn = (
+            activity_data.get("site_identity") == "thnn"
+            or urlsplit(url).netloc.lower().endswith("thnn.ut.edu.vn")
+        )
+        site_client = (
+            getattr(self, "thnn_client", None)
+            if is_thnn
+            else getattr(self, "client", None)
+        )
+        if site_client is None or not callable(getattr(site_client, "open_session_url", None)):
+            return None
+        can_access = getattr(site_client, "can_access_web_session", None)
+        if callable(can_access):
+            try:
+                if not can_access():
+                    return None
+            except Exception:
+                return None
+
+        try:
+            final_url, html_text, untrusted = site_client.open_session_url(url)
+        except Exception as exc:
+            logger.debug("Web assignment detail fetch error for %s: %s", url, exc)
+            return None
+        if untrusted or not html_text:
+            return None
+
+        from core.moodle.submission_web_gateway import parse_assign_view_details
+
+        parsed = parse_assign_view_details(html_text, final_url or url, int(cmid))
+        result = dict(activity_data)
+        existing_details = result.get("details")
+        details = dict(existing_details) if isinstance(existing_details, dict) else {}
+        if parsed.get("description_html"):
+            details["description_html"] = parsed["description_html"]
+        if parsed.get("intro_attachments"):
+            details["intro_attachments"] = parsed["intro_attachments"]
+        if parsed.get("status_data"):
+            details["status_data"] = parsed["status_data"]
+        if parsed.get("time_remaining_text"):
+            details["time_remaining_text"] = parsed["time_remaining_text"]
+        details["prefetched_snapshot"] = parsed["prefetched_snapshot"]
+        result["details"] = details
+
+        canonical = parsed.get("submission_status")
+        if canonical and normalize_submission_status(canonical) != "unknown":
+            result["submission_status"] = normalize_submission_status(canonical)
+        return result
     
     def _fetch_detail_via_ws(self, activity_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Lấy chi tiết bài tập qua WS API - không cần session, không kick browser."""

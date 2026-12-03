@@ -4999,7 +4999,23 @@ class MoodleClient:
                     return False
             if before_commit is not None and not before_commit():
                 return False
-            self._open_html(action_url, data=remove_fields)
+            post_url, post_html = self._open_html(action_url, data=remove_fields)
+            if self._is_html_session_expired(post_url, post_html):
+                return False
+            low_html = (post_html or "").casefold()
+            if any(
+                marker in low_html
+                for marker in (
+                    'id="mform1"',
+                    "invalid-feedback",
+                    "alert-danger",
+                    "id_error_",
+                    'value="removesubmission"',
+                )
+            ):
+                return False
+            if urllib.parse.urlsplit(post_url).path != "/mod/assign/view.php":
+                return False
             return True
         except Exception as exc:
             logger.warning(

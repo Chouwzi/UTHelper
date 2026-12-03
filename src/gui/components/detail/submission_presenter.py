@@ -35,6 +35,7 @@ _ERROR_MESSAGES = {
     SubmissionErrorCode.LOCAL_FILE_READ_FAILED: "Không thể đọc an toàn file đã chọn.",
     SubmissionErrorCode.DRAFT_ALLOCATION_FAILED: "Moodle không thể tạo vùng lưu tạm.",
     SubmissionErrorCode.UPLOAD_FAILED: "Không thể tải một file lên Moodle.",
+    SubmissionErrorCode.UPLOAD_CANCELLED: "Đã hủy tải tệp lên Moodle.",
     SubmissionErrorCode.SAVE_REJECTED: "Moodle từ chối lưu bài nộp.",
     SubmissionErrorCode.REMOVE_REJECTED: (
         "Moodle từ chối xóa toàn bộ bài nộp. Hãy đăng nhập lại và thử lại."
