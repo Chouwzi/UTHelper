@@ -1533,3 +1533,178 @@ def test_review_finding6_intro_actions_ignored_empty_html_onlinetext_and_demo_dr
     assert res_demo.ok is False
     assert res_demo.issue is not None
     assert res_demo.issue.code == SubmissionErrorCode.DEMO_READ_ONLY
+
+
+def test_assign_view_status_data_dedupes_and_excludes_file_and_due_blobs_en_and_vi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import config
+    from core.data_orchestrator import DataOrchestrator
+    from core.moodle.web_sync_adapter import parse_activity_detail_html
+    from core.moodle.capability_gate import WsCapabilityGate
+
+    en_url = f"{COURSES_ORIGIN}/mod/assign/view.php?id=701"
+    en_html = f"""
+    <div id="region-main">
+      <div data-region="activity-dates">
+        <div><strong>Opened:</strong> Wednesday, 3 December 2025, 12:00 AM</div>
+        <div><strong>Due:</strong> Thursday, 3 December 2026, 9:07 AM</div>
+      </div>
+      <div id="intro"><p>Nộp báo cáo đồ án cuối kỳ.</p></div>
+      <div class="submissionstatustable">
+        <table class="generaltable"><tbody>
+          <tr><th>Submission status</th><td class="submissionstatussubmitted">Submitted for grading</td></tr>
+          <tr><th>Grading status</th><td class="submissionnotgraded">Not graded</td></tr>
+          <tr><th>Time remaining</th><td class="timeremaining">Assignment was submitted 3 hours 6 mins early</td></tr>
+          <tr><th>Last modified</th><td>Thursday, 3 December 2026, 6:01 AM</td></tr>
+          <tr><th>File submissions</th><td>
+            <div class="summary_assignsubmission_file_701">
+              <div class="fileuploadsubmission">
+                <a href="{COURSES_ORIGIN}/pluginfile.php/10/assignsubmission_file/submission_files/701/Link%20repo%20d%E1%BB%B1%20%C3%A1n.txt">Link repo dự án.txt</a>
+              </div>
+              <div class="fileuploadsubmissiontime">3 December 2026, 6:01 AM</div>
+              <div class="fileuploadsubmission">
+                <a href="{COURSES_ORIGIN}/pluginfile.php/10/assignsubmission_file/submission_files/701/UTHelper-Bao-cao-tong-ket-cuoi-ky.pdf">UTHelper-Bao-cao-tong-ket-cuoi-ky.pdf</a>
+              </div>
+              <div class="fileuploadsubmissiontime">3 December 2026, 5:59 AM</div>
+            </div>
+          </td></tr>
+          <tr><th>Online text</th><td><div class="summary_assignsubmission_onlinetext_701"><p>Summary text</p></div></td></tr>
+          <tr><th>Submission comments</th><td><div class="comment-ctrl"><a class="comment-link">Comments (0)</a></div></td></tr>
+        </tbody></table>
+      </div>
+    </div>
+    """
+
+    vi_url = f"{COURSES_ORIGIN}/mod/assign/view.php?id=702"
+    vi_html = f"""
+    <div id="region-main">
+      <div class="activity-dates">
+        <div><strong>Đã mở:</strong> Thứ Tư, 3 Tháng 12 2025, 12:00 AM</div>
+        <div><strong>Đến hạn:</strong> Chủ Nhật, 24 Tháng 1 2027, 11:59 PM</div>
+      </div>
+      <div id="intro"><p>Bài tập tuần 10.</p></div>
+      <div class="submissionstatustable">
+        <table class="generaltable"><tbody>
+          <tr><th>Trạng thái bài nộp</th><td>Không có bài nộp</td></tr>
+          <tr><th>Trạng thái chấm điểm</th><td class="submissionnotgraded">Chưa chấm điểm</td></tr>
+          <tr><th>Lần sửa đổi cuối</th><td>-</td></tr>
+          <tr><th>Tệp tin đã nộp</th><td>
+            <div class="summary_assignsubmission_file_702">
+              <div class="fileuploadsubmission">
+                <a href="{COURSES_ORIGIN}/pluginfile.php/10/assignsubmission_file/submission_files/702/Bai_lam.pdf">Bai_lam.pdf</a>
+              </div>
+              <div class="fileuploadsubmissiontime">3 Tháng 12 2026, 6:01 AM</div>
+            </div>
+          </td></tr>
+          <tr><th>Văn bản trực tuyến</th><td><div class="summary_assignsubmission_onlinetext_702"><p>Nội dung</p></div></td></tr>
+          <tr><th>Nhận xét bài nộp</th><td><div class="comment-ctrl">Bình luận (0)</div></td></tr>
+        </tbody></table>
+      </div>
+    </div>
+    """
+
+    # 1. Direct parse_assign_view_details (EN + VI)
+    en_assign = parse_assign_view_details(en_html, en_url, 701)
+    assert "Submission status" not in en_assign["status_data"]
+    assert en_assign["status_data"]["Trạng thái nộp bài"] == "Submitted for grading"
+    assert "File submissions" not in en_assign["status_data"]
+    assert "Online text" not in en_assign["status_data"]
+    assert "Submission comments" not in en_assign["status_data"]
+    assert [f.name for f in en_assign["prefetched_snapshot"].remote_files] == [
+        "Link repo dự án.txt",
+        "UTHelper-Bao-cao-tong-ket-cuoi-ky.pdf",
+    ]
+
+    vi_assign = parse_assign_view_details(vi_html, vi_url, 702)
+    assert "Trạng thái bài nộp" not in vi_assign["status_data"]
+    assert vi_assign["status_data"]["Trạng thái nộp bài"] == "Không có bài nộp"
+    assert "Tệp tin đã nộp" not in vi_assign["status_data"]
+    assert "Văn bản trực tuyến" not in vi_assign["status_data"]
+    assert "Nhận xét bài nộp" not in vi_assign["status_data"]
+    assert [f.name for f in vi_assign["prefetched_snapshot"].remote_files] == [
+        "Bai_lam.pdf"
+    ]
+
+    # 2. Direct parse_activity_detail_html (EN + VI)
+    en_detail = parse_activity_detail_html(en_html, en_url, "assign")
+    assert "Due" not in en_detail["status_data"]
+    assert "Submission status" not in en_detail["status_data"]
+    assert en_detail["status_data"]["Trạng thái nộp bài"] == "Submitted for grading"
+    assert "File submissions" not in en_detail["status_data"]
+    assert en_detail["open_time"] == "Wednesday, 3 December 2025, 12:00 AM"
+
+    vi_detail = parse_activity_detail_html(vi_html, vi_url, "assign")
+    assert "Đến hạn" not in vi_detail["status_data"]
+    assert "Trạng thái bài nộp" not in vi_detail["status_data"]
+    assert vi_detail["status_data"]["Trạng thái nộp bài"] == "Không có bài nộp"
+    assert "Tệp tin đã nộp" not in vi_detail["status_data"]
+    assert vi_detail["open_time"] == "Thứ Tư, 3 Tháng 12 2025, 12:00 AM"
+
+    # 3. Full DataOrchestrator._fetch_detail_via_html starting from pre-populated Tier-2 cache
+    orch = DataOrchestrator()
+    gate = WsCapabilityGate()
+    gate.record_ws_disabled(COURSES_ORIGIN, "enablewsdescription")
+    orch.client.set_ws_gate(gate)
+    monkeypatch.setattr(config.settings, "UTH_USERNAME", "2251120001")
+    monkeypatch.setattr(config.settings, "UTH_PASSWORD", "secret")
+    monkeypatch.setattr(config.settings, "UTH_CREDENTIALS_ORIGIN", COURSES_ORIGIN)
+    monkeypatch.setattr(config.settings, "MOODLE_WS_TOKEN", "")
+    monkeypatch.setattr(
+        orch.client,
+        "open_session_url",
+        lambda u: (en_url, en_html, False) if "701" in u else (vi_url, vi_html, False),
+    )
+
+    merged_en = orch.fetch_full_details(
+        {
+            "id": "701",
+            "cmid": 701,
+            "url": en_url,
+            "type": "assignment",
+            "course_id": 10,
+            "site_identity": "courses",
+            "submission_status": "not_submitted",
+            "details": {
+                "status_data": {
+                    "Trạng thái nộp bài": "No submissions have been made yet",
+                    "Trạng thái chấm điểm": "Chưa chấm điểm",
+                }
+            },
+        },
+        force_refresh=True,
+    )
+    en_sdata = merged_en["details"]["status_data"]
+    assert en_sdata["Trạng thái nộp bài"] == "Submitted for grading"
+    assert "Submission status" not in en_sdata
+    assert "Due" not in en_sdata
+    assert "File submissions" not in en_sdata
+    # Fresh EN "Grading status" replaces stale VI "Trạng thái chấm điểm" rather than duplicating
+    assert "Trạng thái chấm điểm" not in en_sdata
+    assert en_sdata.get("Grading status") == "Not graded"
+
+    merged_vi = orch.fetch_full_details(
+        {
+            "id": "702",
+            "cmid": 702,
+            "url": vi_url,
+            "type": "assignment",
+            "course_id": 10,
+            "site_identity": "courses",
+            "submission_status": "not_submitted",
+            "details": {
+                "status_data": {
+                    "Trạng thái nộp bài": "Chưa nộp",
+                    "Grading status": "Not graded",
+                }
+            },
+        },
+        force_refresh=True,
+    )
+    vi_sdata = merged_vi["details"]["status_data"]
+    assert vi_sdata["Trạng thái nộp bài"] == "Không có bài nộp"
+    assert "Trạng thái bài nộp" not in vi_sdata
+    assert "Đến hạn" not in vi_sdata
+    assert "Tệp tin đã nộp" not in vi_sdata
+    assert "Grading status" not in vi_sdata
+    assert vi_sdata.get("Trạng thái chấm điểm") == "Chưa chấm điểm"

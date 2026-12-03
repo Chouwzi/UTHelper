@@ -756,3 +756,261 @@ async def test_review_finding5_threadsafe_progress_stale_modals_can_submit_false
         stale_client, f"{COURSES_ORIGIN}/pluginfile.php/1/old.pdf", "old.pdf"
     )
     assert view._upload_status.value != "Đã tải xuống: old.pdf"
+
+
+def _extract_status_section_rows(view: DetailView) -> list[tuple[str, Any]]:
+    """Return [(label_text, value_control), ...] from DetailView's 'TRẠNG THÁI' section."""
+    for section in view._content_col.controls:
+        col = getattr(section, "content", None)
+        if col is None or not getattr(col, "controls", None):
+            continue
+        header = col.controls[0]
+        if getattr(header, "value", None) == "TRẠNG THÁI" and len(col.controls) >= 2:
+            card = col.controls[1]
+            inner_col = getattr(card, "content", None)
+            out: list[tuple[str, Any]] = []
+            for row in getattr(inner_col, "controls", []) or []:
+                ctrls = getattr(row, "controls", None)
+                if ctrls and len(ctrls) >= 2:
+                    out.append((str(getattr(ctrls[0], "value", "")), ctrls[1]))
+            return out
+    return []
+
+
+def test_detail_view_and_pane_assignment_view_clean_metadata_rows_en_vi_and_stale_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "MOODLE_BASE_URL", COURSES_ORIGIN)
+    monkeypatch.setattr(settings, "UTH_USERNAME", "2251120001")
+    monkeypatch.setattr(settings, "UTH_PASSWORD", "secret")
+    monkeypatch.setattr(settings, "UTH_CREDENTIALS_ORIGIN", COURSES_ORIGIN)
+
+    page = _MockPage()
+    client = MoodleClient(COURSES_ORIGIN)
+    view = DetailView(
+        page,
+        on_close=lambda: None,
+        get_client=lambda: client,
+        submission_workflow_factory=lambda _c: MagicMock(),
+    )
+    pane = PaneAssignmentView(
+        detail_view=view,
+        title="Báo cáo đồ án cuối kỳ",
+        on_close=lambda: None,
+    )
+
+    # 1. Exact screenshot-1 reproduction: stale pre-fix cache + EN live HTML merged
+    submitted_snap = _make_snapshot(
+        assignment_id=701,
+        raw_status="submitted",
+        can_edit=True,
+        can_submit=False,
+        submission_drafts=False,
+        remote_files=(
+            RemoteFile(
+                name="Link repo dự án.txt",
+                filepath="/",
+                size=0,
+                mimetype="text/plain",
+                modified_time=0,
+                url=f"{COURSES_ORIGIN}/pluginfile.php/10/assignsubmission_file/submission_files/701/Link%20repo%20d%E1%BB%B1%20%C3%A1n.txt",
+            ),
+            RemoteFile(
+                name="UTHelper-Bao-cao-tong-ket-cuoi-ky.pdf",
+                filepath="/",
+                size=0,
+                mimetype="application/pdf",
+                modified_time=0,
+                url=f"{COURSES_ORIGIN}/pluginfile.php/10/assignsubmission_file/submission_files/701/UTHelper-Bao-cao-tong-ket-cuoi-ky.pdf",
+            ),
+        ),
+    )
+    pane.update_detail(
+        {
+            "title": "Báo cáo đồ án cuối kỳ",
+            "url": f"{COURSES_ORIGIN}/mod/assign/view.php?id=701",
+            "course_id": 10,
+            "type": "assignment",
+            "deadline": "2026-12-03T09:07:00",
+            "details": {
+                "open_time": "Wednesday, 3 December 2025, 12:00 AM",
+                "prefetched_snapshot": submitted_snap,
+                "status_data": {
+                    "Trạng thái nộp bài": "Submitted for grading",
+                    "Due": "Thursday, 3 December 2026, 9:07 AM",
+                    "Submission status": "Submitted for grading",
+                    "Grading status": "Not graded",
+                    "Time remaining": "Assignment was submitted 3 hours 6 mins early",
+                    "Last modified": "Thursday, 3 December 2026, 6:01 AM",
+                    "File submissions": "Link repo dự án.txt 3 December 2026, 6:01 AM UTHelper-Bao-cao-tong-ket-cuoi-ky.pdf 3 December 2026, 5:59 AM",
+                },
+            },
+        }
+    )
+    rows_en = _extract_status_section_rows(view)
+    labels_en = [lbl for lbl, _ctrl in rows_en]
+    assert labels_en.count("Trạng thái nộp bài") == 1
+    assert "Due" not in labels_en
+    assert "Bài nộp" not in labels_en
+    assert "File submissions" not in labels_en
+    assert labels_en == ["Trạng thái nộp bài", "Trạng thái chấm", "Sửa lần cuối"]
+    row_map_en = dict(rows_en)
+    assert row_map_en["Trạng thái nộp bài"] is view._submission_status_value
+    assert view._submission_status_value.value == "Đã nộp, chờ chấm"
+    assert view._submission_status_value.color == C.SAFE
+    assert row_map_en["Trạng thái chấm"].value == "Chưa chấm"
+    assert row_map_en["Sửa lần cuối"].value == "Thứ Năm, 03/12/2026 • 06:01"
+
+    # 2. Exact screenshot-2 & VI unsubmitted reproduction: VI "Không có bài nộp" MUST be CRITICAL (red), not SAFE (green)
+    unsubmitted_snap = _make_snapshot(
+        assignment_id=702,
+        raw_status="new",
+        can_edit=True,
+        can_submit=False,
+        submission_drafts=False,
+        remote_files=(),
+    )
+    view.update_detail(
+        {
+            "title": "Nộp bài tập tuần 10",
+            "url": f"{COURSES_ORIGIN}/mod/assign/view.php?id=702",
+            "course_id": 10,
+            "type": "assignment",
+            "deadline": "2027-01-24T23:59:00",
+            "details": {
+                "prefetched_snapshot": unsubmitted_snap,
+                "status_data": {
+                    "Trạng thái nộp bài": "Không có bài nộp",
+                    "Đến hạn": "Chủ Nhật, 24 Tháng 1 2027, 11:59 PM",
+                    "Trạng thái bài nộp": "Không có bài nộp",
+                    "Trạng thái chấm điểm": "Chưa chấm điểm",
+                    "Chỉnh sửa lần cuối": "03/12/2026 06:01",
+                    "Tệp tin đã nộp": "Bai_lam.pdf 3/12/2026",
+                    "Văn bản trực tuyến": "Nội dung",
+                    "Nhận xét bài nộp": "Bình luận (0)",
+                },
+            },
+        }
+    )
+    rows_vi = _extract_status_section_rows(view)
+    labels_vi = [lbl for lbl, _ctrl in rows_vi]
+    assert labels_vi.count("Trạng thái nộp bài") == 1
+    assert "Trạng thái bài nộp" not in labels_vi
+    assert "Đến hạn" not in labels_vi
+    assert "Tệp tin đã nộp" not in labels_vi
+    assert "Văn bản trực tuyến" not in labels_vi
+    assert "Nhận xét bài nộp" not in labels_vi
+    assert labels_vi == ["Trạng thái nộp bài", "Trạng thái chấm", "Sửa lần cuối"]
+    assert dict(rows_vi)["Sửa lần cuối"].value == "03/12/2026 06:01"
+    assert view._submission_status_value.value == "Không có bài nộp"
+    assert view._submission_status_value.color == C.CRITICAL
+
+    # 3. Draft status colored WARNING (not CRITICAL) + prefetched_snapshot NOT clobbered when status_data is empty
+    draft_snap = _make_snapshot(
+        assignment_id=703,
+        raw_status="draft",
+        can_edit=True,
+        can_submit=True,
+        submission_drafts=True,
+    )
+    view.update_detail(
+        {
+            "title": "Draft Empty StatusData",
+            "url": f"{COURSES_ORIGIN}/mod/assign/view.php?id=703",
+            "course_id": 10,
+            "type": "assignment",
+            "details": {
+                "prefetched_snapshot": draft_snap,
+                "status_data": {},
+            },
+        }
+    )
+    rows_draft_empty = _extract_status_section_rows(view)
+    assert [lbl for lbl, _ in rows_draft_empty] == ["Trạng thái nộp bài"]
+    assert view._submission_status_value.value == "Bản nháp"
+    assert view._submission_status_value.color == C.WARNING
+
+    # 4. Authoritative prefetched_snapshot ("submitted") is NOT overwritten by stale status_data ("No submission")
+    view.update_detail(
+        {
+            "title": "Stale StatusData vs Fresh Snapshot",
+            "url": f"{COURSES_ORIGIN}/mod/assign/view.php?id=704",
+            "course_id": 10,
+            "type": "assignment",
+            "details": {
+                "prefetched_snapshot": submitted_snap,
+                "status_data": {
+                    "Trạng thái nộp bài": "No submission",
+                    "Grading status": "Not graded",
+                },
+            },
+        }
+    )
+    assert view._submission_status_value.value == "Đã nộp"
+    assert view._submission_status_value.color == C.SAFE
+
+    # 5. Draft in status_data without snapshot -> colored WARNING
+    view.update_detail(
+        {
+            "title": "Draft StatusData Only",
+            "url": f"{COURSES_ORIGIN}/mod/assign/view.php?id=705",
+            "course_id": 10,
+            "type": "assignment",
+            "details": {
+                "status_data": {
+                    "Submission status": "Draft (not submitted)",
+                },
+            },
+        }
+    )
+    assert view._submission_status_value.value == "Bản nháp (chưa nộp)"
+    assert view._submission_status_value.color == C.WARNING
+
+    # 6. Quiz metadata rows (EN & VI): no Due/Closed, no Trạng thái nộp bài, no duplicate KẾT QUẢ + Điểm
+    view.update_detail(
+        {
+            "title": "Quiz Chương 1-2",
+            "url": f"{COURSES_ORIGIN}/mod/quiz/view.php?id=801",
+            "course_id": 10,
+            "type": "quiz",
+            "details": {
+                "status_data": {
+                    "KẾT QUẢ": "8.50 / 10.00",
+                    "Due": "Sunday, 24 January 2027, 11:59 PM",
+                    "Closed": "Sunday, 24 January 2027, 11:59 PM",
+                    "Đóng lúc": "Chủ Nhật, 24 Tháng 1 2027, 11:59 PM",
+                    "Submission status": "Finished",
+                    "Trạng thái": "Đã hoàn thành",
+                    "Số lần đã làm": "1",
+                    "Điểm": "8.50 / 10.00",
+                },
+            },
+        }
+    )
+    rows_quiz = _extract_status_section_rows(view)
+    labels_quiz = [lbl for lbl, _ in rows_quiz]
+    assert "Due" not in labels_quiz
+    assert "Closed" not in labels_quiz
+    assert "Đóng lúc" not in labels_quiz
+    assert "Trạng thái nộp bài" not in labels_quiz
+    assert "KẾT QUẢ" not in labels_quiz
+    assert labels_quiz.count("Điểm") == 1
+    assert labels_quiz == ["Trạng thái", "Số lần đã làm", "Điểm"]
+
+    # Quiz with ONLY Tier-2 KẾT QUẢ (before HTML detail arrives) shows single clean Điểm row
+    view.update_detail(
+        {
+            "title": "Quiz Tier2 Only",
+            "url": f"{COURSES_ORIGIN}/mod/quiz/view.php?id=802",
+            "course_id": 10,
+            "type": "quiz",
+            "details": {
+                "status_data": {
+                    "KẾT QUẢ": "9.00",
+                },
+            },
+        }
+    )
+    rows_quiz_t2 = _extract_status_section_rows(view)
+    assert [lbl for lbl, _ in rows_quiz_t2] == ["Điểm"]
+    assert rows_quiz_t2[0][1].value == "9"

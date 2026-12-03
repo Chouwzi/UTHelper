@@ -33,6 +33,34 @@ logger = logging.getLogger(__name__)
 
 _TIER2_FULL_RECONCILE_INTERVAL_SECONDS = 900.0  # 15 minutes (Spec §5.3C)
 
+_STATUS_KEY_SUBMISSION_ALIASES: frozenset[str] = frozenset(
+    {
+        "submission status",
+        "trạng thái bài nộp",
+        "trạng thái nộp bài",
+    }
+)
+_STATUS_KEY_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
+    _STATUS_KEY_SUBMISSION_ALIASES,
+    frozenset(
+        {
+            "grading status",
+            "trạng thái chấm",
+            "trạng thái chấm điểm",
+            "chấm điểm",
+        }
+    ),
+    frozenset(
+        {
+            "last modified",
+            "sửa lần cuối",
+            "lần sửa đổi cuối",
+            "chỉnh sửa lần cuối",
+            "sửa đổi lần cuối",
+        }
+    ),
+)
+
 
 class DataOrchestrator:
     """
@@ -1645,7 +1673,51 @@ class DataOrchestrator:
 
 
     @staticmethod
+    def _normalize_status_key(key: Any) -> str:
+        return " ".join(str(key or "").strip().rstrip(":").casefold().split())
+
+    @classmethod
+    def _status_key_alias_group(cls, norm_key: str) -> Optional[frozenset[str]]:
+        for group in _STATUS_KEY_ALIAS_GROUPS:
+            if norm_key in group:
+                return group
+        return None
+
+    @classmethod
+    def _merge_status_data(
+        cls,
+        existing: Optional[Dict[str, Any]],
+        incoming: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Merge status_data dicts while deduplicating EN/VI semantic key aliases."""
+        merged: Dict[str, Any] = {}
+        for source in (existing, incoming):
+            if not isinstance(source, dict):
+                continue
+            for raw_k, raw_v in source.items():
+                key = str(raw_k or "").strip()
+                if not key:
+                    continue
+                norm = cls._normalize_status_key(key)
+                target_key = (
+                    "Trạng thái nộp bài"
+                    if norm in _STATUS_KEY_SUBMISSION_ALIASES
+                    else key
+                )
+                group = cls._status_key_alias_group(norm)
+                if group is not None:
+                    for prior_key in list(merged.keys()):
+                        if (
+                            prior_key != target_key
+                            and cls._normalize_status_key(prior_key) in group
+                        ):
+                            merged.pop(prior_key, None)
+                merged[target_key] = raw_v
+        return merged
+
+    @classmethod
     def _merge_cached_detail_for_activity(
+        cls,
         activity_data: Dict[str, Any],
         cached: Dict[str, Any],
     ) -> Dict[str, Any]:
@@ -1668,10 +1740,9 @@ class DataOrchestrator:
             current_status_data if isinstance(current_status_data, dict) else {}
         )
         if cached_status_data or current_status_data:
-            details["status_data"] = {
-                **current_status_data,
-                **cached_status_data,
-            }
+            details["status_data"] = cls._merge_status_data(
+                current_status_data, cached_status_data
+            )
 
         incoming_status = extract_canonical_submission_status(activity_data)
         cached_status = extract_canonical_submission_status(cached)
@@ -1841,14 +1912,9 @@ class DataOrchestrator:
         if parsed.get("intro_attachments"):
             details["intro_attachments"] = list(parsed["intro_attachments"])
         if parsed.get("status_data"):
-            existing_status_data = details.get("status_data")
-            merged_status = (
-                dict(existing_status_data)
-                if isinstance(existing_status_data, dict)
-                else {}
+            details["status_data"] = self._merge_status_data(
+                details.get("status_data"), parsed["status_data"]
             )
-            merged_status.update(parsed["status_data"])
-            details["status_data"] = merged_status
         if parsed.get("course_full_name") and not details.get("course_full_name"):
             details["course_full_name"] = parsed["course_full_name"]
         if parsed.get("open_time") and not details.get("open_time"):
@@ -1876,14 +1942,9 @@ class DataOrchestrator:
                 if assign_parsed.get("intro_attachments") and not details.get("intro_attachments"):
                     details["intro_attachments"] = assign_parsed["intro_attachments"]
                 if assign_parsed.get("status_data"):
-                    existing_status_data = details.get("status_data")
-                    merged_status = (
-                        dict(existing_status_data)
-                        if isinstance(existing_status_data, dict)
-                        else {}
+                    details["status_data"] = self._merge_status_data(
+                        details.get("status_data"), assign_parsed["status_data"]
                     )
-                    merged_status.update(assign_parsed["status_data"])
-                    details["status_data"] = merged_status
                 if assign_parsed.get("time_remaining_text"):
                     details["time_remaining_text"] = assign_parsed["time_remaining_text"]
                 details["prefetched_snapshot"] = assign_parsed["prefetched_snapshot"]

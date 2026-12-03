@@ -99,6 +99,55 @@ _TIME_REMAINING_HEADERS: frozenset[str] = frozenset(
         "thời gian còn lại",
     }
 )
+_SUBMISSION_STATUS_HEADERS: frozenset[str] = frozenset(
+    {
+        "submission status",
+        "trạng thái bài nộp",
+        "trạng thái nộp bài",
+    }
+)
+_FILE_SUBMISSION_HEADERS: frozenset[str] = frozenset(
+    {
+        "file submissions",
+        "bài nộp",
+        "nộp tập tin",
+        "nộp tệp tin",
+        "các tệp đã nộp",
+        "tập tin đã nộp",
+        "tệp tin đã nộp",
+        "file nộp",
+    }
+)
+_IGNORED_STATUS_TABLE_HEADERS: frozenset[str] = _FILE_SUBMISSION_HEADERS | frozenset(
+    {
+        "online text",
+        "văn bản trực tuyến",
+        "submission comments",
+        "nhận xét bài nộp",
+        "bình luận bài nộp",
+        "đăng tải các bình luận.",
+    }
+)
+
+
+def _is_non_metadata_status_row(header_key: str, td: Tag) -> bool:
+    """Return True for file-list, online-text, or comment rows rendered elsewhere."""
+    if header_key in _IGNORED_STATUS_TABLE_HEADERS:
+        return True
+    if td.select_one(
+        f"a[href*='{_SUBMISSION_FILES_MARKER}'], .fileuploadsubmission, .comment-ctrl, .comment-link"
+    ):
+        return True
+    for div in td.find_all("div"):
+        for cls in _tag_classes(div):
+            if (
+                _FULL_FILE_CLASS_RE.match(cls)
+                or _SUMMARY_FILE_CLASS_RE.match(cls)
+                or _FULL_TEXT_CLASS_RE.match(cls)
+                or _SUMMARY_TEXT_CLASS_RE.match(cls)
+            ):
+                return True
+    return False
 
 
 class UploadCancelledError(RuntimeError):
@@ -738,8 +787,17 @@ def parse_assign_view_details(html: str, base_url: str, cmid: int) -> dict[str, 
             header_raw = th.get_text(" ", strip=True)
             header_key = " ".join(header_raw.split()).rstrip(":").strip().casefold()
             val_text = td.get_text(" ", strip=True)
-            if header_raw and val_text:
-                status_data[header_raw] = val_text
+            if (
+                header_raw
+                and val_text
+                and not _is_non_metadata_status_row(header_key, td)
+            ):
+                target_header = (
+                    "Trạng thái nộp bài"
+                    if header_key in _SUBMISSION_STATUS_HEADERS
+                    else header_raw
+                )
+                status_data[target_header] = val_text
             if header_key in _TEAM_ROW_HEADERS:
                 team_submission = True
             if header_key in _LAST_MODIFIED_HEADERS:

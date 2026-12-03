@@ -56,6 +56,65 @@ _ASSIGN_STATUS_CLASS_MAP: tuple[tuple[str, str], ...] = (
 
 _QUIZ_STATE_HEADERS = frozenset({"state", "status", "trạng thái"})
 _QUIZ_GRADE_HEADERS = frozenset({"grade", "điểm", "marks", "kết quả"})
+_ASSIGN_SUBMISSION_STATUS_HEADERS = frozenset(
+    {
+        "submission status",
+        "trạng thái bài nộp",
+        "trạng thái nộp bài",
+    }
+)
+_ASSIGN_IGNORED_STATUS_ROWS = frozenset(
+    {
+        "file submissions",
+        "bài nộp",
+        "nộp tập tin",
+        "nộp tệp tin",
+        "các tệp đã nộp",
+        "tập tin đã nộp",
+        "tệp tin đã nộp",
+        "file nộp",
+        "online text",
+        "văn bản trực tuyến",
+        "submission comments",
+        "nhận xét bài nộp",
+        "bình luận bài nộp",
+        "đăng tải các bình luận.",
+    }
+)
+_ACTIVITY_DATE_DEADLINE_TOKENS = (
+    "due",
+    "closed",
+    "closes",
+    "đến hạn",
+    "tới hạn",
+    "hạn chót",
+    "đóng",
+    "kết thúc",
+)
+
+
+def _is_non_metadata_assign_row(key_cf: str, td: Any) -> bool:
+    """Exclude file-submission, online-text, and comment widgets from status_data."""
+    if key_cf in _ASSIGN_IGNORED_STATUS_ROWS:
+        return True
+    if td.select_one(
+        "a[href*='/assignsubmission_file/submission_files/'], "
+        ".fileuploadsubmission, .comment-ctrl, .comment-link"
+    ):
+        return True
+    for div in td.find_all("div"):
+        for cls in div.get("class") or ():
+            cls_s = str(cls)
+            if cls_s.startswith(
+                (
+                    "full_assignsubmission_file_",
+                    "summary_assignsubmission_file_",
+                    "full_assignsubmission_onlinetext_",
+                    "summary_assignsubmission_onlinetext_",
+                )
+            ):
+                return True
+    return False
 
 
 @dataclass(slots=True)
@@ -434,8 +493,14 @@ def _parse_assign_view_status_table(root: Any) -> tuple[str, dict[str, str], str
             continue
         key = " ".join(th.get_text(" ", strip=True).split())
         val = " ".join(td.get_text(" ", strip=True).split())
-        if key:
-            status_data[key] = val
+        key_cf = key.rstrip(":").strip().casefold()
+        if key and not _is_non_metadata_assign_row(key_cf, td):
+            target_key = (
+                "Trạng thái nộp bài"
+                if key_cf in _ASSIGN_SUBMISSION_STATUS_HEADERS
+                else key
+            )
+            status_data[target_key] = val
 
         classes = {str(c).casefold() for c in (td.get("class") or [])}
         if any(c.startswith("submissionstatus") for c in classes):
@@ -447,7 +512,6 @@ def _parse_assign_view_status_table(root: Any) -> tuple[str, dict[str, str], str
                 elif css_status not in {"graded", "submitted"} and mapped == "submitted":
                     css_status = mapped
 
-        key_cf = key.casefold()
         if key_cf in {"grade", "điểm", "kết quả"} and _is_non_empty_grade(val):
             grade_text = val
 
@@ -599,6 +663,8 @@ def parse_activity_detail_html(
             if any(tok in label_cf for tok in ("opened", "opens", "mở", "bắt đầu")):
                 if not details["open_time"] and value:
                     details["open_time"] = value
+            elif any(tok in label_cf for tok in _ACTIVITY_DATE_DEADLINE_TOKENS):
+                continue
             elif label and value:
                 details["status_data"].setdefault(label, value)
 

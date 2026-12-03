@@ -63,48 +63,152 @@ logger = logging.getLogger(__name__)
 
 _STATUS_TRANSLATIONS = {
     "No submissions have been made yet": "Chưa nộp bài",
+    "Nothing has been submitted for this assignment": "Chưa nộp bài",
     "No submission": "Chưa nộp",
+    "No submissions": "Chưa nộp",
+    "Not submitted": "Chưa nộp",
+    "not_submitted": "Chưa nộp",
     "Submitted for grading": "Đã nộp, chờ chấm",
+    "submitted": "Đã nộp",
+    "Draft (not submitted)": "Bản nháp (chưa nộp)",
+    "draft": "Bản nháp",
     "Not graded": "Chưa chấm",
     "Graded": "Đã chấm",
+    "graded": "Đã chấm",
     "No attempt": "Chưa thực hiện",
     "Finished": "Đã hoàn thành",
     "In progress": "Đang thực hiện",
+    "in_progress": "Đang thực hiện",
     "Not yet open": "Chưa mở",
+    "not_opened": "Chưa mở",
     "This submission is being graded": "Đang chấm bài",
+    "Reopened": "Được mở lại",
+    "reopened": "Được mở lại",
+    "abandoned": "Chưa hoàn thành",
+    "This assignment does not require you to submit anything online": "Không yêu cầu nộp trực tuyến",
+    "not_required": "Không yêu cầu nộp trực tuyến",
 }
+_STATUS_TRANSLATIONS_CF = {
+    k.casefold(): v for k, v in _STATUS_TRANSLATIONS.items()
+}
+
 
 def _translate_status(text: str) -> str:
     """Translate common Moodle English status strings to Vietnamese."""
     if not text:
         return text
-    # Exact match first
-    if text in _STATUS_TRANSLATIONS:
-        return _STATUS_TRANSLATIONS[text]
-    # Try case-insensitive
-    text_lower = text.lower()
-    for en, vi in _STATUS_TRANSLATIONS.items():
-        if en.lower() == text_lower:
-            return vi
+    cleaned = " ".join(str(text).strip().split())
+    if cleaned in _STATUS_TRANSLATIONS:
+        return _STATUS_TRANSLATIONS[cleaned]
+    cleaned_cf = cleaned.casefold()
+    if cleaned_cf in _STATUS_TRANSLATIONS_CF:
+        return _STATUS_TRANSLATIONS_CF[cleaned_cf]
     # Partial match for 'remaining' → 'còn lại'
-    if 'remaining' in text_lower:
-        return text.replace('remaining', 'còn lại').replace('Remaining', 'còn lại')
+    if "remaining" in cleaned_cf:
+        return cleaned.replace("remaining", "còn lại").replace("Remaining", "còn lại")
     return text
 
-# Also translate status keys
+
+# Also translate status keys (keep 'Grade', 'Điểm', 'Chấm điểm' distinct)
 _KEY_TRANSLATIONS = {
     "Submission status": "Trạng thái nộp bài",
+    "Trạng thái bài nộp": "Trạng thái nộp bài",
     "Grading status": "Trạng thái chấm",
+    "Trạng thái chấm điểm": "Trạng thái chấm",
     "Time remaining": "Thời gian còn lại",
     "Last modified": "Sửa lần cuối",
+    "Lần sửa đổi cuối": "Sửa lần cuối",
+    "Chỉnh sửa lần cuối": "Sửa lần cuối",
+    "Sửa đổi lần cuối": "Sửa lần cuối",
     "Attempts allowed": "Số lần cho phép",
     "File submissions": "Bài nộp",
     "Grading method": "Phương pháp chấm",
     "Cut-off date": "Hạn cuối",
+    "Group": "Nhóm",
+    "Submission group": "Nhóm nộp bài",
+    "Attempt number": "Lần nộp thứ",
+    "Feedback comments": "Nhận xét của giảng viên",
+    "Graded on": "Chấm lúc",
+    "Graded by": "Người chấm",
+}
+_KEY_TRANSLATIONS_CF = {
+    k.casefold(): v for k, v in _KEY_TRANSLATIONS.items()
 }
 
+
 def _translate_key(key: str) -> str:
-    return _KEY_TRANSLATIONS.get(key, key)
+    cleaned = " ".join(str(key).strip().rstrip(":").split())
+    if cleaned in _KEY_TRANSLATIONS:
+        return _KEY_TRANSLATIONS[cleaned]
+    return _KEY_TRANSLATIONS_CF.get(cleaned.casefold(), cleaned or key)
+
+
+_SKIP_STATUS_KEYS_CF: frozenset[str] = frozenset(
+    {
+        "online text",
+        "văn bản trực tuyến",
+        "submission comments",
+        "nhận xét bài nộp",
+        "bình luận bài nộp",
+        "đăng tải các bình luận.",
+        "time remaining",
+        "thời gian còn lại",
+        "mở từ",
+        "opened",
+        "opens",
+        "đã mở",
+        "due",
+        "due date",
+        "đến hạn",
+        "tới hạn",
+        "hạn chót",
+        "closed",
+        "closes",
+        "đã đóng",
+        "đóng",
+        "đóng lúc",
+        "file submissions",
+        "bài nộp",
+        "nộp tập tin",
+        "nộp tệp tin",
+        "các tệp đã nộp",
+        "tập tin đã nộp",
+        "tệp tin đã nộp",
+        "file nộp",
+    }
+)
+_SUBMISSION_STATUS_KEYS_CF: frozenset[str] = frozenset(
+    {
+        "submission status",
+        "trạng thái bài nộp",
+        "trạng thái nộp bài",
+    }
+)
+
+
+def _resolve_submission_status_color(raw_val: str, translated_val: str) -> str:
+    """Resolve semantic color for submission status without EN/VI substring traps."""
+    raw_cf = " ".join(str(raw_val or "").strip().casefold().split())
+    if raw_cf in {"reopened", "được mở lại", "đã mở lại"}:
+        return C.WARNING
+    norm = normalize_submission_status(raw_val)
+    if norm == "unknown":
+        norm = normalize_submission_status(translated_val)
+    if norm in {"submitted", "graded"}:
+        return C.SAFE
+    if norm in {"draft", "in_progress"}:
+        return C.WARNING
+    if norm in {"not_required", "not_opened"}:
+        return C.TEXT_SECONDARY
+    if norm in {"not_submitted", "overdue", "abandoned"}:
+        return C.CRITICAL
+    val_cf = f"{raw_cf} {str(translated_val or '').casefold()}"
+    if any(
+        tok in val_cf
+        for tok in ("đã nộp", "đã chấm", "đã hoàn thành", "submitted", "finished", "graded")
+    ) and not any(tok in val_cf for tok in ("chưa", "không", "no ", "not ")):
+        return C.SAFE
+    return C.CRITICAL
 
 
 def _format_grade_for_display(text: str) -> str:
@@ -113,6 +217,22 @@ def _format_grade_for_display(text: str) -> str:
     if not re.fullmatch(r"[+-]?[0-9]+[.,][0-9]+", grade):
         return text
     return grade.rstrip("0").rstrip(".,").replace(".", ",")
+
+
+_UNAMBIGUOUS_TIMESTAMP_RE = re.compile(
+    r"(?:\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b"
+    r"|^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2})?)",
+    re.IGNORECASE,
+)
+
+
+def _format_metadata_timestamp(text: str) -> str:
+    """Format unambiguous English/ISO metadata timestamps without swapping DD/MM/YYYY."""
+    cleaned = str(text or "").strip()
+    if not cleaned or not _UNAMBIGUOUS_TIMESTAMP_RE.search(cleaned):
+        return text
+    return format_deadline(cleaned)
 
 
 class DetailView(ft.Container):
@@ -1761,6 +1881,8 @@ class DetailView(ft.Container):
             self._cta_icon.color = C.ACCENT
 
         submission_context_reason = ""
+        snapshot_applied = False
+        applied_snapshot_canonical = "unknown"
 
         # Load submitted files in background (for assignments on BOTH Courses & THNN)
         if is_assignment:
@@ -1811,6 +1933,10 @@ class DetailView(ft.Container):
                         self._apply_submission_snapshot(
                             prefetched_snapshot,
                             expected_account_epoch=self._effective_expected_account_epoch(),
+                        )
+                        snapshot_applied = True
+                        applied_snapshot_canonical = normalize_submission_status(
+                            prefetched_snapshot.raw_status
                         )
                     else:
                         prefetched = quiz_details.get("raw_submission_status")
@@ -1997,65 +2123,113 @@ class DetailView(ft.Container):
 
         # Trạng thái nộp bài
         status_data = details.get("status_data", {})
-        # Keys to skip: raw HTML fields, duplicates (time shown in info box), comment templates
-        _SKIP_KEYS = {
-            "Online text", "Submission comments", "Mở từ",
-            "Đăng tải các bình luận.",          # Moodle comment template (raw HTML)
-            "Time remaining", "Thời gian còn lại",  # Already shown in info box above
-        }
         if not isinstance(status_data, dict):
             status_data = {}
         rows = []
         label_w = 110 if (callable(getattr(self, "_is_narrow", None)) and self._is_narrow()) else 130
         has_submission_status = False
-        self._submission_status_value.value = "Đang đồng bộ với Moodle..."
-        self._submission_status_value.color = C.TEXT_SECONDARY
-        self._submission_status_value.weight = ft.FontWeight.W_600
+        seen_non_submission_rows: dict[str, ft.Text] = {}
+        if not snapshot_applied:
+            self._submission_status_value.value = "Đang đồng bộ với Moodle..."
+            self._submission_status_value.color = C.TEXT_SECONDARY
+            self._submission_status_value.weight = ft.FontWeight.W_600
+
+        has_explicit_quiz_grade = (not is_assignment) and any(
+            " ".join(str(rk).strip().rstrip(":").casefold().split()) in {"điểm", "grade"}
+            and rv
+            and str(rv).strip() not in ("-", "")
+            and "___" not in str(rv)
+            for rk, rv in status_data.items()
+        )
+
         for k, v in status_data.items():
-            if (k not in _SKIP_KEYS
-                and v
-                and str(v).strip() not in ("-", "")
-                and "___" not in str(v)):
+            key_norm = " ".join(str(k).strip().rstrip(":").casefold().split())
+            if (
+                not key_norm
+                or key_norm in _SKIP_STATUS_KEYS_CF
+                or not v
+                or str(v).strip() in ("-", "")
+                or "___" in str(v)
+            ):
+                continue
 
+            if not is_assignment and key_norm == "kết quả":
+                if has_explicit_quiz_grade:
+                    continue
+                translated_key = "Điểm"
+            else:
                 translated_key = _translate_key(k)
-                translated_val = _translate_status(str(v))
-                if k in ("Điểm", "Grade"):
-                    translated_val = _format_grade_for_display(translated_val)
-                val_color = C.TEXT_PRIMARY
-                is_submission_status = (
-                    k in ("Submission status", "Trạng thái nộp bài")
-                    or translated_key == "Trạng thái nộp bài"
-                )
 
-                if is_submission_status:
-                    if not is_assignment:
-                        continue
-                    has_submission_status = True
-                    val_str = str(v).lower()
-                    is_submitted = (
-                        "submit" in val_str
-                        or "finish" in val_str
-                        or "nộp" in translated_val.lower()
-                        or "hoàn thành" in translated_val.lower()
-                    ) and "chưa" not in translated_val.lower() and "no" not in val_str
-                    val_color = C.SAFE if is_submitted else C.CRITICAL
+            translated_val = _translate_status(str(v))
+            if translated_key in ("Điểm", "Grade") or key_norm == "kết quả":
+                translated_val = _format_grade_for_display(translated_val)
+            elif translated_key in ("Sửa lần cuối", "Chấm lúc"):
+                translated_val = _format_metadata_timestamp(translated_val)
+
+            is_submission_status = (
+                key_norm in _SUBMISSION_STATUS_KEYS_CF
+                or translated_key == "Trạng thái nộp bài"
+            )
+
+            if is_submission_status:
+                if not is_assignment:
+                    continue
+                row_canonical = normalize_submission_status(str(v))
+                if row_canonical == "unknown":
+                    row_canonical = normalize_submission_status(translated_val)
+                if not snapshot_applied or (
+                    applied_snapshot_canonical != "unknown"
+                    and row_canonical == applied_snapshot_canonical
+                ):
                     self._submission_status_value.value = translated_val
-                    self._submission_status_value.color = val_color
-                    value_control = self._submission_status_value
-                else:
-                    value_control = ft.Text(
-                        translated_val,
-                        size=12,
-                        color=val_color,
-                        expand=True,
-                        weight=ft.FontWeight.NORMAL,
+                    self._submission_status_value.color = _resolve_submission_status_color(
+                        str(v), translated_val
                     )
-
+                    self._submission_status_value.weight = ft.FontWeight.W_600
+                if has_submission_status:
+                    continue
+                has_submission_status = True
                 rows.append(
-                    ft.Row(controls=[
-                        ft.Text(translated_key, size=12, color=C.TEXT_SECONDARY, width=label_w),
-                        value_control,
-                    ], spacing=8)
+                    ft.Row(
+                        controls=[
+                            ft.Text(
+                                "Trạng thái nộp bài",
+                                size=12,
+                                color=C.TEXT_SECONDARY,
+                                width=label_w,
+                            ),
+                            self._submission_status_value,
+                        ],
+                        spacing=8,
+                    )
+                )
+            else:
+                dedup_label = translated_key.casefold()
+                existing_val_ctrl = seen_non_submission_rows.get(dedup_label)
+                if existing_val_ctrl is not None:
+                    existing_val_ctrl.value = translated_val
+                    continue
+                value_control = ft.Text(
+                    translated_val,
+                    size=12,
+                    color=C.TEXT_PRIMARY,
+                    expand=True,
+                    weight=ft.FontWeight.NORMAL,
+                )
+                seen_non_submission_rows[dedup_label] = value_control
+                rows.append(
+                    ft.Row(
+                        controls=[
+                            ft.Text(
+                                translated_key,
+                                size=12,
+                                color=C.TEXT_SECONDARY,
+                                width=label_w,
+                            ),
+                            value_control,
+                        ],
+                        spacing=8,
+                    )
                 )
         if is_assignment and not has_submission_status:
             rows.insert(
@@ -2855,6 +3029,7 @@ class DetailView(ft.Container):
             "submitted": "Đã nộp",
             "draft": "Bản nháp",
             "new": "Chưa nộp",
+            "reopened": "Được mở lại",
             "graded": "Đã chấm điểm",
         }.get(raw_status, raw_status)
 
@@ -2863,6 +3038,7 @@ class DetailView(ft.Container):
         colors = {
             "new": C.CRITICAL,
             "draft": C.WARNING,
+            "reopened": C.WARNING,
             "submitted": C.SAFE,
             "graded": C.SAFE,
         }
