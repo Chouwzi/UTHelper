@@ -13,14 +13,18 @@ from core.html_compat import BS4_PARSER
 
 _PROGRAM_RE = re.compile(r"^\[(?P<prog>[A-Za-z0-9_-]{2,10})\]_")
 _SEMESTER_LONG_RE = re.compile(
-    r"(?:^|(?<=[_\s\[-]))(?P<term>HK(?:I{1,2}|H|HE|3))[-_\s]*(?P<y1>20\d{2})[-–](?P<y2>20\d{2})(?=$|[_\s\]-])",
+    r"(?:^|(?<=[_\s\[-]))(?P<term>HK(?:I{1,3}|H|HE|3))[-_\s]*(?P<y1>20\d{2})[-–](?P<y2>20\d{2})(?=$|[_\s\]-])",
     re.IGNORECASE,
 )
 _SEMESTER_COMPACT_RE = re.compile(
-    r"(?:^|(?<=[\[\s_-]))(?P<term>HK(?:I{1,2}|H|HE|3))\s*(?P<y1>\d{2})(?P<sep>[-–]?)(?P<y2>\d{2})(?=$|[\]\s_-])",
+    r"(?:^|(?<=[\[\s_-]))(?P<term>HK(?:I{1,3}|H|HE|3))[-_\s]*(?P<y1>\d{2})(?P<sep>[-–]?)(?P<y2>\d{2})(?=$|[\]\s_-])",
     re.IGNORECASE,
 )
 _CODE_RE = re.compile(r"(?<!\d)(\d{10,14})(?!\d)")
+_SHORT_NUMERIC_CODE_RE = re.compile(r"(?<!\d)(\d{8,9})(?!\d)")
+_ALNUM_THNN_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?!HK(?:I{1,3}|H|HE|3)\d)([A-Z]{2,4}\d{4,6})(?![A-Za-z0-9])"
+)
 _TRAILING_CAMPUS_RE = re.compile(
     r"\s*-\s*(?:CNS_CS\d|HTHN_[A-Z0-9]+|HOI TRUONG [A-Z0-9]+|CS\d)\s*$",
     re.IGNORECASE,
@@ -61,8 +65,15 @@ _BLOCK_TAGS = (
     "article",
 )
 
-_TERM_ORDER = {"HKI": 3, "HKII": 2, "HKH": 1, "HKHE": 1, "HK3": 1}
-_TERM_DISPLAY = {"HKI": "HKI", "HKII": "HKII", "HKH": "HK Hè", "HKHE": "HK Hè", "HK3": "HK Hè"}
+_TERM_ORDER = {"HKI": 3, "HKII": 2, "HKIII": 1, "HKH": 1, "HKHE": 1, "HK3": 1}
+_TERM_DISPLAY = {
+    "HKI": "HKI",
+    "HKII": "HKII",
+    "HKIII": "HK Hè",
+    "HKH": "HK Hè",
+    "HKHE": "HK Hè",
+    "HK3": "HK Hè",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,10 +133,24 @@ def _extract_display_name_from_short(
     return re.sub(r"\s+", " ", remainder.replace("_", " ")).strip(" -–_")
 
 
-def parse_course_identity(shortname: str, fullname: str) -> ParsedCourseIdentity:
+def _extract_course_code(short: str, full: str) -> str:
+    for pattern in (_CODE_RE, _SHORT_NUMERIC_CODE_RE, _ALNUM_THNN_CODE_RE):
+        match = pattern.search(short) or pattern.search(full)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def parse_course_identity(
+    shortname: str,
+    fullname: str,
+    *,
+    coursecategory: str = "",
+) -> ParsedCourseIdentity:
     """Extract clean display name, course code, semester metadata, and program tag."""
     short = html.unescape(shortname or "").strip()
     full = html.unescape(fullname or "").strip()
+    category = html.unescape(coursecategory or "").strip()
 
     prog_match = _PROGRAM_RE.match(short)
     program_tag = prog_match.group("prog").upper() if prog_match else ""
@@ -140,11 +165,15 @@ def parse_course_identity(shortname: str, fullname: str) -> ParsedCourseIdentity
         or _find_valid_semester_match(_SEMESTER_COMPACT_RE, short, year_offset=2000)
         or _find_valid_semester_match(_SEMESTER_COMPACT_RE, full, year_offset=2000)
     )
+    if sem_found is None and category:
+        sem_found = (
+            _find_valid_semester_match(_SEMESTER_LONG_RE, category, year_offset=0)
+            or _find_valid_semester_match(_SEMESTER_COMPACT_RE, category, year_offset=2000)
+        )
     if sem_found:
         _, semester_label, semester_sort_key = sem_found
 
-    code_match = _CODE_RE.search(short) or _CODE_RE.search(full)
-    course_code = code_match.group(1) if code_match else ""
+    course_code = _extract_course_code(short, full)
 
     # Prefer structured segment from UTH shortname when it contains a valid long semester span.
     display_name = ""
@@ -156,7 +185,12 @@ def parse_course_identity(shortname: str, fullname: str) -> ParsedCourseIdentity
     if not display_name:
         cleaned = _BRACKET_PREFIX_RE.sub("", full)
         if course_code:
-            cleaned = cleaned.replace(f"[{course_code}]", "").replace(course_code, "")
+            cleaned = cleaned.replace(f"[{course_code}]", "")
+            cleaned = re.sub(
+                rf"(?<![A-Za-z0-9]){re.escape(course_code)}(?![A-Za-z0-9])",
+                "",
+                cleaned,
+            )
         cleaned = _TRAILING_CAMPUS_RE.sub("", cleaned)
         cleaned = re.sub(r"\s+[-–](?:\s*[-–])*\s+", " - ", cleaned)
         cleaned = re.sub(r"\s{2,}", " ", cleaned)
@@ -198,7 +232,7 @@ def _soup_to_lines(soup: BeautifulSoup) -> str:
 
 
 _PORTAL_SEM_RE = re.compile(
-    r"(?:học\s*kỳ|hoc\s*ky|hk)\s*(?P<term>1|2|3|i{1,2}|hè|he|h)\D*(?P<y1>20\d{2})\s*[-–/]\s*(?P<y2>20\d{2})",
+    r"(?:học\s*kỳ|hoc\s*ky|hk)\s*(?P<term>1|2|3|i{1,3}|hè|he|h)\D*(?P<y1>20\d{2})\s*[-–/]\s*(?P<y2>20\d{2})",
     re.IGNORECASE,
 )
 

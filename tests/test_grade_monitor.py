@@ -65,7 +65,7 @@ class TestGradeMonitorSnapshot:
         path = tmp_path / "grades.json"
         path.write_text(json.dumps({"101": {"_overall": "8.0"}}), encoding="utf-8")
         monitor = GradeMonitor(snapshot_path=str(path))
-        assert monitor._snapshot == {"101": {"_overall": "8.0"}}
+        assert monitor._snapshot == {"courses:101": {"_overall": "8.0"}}
 
     def test_save_snapshot(self, tmp_path):
         path = str(tmp_path / "grades.json")
@@ -202,7 +202,7 @@ class TestGradeMonitorCheckForChanges:
         monitor.check_for_changes(Mock(), userid=1)
         with open(path, "r", encoding="utf-8") as f:
             saved = json.load(f)
-        assert saved["42"]["_overall"] == "9.0"
+        assert saved["courses:42"]["_overall"] == "9.0"
 
 
 def test_grade_monitor_namespaces_by_account_and_reset_detaches(tmp_path, monkeypatch):
@@ -227,7 +227,7 @@ def test_grade_monitor_namespaces_by_account_and_reset_detaches(tmp_path, monkey
     monitor.reset()
     assert monitor._snapshot == {}
     monitor.set_namespace("https://courses.ut.edu.vn|studentA")
-    assert monitor._snapshot["10"]["_overall"] == "9.50"
+    assert monitor._snapshot["courses:10"]["_overall"] == "9.50"
 
 
 def test_grade_monitor_baselines_grade_items_on_initial_snapshot_and_detects_first_component_change(tmp_path):

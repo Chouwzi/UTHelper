@@ -154,6 +154,7 @@ def _summary_from_dict(raw: dict[str, Any]) -> Optional[CourseSummary]:
         is_pinned=bool(raw.get("is_pinned", False)),
         is_current_term=bool(raw.get("is_current_term", False)),
         credits=max(0, _safe_int(raw.get("credits"), 0)),
+        idnumber=str(raw.get("idnumber") or ""),
     )
 
 
@@ -222,6 +223,7 @@ def _section_from_dict(raw: dict[str, Any]) -> Optional[CourseSection]:
         summary_html=str(raw.get("summary_html") or ""),
         visible=True if raw.get("visible") is None else bool(raw.get("visible")),
         modules=tuple(mods),
+        section_url=str(raw.get("section_url") or ""),
     )
 
 

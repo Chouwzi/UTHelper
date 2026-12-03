@@ -3751,7 +3751,11 @@ class AppController:
         from core.courses.catalog_service import CourseCatalogService
         from core.courses.local_preview_server import LocalPreviewServer
         from core.courses.preview_cache import PreviewFileCache
-        from core.courses.providers import CoursesWsProvider, ThnnCourseProvider
+        from core.courses.providers import CoursesWsProvider
+        from core.moodle.web_course_provider import (
+            AdaptiveCoursesProvider,
+            MoodleWebCourseProvider,
+        )
         from gui.controllers.courses_coordinator import CoursesCoordinator
 
         courses_namespace = (
@@ -3765,8 +3769,20 @@ class AppController:
             origin=settings.MOODLE_BASE_URL,
             userid_resolver=getattr(self.orchestrator, "_get_userid", None),
         )
-        self._thnn_course_provider = ThnnCourseProvider(
+        self._courses_web_provider = MoodleWebCourseProvider(
+            client=self.orchestrator.client,
+            source="courses",
+            origin=settings.MOODLE_BASE_URL,
+        )
+        self._courses_provider = AdaptiveCoursesProvider(
+            ws_provider=self._courses_ws_provider,
+            web_provider=self._courses_web_provider,
+            ws_gate=getattr(self.orchestrator.client, "ws_gate", None),
+            origin=settings.MOODLE_BASE_URL,
+        )
+        self._thnn_course_provider = MoodleWebCourseProvider(
             client=self.orchestrator.thnn_client,
+            source="thnn",
         )
         def _fetch_portal_current_courses() -> tuple[str, list[dict[str, object]]]:
             u_name = settings.UTH_USERNAME
@@ -3782,7 +3798,7 @@ class AppController:
         self._course_catalog_service = CourseCatalogService(
             cache_store=self._course_cache_store,
             preview_cache=self._preview_cache,
-            courses_provider=self._courses_ws_provider,
+            courses_provider=self._courses_provider,
             thnn_provider=self._thnn_course_provider,
             portal_courses_fetcher=_fetch_portal_current_courses,
         )
