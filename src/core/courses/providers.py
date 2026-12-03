@@ -8,7 +8,7 @@ import logging
 import math
 import posixpath
 from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -116,6 +116,12 @@ _WEBVIEW_ACTIVITY_MODS = frozenset(
         "h5pactivity",
         "lti",
         "workshop",
+        "glossary",
+        "data",
+        "hvp",
+        "turnitintooltwo",
+        "bigbluebuttonbn",
+        "questionnaire",
     }
 )
 _EXTERNAL_LINK_SELECTORS = (
@@ -592,9 +598,14 @@ class ThnnCourseProvider:
         return "https://thnn.ut.edu.vn"
 
     def _call_ajax_with_relogin(self, fn: str, **params: Any) -> dict[str, Any]:
+        gen = int(getattr(self._client, "_session_generation", 0) or 0)
         res = self._client.call_ajax_api(fn, **params)
         if isinstance(res, dict) and res.get("error") and _is_ajax_session_error(res):
-            if not self._client.login_session(force=True):
+            try:
+                relogged = bool(self._client.login_session(stale_generation=gen))
+            except TypeError:
+                relogged = bool(self._client.login_session(force=True))
+            if not relogged:
                 raise ThnnSessionError(f"THNN session re-login failed for {fn}")
             res = self._client.call_ajax_api(fn, **params)
         if not isinstance(res, dict):
@@ -753,7 +764,13 @@ class ThnnCourseProvider:
     def resolve_module_attachments(
         self, module: CourseModuleItem
     ) -> tuple[CourseAttachment, ...]:
-        """Extract downloadable ``pluginfile.php`` attachments from a THNN resource/folder page."""
+        """Extract downloadable ``pluginfile.php`` attachments via ``forceview=1`` + 7 selectors."""
+        from core.moodle.web_course_provider import (
+            _with_query_param,
+            extract_folder_attachments_from_html,
+            extract_resource_attachments_from_html,
+        )
+
         if module.attachments:
             return module.attachments
         if self._client is None:
@@ -762,50 +779,36 @@ class ThnnCourseProvider:
         base = self._base_url()
         if not web_url or not _same_origin(web_url, base):
             return ()
+        modname = (module.modname or "").strip().lower()
+        fetch_url = (
+            _with_query_param(web_url, "forceview", "1")
+            if modname == "resource"
+            else web_url
+        )
         try:
-            final_url, html_text, redirected_cross_origin = self._client.open_session_url(web_url)
+            final_url, html_text, redirected_cross_origin = self._client.open_session_url(
+                fetch_url
+            )
         except Exception as exc:
-            logger.warning("THNN attachment resolution failed (%s): %s", web_url, exc)
+            logger.warning("THNN attachment resolution failed (%s): %s", fetch_url, exc)
             return ()
         if redirected_cross_origin:
             return ()
 
-        attachments: list[CourseAttachment] = []
-        seen_urls: set[str] = set()
-
-        def _append_file(file_url: str, preferred_name: str = "") -> None:
-            safe_file = _safe_http_url(urljoin(f"{base}/", file_url))
-            if not safe_file or not _same_origin(safe_file, base) or safe_file in seen_urls:
-                return
-            seen_urls.add(safe_file)
-            path_name = unquote(posixpath.basename(urlsplit(safe_file).path) or "").strip()
-            clean_name = preferred_name.strip() or path_name or module.name or "Tài liệu"
-            if "." not in clean_name and "." in path_name:
-                clean_name = path_name
-            ext = posixpath.splitext(clean_name.lower())[1]
-            kind = classify_preview_kind(clean_name)
-            attachments.append(
-                CourseAttachment(
-                    file_name=clean_name,
-                    file_url=safe_file,
-                    extension=ext,
-                    preview_kind=kind,
-                    is_archive=(kind == "archive"),
-                )
+        if modname == "folder":
+            return extract_folder_attachments_from_html(
+                html_text or "",
+                cmid=module.cmid,
+                base_url=base,
+                final_url=final_url or "",
+                fallback_name=module.name or "Tài liệu",
             )
-
-        if "/pluginfile.php/" in (final_url or ""):
-            _append_file(final_url, module.name)
-
-        soup = BeautifulSoup(html_text or "", BS4_PARSER)
-        for selector in ("a[href*='pluginfile.php']", ".resourceworkaround a[href]"):
-            for anchor in soup.select(selector):
-                href = str(anchor.get("href") or "").strip()
-                if not href or "pluginfile.php" not in href:
-                    continue
-                link_text = " ".join(anchor.get_text(" ", strip=True).split())
-                _append_file(href, link_text)
-        return tuple(attachments)
+        return extract_resource_attachments_from_html(
+            html_text or "",
+            base_url=base,
+            final_url=final_url or "",
+            fallback_name=module.name or "Tài liệu",
+        )
 
     def fetch_course_grades(self, course_id: int) -> list[CourseGradeItem]:
         """Parse THNN user gradebook HTML from ``/grade/report/user/index.php``."""

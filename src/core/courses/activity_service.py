@@ -6,8 +6,8 @@ from dataclasses import dataclass
 import html
 import logging
 import re
-from typing import Any, Optional
-from urllib.parse import parse_qs, urljoin, urlsplit
+from typing import Any, Optional, Sequence
+from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
@@ -988,18 +988,111 @@ def _extract_cmid_from_url(url: str) -> int:
         return 0
 
 
+_HIDDEN_HEADING_CLASSES = frozenset({"sr-only", "accesshide", "visually-hidden"})
+_EDLY_CHROME_HEADINGS = frozenset(
+    {
+        "các khối",
+        "blocks",
+        "dàn bài theo chủ đề",
+        "topic outline",
+        "course blocks",
+    }
+)
+
+
+def _is_hidden_or_chrome_heading(node: Any) -> bool:
+    if node is None:
+        return True
+    classes = {str(c).lower() for c in (node.get("class") or [])}
+    if classes & _HIDDEN_HEADING_CLASSES:
+        return True
+    if node.find_parent(("nav", "header", "aside")) is not None:
+        return True
+    if node.find_parent("section", class_="block") is not None:
+        return True
+    return False
+
+
+def _clean_visible_heading_text(node: Any) -> str:
+    if node is None:
+        return ""
+    parts: list[str] = []
+    for child in node.descendants:
+        if isinstance(child, str):
+            parent = child.parent
+            skip = False
+            while parent is not None and parent is not node:
+                p_classes = {str(c).lower() for c in (parent.get("class") or [])}
+                if p_classes & _HIDDEN_HEADING_CLASSES:
+                    skip = True
+                    break
+                parent = parent.parent
+            if not skip:
+                parts.append(str(child))
+    return " ".join(" ".join(parts).split())
+
+
+def _extract_main_heading(soup: BeautifulSoup, fallback: str) -> str:
+    """Scope heading lookup to ``#region-main`` ``div[role='main'] h2`` skipping edly chrome."""
+    region = soup.select_one("#region-main")
+    main_div = (
+        region.select_one('div[role="main"]')
+        if region is not None
+        else soup.select_one('div[role="main"]')
+    )
+    candidate_groups: list[list[Any]] = []
+    if main_div is not None:
+        candidate_groups.append(main_div.select("h2"))
+    if region is not None:
+        candidate_groups.append(region.select("h2"))
+        candidate_groups.append(region.select(".page-header-headings h1"))
+    if not candidate_groups:
+        candidate_groups.append(soup.select("h2, .page-header-headings h1"))
+    else:
+        candidate_groups.append(soup.select(".page-header-headings h1"))
+
+    for group in candidate_groups:
+        for heading in group:
+            if _is_hidden_or_chrome_heading(heading):
+                continue
+            text = _clean_visible_heading_text(heading)
+            if not text or text.casefold() in _EDLY_CHROME_HEADINGS:
+                continue
+            return text
+    return fallback
+
+
+def _with_query_param(url: str, key: str, value: str) -> str:
+    parsed = urlsplit(url)
+    pairs = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() != key.lower()
+    ]
+    pairs.append((key, value))
+    return urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            urlencode(pairs, doseq=True),
+            parsed.fragment,
+        )
+    )
+
+
 def parse_attendance_html(
     html_text: str, *, base_url: str, page_url: str, title: str = "Điểm danh"
 ) -> AttendanceSummary:
     """Parse Moodle ``mod_attendance`` summary stats, session table, and self check-in form."""
     soup = BeautifulSoup(html_text or "", BS4_PARSER)
-    heading = soup.select_one("h2, .page-header-headings h1")
-    clean_title = _clean_text(heading) or title
+    root = soup.select_one("#region-main") or soup
+    clean_title = _extract_main_heading(soup, title)
 
     taken_sessions = ""
     points_over_taken = ""
     percentage = ""
-    for row in soup.select("table.attlist tr"):
+    for row in root.select("table.attlist tr"):
         cells = row.find_all(["th", "td"])
         if len(cells) < 2:
             continue
@@ -1113,12 +1206,12 @@ def parse_groupselect_html(
 ) -> GroupActivitySummary:
     """Parse Moodle ``mod_groupselect`` HTML table and join/leave form actions."""
     soup = BeautifulSoup(html_text or "", BS4_PARSER)
-    heading = soup.select_one("h2, .page-header-headings h1")
-    clean_title = _clean_text(heading) or title
-    intro_el = soup.select_one("#intro, .activity-description")
+    root = soup.select_one("#region-main") or soup
+    clean_title = _extract_main_heading(soup, title)
+    intro_el = root.select_one("#intro, .activity-description")
     intro = _clean_text(intro_el)
 
-    table = soup.select_one("table.groupselect-table") or soup.select_one("table.generaltable")
+    table = root.select_one("table.groupselect-table") or root.select_one("table.generaltable")
     groups: list[CourseGroupEntry] = []
     if table is not None:
         for row_idx, row in enumerate(table.select("tbody tr")):
@@ -1207,11 +1300,11 @@ def parse_choicegroup_html(
 ) -> GroupActivitySummary:
     """Parse Moodle ``mod_choicegroup`` radio/checkbox form into ``GroupActivitySummary``."""
     soup = BeautifulSoup(html_text or "", BS4_PARSER)
-    heading = soup.select_one("h2, .page-header-headings h1")
-    clean_title = _clean_text(heading) or title
-    intro = _clean_text(soup.select_one("#intro, .activity-description"))
+    root = soup.select_one("#region-main") or soup
+    clean_title = _extract_main_heading(soup, title)
+    intro = _clean_text(root.select_one("#intro, .activity-description"))
 
-    form = soup.select_one("form[action*='choicegroup']") or soup.select_one("form#form")
+    form = root.select_one("form[action*='choicegroup']") or root.select_one("form#form")
     submit_url = ""
     submit_fields: list[tuple[str, str]] = []
     groups: list[CourseGroupEntry] = []
@@ -1275,6 +1368,246 @@ def parse_choicegroup_html(
         submit_fields=tuple(submit_fields),
         message=notice,
     )
+
+
+def parse_choice_html(
+    html_text: str,
+    cmid: int = 0,
+    *,
+    base_url: str = "",
+    page_url: str = "",
+    title: str = "Lựa chọn",
+    my_groups: tuple[str, ...] = (),
+) -> GroupActivitySummary:
+    """Parse Moodle ``mod_choice`` radio/checkbox form or read-only ``#yourselection``."""
+    soup = BeautifulSoup(html_text or "", BS4_PARSER)
+    root = soup.select_one("#region-main") or soup
+    clean_title = _extract_main_heading(soup, title)
+    intro = _clean_text(root.select_one("#intro, .activity-description"))
+    resolved_cmid = int(cmid or 0) or _extract_cmid_from_url(page_url)
+
+    effective_base = (base_url or "").strip().rstrip("/")
+    if not effective_base and page_url:
+        parsed_page = urlsplit(page_url)
+        if parsed_page.scheme and parsed_page.netloc:
+            effective_base = f"{parsed_page.scheme}://{parsed_page.netloc}"
+
+    choice_form = None
+    for candidate_form in root.select("form"):
+        if candidate_form.select_one(
+            "input[name='answer'], input[name='answer[]'], input[name='action'][value='makechoice']"
+        ):
+            choice_form = candidate_form
+            break
+
+    submit_url = ""
+    submit_fields: list[tuple[str, str]] = []
+    groups: list[CourseGroupEntry] = []
+    has_checkbox = False
+    del_url = ""
+
+    del_link = root.select_one("a[href*='action=delchoice']")
+    if del_link is not None:
+        raw_del = re.sub(
+            r"&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);",
+            lambda m: html.unescape(m.group(0)),
+            str(del_link.get("href") or ""),
+        ).strip()
+        if raw_del:
+            resolved_del = (
+                _safe_http_url(urljoin(f"{effective_base}/", raw_del))
+                if effective_base
+                else _safe_http_url(raw_del)
+            )
+            if resolved_del and (not effective_base or _same_origin(resolved_del, effective_base)):
+                del_url = resolved_del
+
+    if choice_form is not None:
+        raw_action = re.sub(
+            r"&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);",
+            lambda m: html.unescape(m.group(0)),
+            str(choice_form.get("action") or page_url or "/mod/choice/view.php"),
+        ).strip()
+        if effective_base:
+            resolved_act = _safe_http_url(urljoin(f"{effective_base}/", raw_action))
+            if resolved_act and _same_origin(resolved_act, effective_base):
+                submit_url = resolved_act
+        else:
+            submit_url = _safe_http_url(raw_action) or raw_action
+
+        seen_hidden: set[str] = set()
+        for inp in choice_form.select("input[type='hidden']"):
+            n = str(inp.get("name") or "").strip()
+            if n:
+                submit_fields.append((n, str(inp.get("value") or "")))
+                seen_hidden.add(n)
+        if resolved_cmid > 0 and "id" not in seen_hidden:
+            submit_fields.append(("id", str(resolved_cmid)))
+        if "action" not in seen_hidden:
+            submit_fields.append(("action", "makechoice"))
+
+        inputs = choice_form.select("input[name='answer'], input[name='answer[]']")
+        for idx, inp in enumerate(inputs):
+            itype = str(inp.get("type") or "radio").lower()
+            iname = str(inp.get("name") or "answer")
+            if itype == "checkbox" or iname.endswith("[]"):
+                has_checkbox = True
+            opt_val = str(inp.get("value") or "").strip() or str(idx + 1)
+            opt_id = int(opt_val) if opt_val.isdigit() else None
+            checked = inp.has_attr("checked")
+            disabled = inp.has_attr("disabled")
+
+            lbl = None
+            inp_id = inp.get("id")
+            if inp_id:
+                lbl = choice_form.find("label", attrs={"for": inp_id})
+            if lbl is None:
+                lbl = inp.find_parent("label")
+            opt_name = _clean_text(lbl)
+            if not opt_name:
+                parent_li = inp.find_parent("li") or inp.find_parent("div")
+                opt_name = _clean_text(parent_li)
+            if not opt_name:
+                opt_name = f"Lựa chọn {idx + 1}"
+
+            groups.append(
+                CourseGroupEntry(
+                    group_id=opt_val,
+                    name=opt_name,
+                    is_member=checked,
+                    can_join=(not disabled) and bool(submit_url),
+                    can_leave=bool(del_url) and checked,
+                    action_url=submit_url,
+                    action_fields=tuple([*submit_fields, (iname, opt_val)]),
+                    choice_option_id=opt_id,
+                )
+            )
+
+    your_sel_el = root.select_one("#yourselection, .yourselection")
+    your_sel_text = _clean_text(your_sel_el)
+    notice = _clean_text(root.select_one(".alert-success, .alert-info, .alert-danger"))
+    message = notice or your_sel_text
+
+    return GroupActivitySummary(
+        cmid=resolved_cmid,
+        modname="choice",
+        title=clean_title,
+        intro=intro,
+        my_group_names=my_groups,
+        groups=tuple(groups),
+        is_radio_choice=not has_checkbox,
+        submit_url=submit_url,
+        submit_fields=tuple(submit_fields),
+        message=message,
+    )
+
+
+def submit_choice_html(
+    client: Any,
+    *,
+    cmid: int,
+    answers: int | str | Sequence[int | str] = (),
+    sesskey: str = "",
+    action_url: str = "",
+    is_multiple: bool = False,
+    delete: bool = False,
+    base_url: str = "",
+    fallback_title: str = "Lựa chọn",
+) -> tuple[bool, str, GroupActivitySummary]:
+    """Submit or delete a Moodle ``mod_choice`` response over web session HTML."""
+    empty = GroupActivitySummary(cmid=int(cmid or 0), modname="choice", title=fallback_title)
+    if client is None or int(cmid or 0) <= 0:
+        return (False, "Thiếu phiên Moodle hoặc mã hoạt động để gửi lựa chọn.", empty)
+
+    origin = (
+        base_url.rstrip("/")
+        or str(getattr(client, "moodle_site_origin", "") or "").rstrip("/")
+    )
+    if not origin and action_url:
+        p = urlsplit(action_url)
+        if p.scheme and p.netloc:
+            origin = f"{p.scheme}://{p.netloc}"
+    post_url = _safe_http_url(action_url) or (
+        f"{origin}/mod/choice/view.php" if origin else ""
+    )
+    if not post_url or (origin and not _same_origin(post_url, origin)):
+        return (False, "Đường dẫn gửi lựa chọn không hợp lệ.", empty)
+
+    effective_sesskey = str(sesskey or getattr(client, "_sesskey", "") or "").strip()
+
+    if delete:
+        del_url = (
+            f"{origin}/mod/choice/view.php?id={int(cmid)}&action=delchoice"
+            + (f"&sesskey={effective_sesskey}" if effective_sesskey else "")
+        )
+        try:
+            final_url, resp_html, redirected = client.open_session_url(del_url)
+        except Exception as exc:
+            return (False, f"Hủy lựa chọn thất bại: {exc}", empty)
+        if redirected:
+            return (False, "Trang hủy lựa chọn chuyển hướng ngoài hệ thống.", empty)
+        parsed = parse_choice_html(
+            resp_html,
+            int(cmid),
+            base_url=origin,
+            page_url=final_url or del_url,
+            title=fallback_title,
+        )
+        return (True, parsed.message or "Đã hủy lựa chọn.", parsed)
+
+    if isinstance(answers, (int, str)):
+        answer_values = [str(answers)]
+    else:
+        answer_values = [str(a) for a in answers if str(a).strip()]
+    if not answer_values:
+        return (False, "Vui lòng chọn ít nhất một phương án.", empty)
+
+    use_array_key = bool(is_multiple or len(answer_values) > 1)
+    pairs: list[tuple[str, str]] = [
+        ("id", str(int(cmid))),
+        ("action", "makechoice"),
+    ]
+    if effective_sesskey:
+        pairs.append(("sesskey", effective_sesskey))
+    key_name = "answer[]" if use_array_key else "answer"
+    for val in answer_values:
+        pairs.append((key_name, val))
+
+    try:
+        if len(answer_values) > 1 and callable(getattr(client, "open_session_raw", None)):
+            encoded = urlencode(pairs).encode("utf-8")
+            status, final_url, _ctype, body = client.open_session_raw(
+                post_url,
+                method="POST",
+                body=encoded,
+                content_type="application/x-www-form-urlencoded",
+            )
+            if status >= 400:
+                return (False, f"Gửi lựa chọn thất bại (HTTP {status}).", empty)
+            resp_html = body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else ""
+            redirected = False
+        else:
+            final_url, resp_html, redirected = client.submit_session_form(
+                post_url, dict(pairs)
+            )
+    except Exception as exc:
+        return (False, f"Gửi lựa chọn thất bại: {exc}", empty)
+
+    if redirected:
+        return (False, "Trang gửi lựa chọn chuyển hướng bất thường.", empty)
+    parsed = parse_choice_html(
+        resp_html,
+        int(cmid),
+        base_url=origin,
+        page_url=final_url or post_url,
+        title=fallback_title,
+    )
+    err_box = BeautifulSoup(resp_html or "", BS4_PARSER).select_one(
+        ".alert-danger, .errorbox"
+    )
+    if err_box is not None:
+        return (False, _clean_text(err_box) or "Không thể lưu lựa chọn.", parsed)
+    return (True, parsed.message or "Đã lưu lựa chọn thành công.", parsed)
 
 
 def parse_forum_html(
@@ -1400,6 +1733,8 @@ class CourseActivityService:
                 title=module.name or "Điểm danh",
                 status_message="Chưa có phiên Moodle để tải dữ liệu điểm danh.",
             )
+        if "/mod/attendance/view.php" in target_url:
+            target_url = _with_query_param(target_url, "view", "5")
         try:
             final_url, html_text, redirected = client.open_session_url(target_url)
         except Exception as exc:
@@ -1587,6 +1922,15 @@ class CourseActivityService:
                 message="Trang chọn nhóm chuyển hướng ra ngoài.",
             )
         base = self._origin_for(client, final_url or target_url)
+        if modname == "choice":
+            return parse_choice_html(
+                html_text,
+                module.cmid,
+                base_url=base,
+                page_url=final_url or target_url,
+                title=module.name or "Lựa chọn",
+                my_groups=my_groups,
+            )
         if modname == "choicegroup":
             return parse_choicegroup_html(
                 html_text,
@@ -1614,18 +1958,47 @@ class CourseActivityService:
         course_id: int = 0,
     ) -> tuple[bool, str, GroupActivitySummary]:
         modname = (module.modname or "").lower()
-        if modname == "choice" and choice_option_id is not None and self._service is not None:
-            submit_fn = getattr(self._service, "submit_choice_response", None)
-            if callable(submit_fn) and module.instance_id > 0:
-                ok = bool(submit_fn(int(module.instance_id), [int(choice_option_id)]))
-                refreshed = self.fetch_group_activity(source, module, course_id=course_id)
-                return (
-                    ok,
-                    "Đã lưu lựa chọn thành công." if ok else "Không thể gửi lựa chọn.",
-                    refreshed,
-                )
-
         client = self._client_for(source)
+        if (
+            modname == "choice"
+            and source == "courses"
+            and choice_option_id is not None
+            and self._service is not None
+            and module.instance_id > 0
+        ):
+            ws_gate = getattr(client, "ws_gate", None) if client is not None else None
+            origin = self._origin_for(client, module.web_url or module.url) if client is not None else ""
+            ws_allowed = ws_gate is None or not origin or bool(ws_gate.is_ws_available(origin))
+            submit_fn = getattr(self._service, "submit_choice_response", None)
+            if ws_allowed and callable(submit_fn):
+                ok = bool(submit_fn(int(module.instance_id), [int(choice_option_id)]))
+                if ok or client is None:
+                    refreshed = self.fetch_group_activity(source, module, course_id=course_id)
+                    return (
+                        ok,
+                        "Đã lưu lựa chọn thành công." if ok else "Không thể gửi lựa chọn.",
+                        refreshed,
+                    )
+
+        if modname == "choice" and client is not None and (choice_option_id is not None or fields):
+            field_map = dict(fields or {})
+            ans_val: str | int = (
+                choice_option_id
+                if choice_option_id is not None
+                else (field_map.get("answer") or field_map.get("answer[]") or "")
+            )
+            if str(ans_val).strip():
+                ok, msg, updated = submit_choice_html(
+                    client,
+                    cmid=module.cmid,
+                    answers=ans_val,
+                    sesskey=field_map.get("sesskey", ""),
+                    action_url=action_url,
+                    is_multiple=("answer[]" in field_map),
+                    fallback_title=module.name or "Lựa chọn",
+                )
+                return (ok, msg, updated)
+
         if client is None or not action_url:
             empty = GroupActivitySummary(cmid=module.cmid, modname=modname, title=module.name)
             return (False, "Thiếu đường dẫn xác nhận tham gia/rời nhóm.", empty)
@@ -1924,16 +2297,12 @@ class CourseActivityService:
             discussions=tuple(discussions),
         )
 
-    def fetch_discussion_posts(
-        self, source: CourseSource, discussion_id: int
-    ) -> list[ForumPostEntry]:
-        if source != "courses" or self._service is None or discussion_id <= 0:
-            return []
-        posts_fn = getattr(self._service, "get_discussion_posts", None)
-        if not callable(posts_fn):
+    @staticmethod
+    def _parse_forum_posts(raw_posts: Any) -> list[ForumPostEntry]:
+        if not isinstance(raw_posts, list):
             return []
         posts: list[ForumPostEntry] = []
-        for p in posts_fn(int(discussion_id)) or []:
+        for p in raw_posts:
             if not isinstance(p, dict):
                 continue
             author_obj = p.get("author") or {}
@@ -1958,6 +2327,63 @@ class CourseActivityService:
                 )
             )
         return posts
+
+    def fetch_discussion_posts(
+        self, source: CourseSource, discussion_id: int
+    ) -> list[ForumPostEntry]:
+        if discussion_id <= 0:
+            return []
+        client = self._client_for(source)
+
+        # Prefer WS only on courses when WS capability gate is closed/available
+        if source == "courses" and self._service is not None:
+            ws_gate = getattr(client, "ws_gate", None) if client is not None else None
+            origin = self._origin_for(client, "") if client is not None else ""
+            ws_allowed = ws_gate is None or not origin or bool(ws_gate.is_ws_available(origin))
+            posts_fn = getattr(self._service, "get_discussion_posts", None)
+            if ws_allowed and callable(posts_fn):
+                ws_posts = self._parse_forum_posts(posts_fn(int(discussion_id)))
+                if ws_posts or client is None:
+                    return ws_posts
+
+        # AJAX /lib/ajax/service.php works on BOTH courses (4.3) and thnn (4.5)
+        if client is None or not callable(getattr(client, "call_ajax_api", None)):
+            return []
+        try:
+            gen = int(getattr(client, "_session_generation", 0) or 0)
+            res = client.call_ajax_api(
+                "mod_forum_get_discussion_posts",
+                discussionid=int(discussion_id),
+            )
+            if isinstance(res, dict) and res.get("error"):
+                err_text = f"{res.get('errorcode') or ''} {res.get('message') or ''}".lower()
+                if any(
+                    tok in err_text
+                    for tok in ("requirelogin", "invalidsesskey", "sessionipnomatch2", "sesskey")
+                ):
+                    login_fn = getattr(client, "login_session", None)
+                    if callable(login_fn):
+                        try:
+                            ok_login = bool(login_fn(stale_generation=gen))
+                        except TypeError:
+                            ok_login = bool(login_fn(force=True))
+                        if ok_login:
+                            res = client.call_ajax_api(
+                                "mod_forum_get_discussion_posts",
+                                discussionid=int(discussion_id),
+                            )
+            if not isinstance(res, dict) or res.get("error"):
+                return []
+            data = res.get("data") if isinstance(res.get("data"), dict) else res
+            return self._parse_forum_posts(data.get("posts") if isinstance(data, dict) else [])
+        except Exception as exc:
+            logger.warning(
+                "AJAX mod_forum_get_discussion_posts failed (source=%s discussion=%s): %s",
+                source,
+                discussion_id,
+                exc,
+            )
+            return []
 
     # ------------------------------------------------------------------
     # Book / Page / Label

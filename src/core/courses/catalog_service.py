@@ -107,6 +107,27 @@ def _normalize_subject_name(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "").strip()).casefold()
 
 
+def _matches_course_idnumber(idnumber: str, p_code: str, id_dot: str = "") -> bool:
+    """Match Moodle ``idnumber`` against ``<idDot><maHocPhan><suffix>`` (e.g. ``76TT0445``)."""
+    clean_idnum = (idnumber or "").strip()
+    clean_code = (p_code or "").strip()
+    if not clean_idnum or len(clean_code) < 4:
+        return False
+    idnum_u = clean_idnum.upper()
+    code_u = clean_code.upper()
+    if idnum_u == code_u or idnum_u.startswith(code_u):
+        return True
+    clean_dot = (id_dot or "").strip()
+    if clean_dot and idnum_u.startswith(f"{clean_dot.upper()}{code_u}"):
+        return True
+    has_alpha = any(ch.isalpha() for ch in code_u)
+    if has_alpha:
+        return bool(re.match(rf"^\d{{1,4}}{re.escape(code_u)}[A-Z0-9]*$", idnum_u))
+    if len(code_u) >= 6:
+        return bool(re.match(rf"^\d{{1,4}}{re.escape(code_u)}\d*$", idnum_u))
+    return False
+
+
 def _apply_portal_enrichment(
     courses: list[CourseSummary],
     current_term_label: str,
@@ -130,14 +151,24 @@ def _apply_portal_enrichment(
         matched_spec: Optional[dict[str, Any]] = None
         if not sem_conflicts and portal_specs:
             c_code = (course.course_code or "").strip()
+            c_code_u = c_code.upper()
+            c_idnum = (getattr(course, "idnumber", "") or "").strip()
             c_hay = f"{course.shortname} {course.fullname}"
             c_disp_norm = _normalize_subject_name(course.display_name)
             for spec in portal_specs:
                 p_code = str(spec.get("maHocPhan") or "").strip()
+                p_code_u = p_code.upper()
+                p_dot = str(spec.get("idDot") or "").strip()
                 p_name = _normalize_subject_name(str(spec.get("tenMonHoc") or ""))
                 if len(p_code) >= 6 and (
-                    c_code.startswith(p_code) or p_code in c_hay
+                    c_code_u.startswith(p_code_u) or p_code_u in c_hay.upper()
                 ):
+                    matched_spec = spec
+                    break
+                if len(p_code) >= 4 and c_code_u and c_code_u.startswith(p_code_u):
+                    matched_spec = spec
+                    break
+                if len(p_code) >= 4 and _matches_course_idnumber(c_idnum, p_code, p_dot):
                     matched_spec = spec
                     break
                 if len(p_code) >= 3 and re.search(
@@ -229,6 +260,7 @@ def _merge_course_with_cached(
         has_unseen_updates=(fresh.has_unseen_updates or prev.has_unseen_updates),
         is_current_term=(fresh.is_current_term or prev.is_current_term),
         credits=fresh.credits or prev.credits,
+        idnumber=fresh.idnumber or prev.idnumber,
     )
 
 
@@ -1194,15 +1226,16 @@ class CourseCatalogService:
             flight.event.set()
 
     def resolve_module_url(self, source: CourseSource, module: CourseModuleItem) -> str:
-        """Resolve an external target URL for a module, using THNN lazy resolution when needed."""
+        """Resolve an external target URL for a module, using lazy web resolution when needed."""
         valid_source = _validate_source(source)
         fallback = _safe_http_url(module.url) or _safe_http_url(module.web_url)
-        if valid_source == "thnn" and self._thnn_provider is not None:
-            resolver = getattr(self._thnn_provider, "resolve_module_external_url", None)
+        provider = self._provider_for(valid_source)
+        if provider is not None:
+            resolver = getattr(provider, "resolve_module_external_url", None)
             if callable(resolver):
                 try:
                     resolved = self._call_provider(
-                        "thnn",
+                        valid_source,
                         lambda: resolver(module),
                         context="resolve_module_external_url",
                     )
@@ -1210,7 +1243,8 @@ class CourseCatalogService:
                     return fallback
                 except Exception as exc:
                     logger.warning(
-                        "THNN resolve_module_external_url failed (cmid=%s): %s",
+                        "%s resolve_module_external_url failed (cmid=%s): %s",
+                        valid_source.upper(),
                         module.cmid,
                         _format_error(exc),
                     )
