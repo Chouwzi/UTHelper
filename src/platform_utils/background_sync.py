@@ -14,6 +14,21 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _ACTIVITY_DROP_KEYS: frozenset[str] = frozenset({"description_html"})
+_UNIMPLEMENTED_METHOD_MARKERS: tuple[str, ...] = (
+    "missingpluginexception",
+    "no implementation found",
+    "not implemented",
+    "fluttermethodnotimplemented",
+)
+
+
+def _is_unimplemented_method_error(exc: BaseException) -> bool:
+    if isinstance(exc, NotImplementedError):
+        return True
+    if isinstance(exc, RuntimeError):
+        message = str(exc).lower()
+        return any(marker in message for marker in _UNIMPLEMENTED_METHOD_MARKERS)
+    return False
 
 
 def sanitize_method_channel_payload(
@@ -195,11 +210,13 @@ class AndroidBackgroundBridge:
             return {}
         try:
             result = await clear_ws(worker_mode=worker_mode)
-        except NotImplementedError:
-            logger.debug(
-                "Native background plugin does not implement clear_ws_credentials"
-            )
-            return {}
+        except (NotImplementedError, RuntimeError) as exc:
+            if _is_unimplemented_method_error(exc):
+                logger.debug(
+                    "Native background plugin does not implement clear_ws_credentials"
+                )
+                return {}
+            raise
         return result if isinstance(result, dict) else {}
 
     async def import_activities(

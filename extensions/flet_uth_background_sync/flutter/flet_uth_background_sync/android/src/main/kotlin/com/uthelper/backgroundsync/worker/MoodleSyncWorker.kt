@@ -41,6 +41,9 @@ class MoodleSyncWorker(
         val initialSnapshot = syncMutex.withLock {
             val settings = SettingsStore(applicationContext).read()
             if (!settings.enabled) return Result.success()
+            if (settings.workerMode == NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT) {
+                return Result.success()
+            }
             val credential = CredentialVault(applicationContext).read()
             if (credential == null) {
                 dao.setState(SyncStateEntity("token_status", "missing"))
@@ -61,7 +64,11 @@ class MoodleSyncWorker(
                 // logout or account switch cannot be overwritten by stale Room rows or alarms.
                 val currentSettings = SettingsStore(applicationContext).read()
                 val activeCredential = CredentialVault(applicationContext).read()
-                if (!currentSettings.enabled || activeCredential != credential) {
+                if (
+                    !currentSettings.enabled ||
+                    currentSettings.workerMode == NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT ||
+                    activeCredential != credential
+                ) {
                     return@withLock Result.success()
                 }
                 val latestPrevious = dao.activities().associateBy { it.activityKey }

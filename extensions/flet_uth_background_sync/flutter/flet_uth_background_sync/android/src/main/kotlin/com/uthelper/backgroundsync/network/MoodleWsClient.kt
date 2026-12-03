@@ -316,10 +316,10 @@ class MoodleWsClient internal constructor(
                     httpStatus = code,
                 )
             }
-            val isServerError = code in 500..599
+            val isTransientHttpError = code in 500..599 || code == 429 || code == 408
             val hasNonJsonContentType = contentType.isNotEmpty() && !isJsonContentType(contentType)
             val looksLikeHtml = trimmed.startsWith("<")
-            if (!isServerError && (hasNonJsonContentType || looksLikeHtml)) {
+            if (!isTransientHttpError && (hasNonJsonContentType || looksLikeHtml)) {
                 throw WsDisabledException(
                     message = "Moodle Web Services returned non-JSON response (HTTP $code)",
                     errorCode = extractWsDisabledCode(trimmed).ifEmpty { "non_json_response" },
@@ -337,22 +337,26 @@ class MoodleWsClient internal constructor(
                     httpStatus = code,
                 )
             }
-            if (isServerError && !trimmed.startsWith("{")) {
-                throw MoodleWsException("Moodle Web Service server error: HTTP $code")
+            if (isTransientHttpError && !trimmed.startsWith("{")) {
+                throw MoodleWsException("Moodle Web Service transient error: HTTP $code")
             }
             val response = try {
                 JSONObject(trimmed)
             } catch (_: JSONException) {
-                if (!isServerError) {
+                if (!isTransientHttpError) {
                     throw WsDisabledException(
                         message = "Moodle Web Services returned invalid JSON (HTTP $code)",
                         errorCode = preParseDisabledCode.ifEmpty { "non_json_response" },
                         httpStatus = code,
                     )
                 }
-                throw MoodleWsException("Invalid Moodle server error response: HTTP $code")
+                throw MoodleWsException("Invalid Moodle transient error response: HTTP $code")
             }
-            val errorCode = response.optString("errorcode", "").trim().lowercase(Locale.ROOT)
+            val errorCode = if (response.isNull("errorcode")) {
+                ""
+            } else {
+                response.optString("errorcode", "").trim().lowercase(Locale.ROOT)
+            }
             if (errorCode in WS_DISABLED_ERROR_CODES) {
                 throw WsDisabledException(
                     message = response.optString(
@@ -363,7 +367,7 @@ class MoodleWsClient internal constructor(
                     httpStatus = code,
                 )
             }
-            if (response.has("exception") || response.has("errorcode")) {
+            if (response.has("exception") || errorCode.isNotEmpty()) {
                 throw MoodleWsException(
                     response.optString(
                         "message",

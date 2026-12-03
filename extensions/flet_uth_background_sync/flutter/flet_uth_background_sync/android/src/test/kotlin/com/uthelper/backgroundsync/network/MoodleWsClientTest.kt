@@ -220,6 +220,46 @@ class MoodleWsClientTest {
     }
 
     @Test
+    fun callObjectTreatsHttp429And408HtmlAsRetryableAndAllowsBlankOrNullErrorCode() {
+        for (transientCode in listOf(429, 408)) {
+            val transientClient = MoodleWsClient(MoodleCredential("https://courses.ut.edu.vn", "tok")) { endpoint ->
+                fakeConnection(
+                    endpoint,
+                    transientCode,
+                    "<html><body>Rate limited / timeout ($transientCode)</body></html>",
+                    "text/html; charset=utf-8",
+                )
+            }
+            val thrown = assertThrows(MoodleWsException::class.java) {
+                transientClient.callObject("core_calendar_get_action_events_by_timesort", emptyMap())
+            }
+            assertFalse(
+                "HTTP $transientCode HTML must stay retryable, not WsDisabledException",
+                thrown is WsDisabledException,
+            )
+            assertEquals(ListenableWorker.Result.retry(), MoodleSyncWorker.classifyFailureResult(thrown))
+        }
+
+        val blankErrorCodeClient = MoodleWsClient(MoodleCredential("https://courses.ut.edu.vn", "tok")) { endpoint ->
+            fakeConnection(endpoint, 200, """{"events":[],"errorcode":""}""", "application/json")
+        }
+        assertEquals(
+            0,
+            blankErrorCodeClient.callObject("core_calendar_get_action_events_by_timesort", emptyMap())
+                .getJSONArray("events").length(),
+        )
+
+        val nullErrorCodeClient = MoodleWsClient(MoodleCredential("https://courses.ut.edu.vn", "tok")) { endpoint ->
+            fakeConnection(endpoint, 200, """{"events":[],"errorcode":null}""", "application/json")
+        }
+        assertEquals(
+            0,
+            nullErrorCodeClient.callObject("core_calendar_get_action_events_by_timesort", emptyMap())
+                .getJSONArray("events").length(),
+        )
+    }
+
+    @Test
     fun settingsStoreParsesForegroundSnapshotWorkerModeAndDefaultsToWsPeriodic() {
         val context = RuntimeEnvironment.getApplication()
         val store = SettingsStore(context)

@@ -527,6 +527,7 @@ def test_mobile_stage_a_clear_ws_credentials_and_ws_disabled_contracts(monkeypat
     assert '"enablewsdescription"' in ws_client_kt
     assert '"servicenotavailable"' in ws_client_kt
     assert "catch (exception: WsDisabledException)" in worker_kt
+    assert "settings.workerMode == NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT" in worker_kt
     ws_disabled_catch = worker_kt.split("catch (exception: WsDisabledException)", 1)[1].split(
         "catch (exception: MoodleWsException)", 1
     )[0]

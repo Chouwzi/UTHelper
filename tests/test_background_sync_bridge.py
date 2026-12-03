@@ -203,6 +203,64 @@ def test_explicit_logout_and_clear_ws_credentials_bridge_methods():
     assert legacy_native_service.logout_calls == 0
 
 
+def test_clear_ws_credentials_handles_flet_missing_plugin_runtime_error_but_reraises_other_errors(
+    monkeypatch,
+):
+    monkeypatch.setattr("config.settings.UTH_USERNAME", "2251120001")
+    monkeypatch.setattr("config.settings.MOODLE_BASE_URL", "https://courses.ut.edu.vn")
+    monkeypatch.setattr("config.settings.BACKGROUND_CHECK_ANDROID", True)
+    monkeypatch.setattr("config.settings.CHECK_INTERVAL_MINUTES", 60)
+
+    class _MissingPluginNativeService:
+        def __init__(self):
+            self.logout_calls = 0
+            self.configure_calls = []
+
+        async def clear_ws_credentials(self, worker_mode="foreground_snapshot"):
+            raise RuntimeError(
+                "MissingPluginException(No implementation found for method "
+                "clear_ws_credentials on channel com.uthelper/background_sync)"
+            )
+
+        async def logout(self):
+            self.logout_calls += 1
+
+        async def configure(self, payload):
+            self.configure_calls.append(payload)
+            return {"enabled": payload["enabled"]}
+
+    missing_service = _MissingPluginNativeService()
+    bridge = AndroidBackgroundBridge.__new__(AndroidBackgroundBridge)
+    bridge.service = missing_service
+
+    result = asyncio.run(bridge.configure("", token_origin=""))
+    assert result == {"enabled": True}
+    assert missing_service.logout_calls == 0
+    assert len(missing_service.configure_calls) == 1
+    assert missing_service.configure_calls[0]["worker_mode"] == "foreground_snapshot"
+
+    class _ClosedSessionService:
+        def __init__(self):
+            self.logout_calls = 0
+
+        async def clear_ws_credentials(self, worker_mode="foreground_snapshot"):
+            raise RuntimeError("Session closed")
+
+        async def logout(self):
+            self.logout_calls += 1
+
+        async def configure(self, payload):
+            raise AssertionError("configure must not run after Session closed")
+
+    closed_service = _ClosedSessionService()
+    closed_bridge = AndroidBackgroundBridge.__new__(AndroidBackgroundBridge)
+    closed_bridge.service = closed_service
+
+    with pytest.raises(RuntimeError, match="Session closed"):
+        asyncio.run(closed_bridge.configure("", token_origin=""))
+    assert closed_service.logout_calls == 0
+
+
 def test_install_update_forwards_identity_version_signer_and_cancel():
     class FakeService:
         def __init__(self):
