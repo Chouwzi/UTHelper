@@ -14,6 +14,21 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _ACTIVITY_DROP_KEYS: frozenset[str] = frozenset({"description_html"})
+_UNIMPLEMENTED_METHOD_MARKERS: tuple[str, ...] = (
+    "missingpluginexception",
+    "no implementation found",
+    "not implemented",
+    "fluttermethodnotimplemented",
+)
+
+
+def _is_unimplemented_method_error(exc: BaseException) -> bool:
+    if isinstance(exc, NotImplementedError):
+        return True
+    if isinstance(exc, RuntimeError):
+        message = str(exc).lower()
+        return any(marker in message for marker in _UNIMPLEMENTED_METHOD_MARKERS)
+    return False
 
 
 def sanitize_method_channel_payload(
@@ -158,22 +173,51 @@ class AndroidBackgroundBridge:
         from core.demo_sandbox import is_demo_account
         from core.moodle_sites import moodle_site_from_origin
 
+        demo_active = is_demo_account(getattr(settings, "UTH_USERNAME", ""))
+        normalized_token = token.strip() if isinstance(token, str) else ""
         configured_site = moodle_site_from_origin(settings.MOODLE_BASE_URL)
         issuing_site = moodle_site_from_origin(token_origin)
-        if (
-            not is_demo_account(getattr(settings, "UTH_USERNAME", ""))
-            and token
+        foreground_snapshot_mode = False
+        if demo_active:
+            await self.service.logout()
+        elif (
+            normalized_token
             and configured_site is not None
             and issuing_site == configured_site
         ):
-            await self.service.set_credentials(configured_site.origin, token)
+            await self.service.set_credentials(configured_site.origin, normalized_token)
+        elif not normalized_token:
+            await self.clear_ws_credentials(worker_mode="foreground_snapshot")
+            foreground_snapshot_mode = True
         else:
             await self.service.logout()
         sanitized_settings = sanitize_method_channel_payload(
             self.settings_payload(),
             drop_private_keys=True,
         )
+        if foreground_snapshot_mode and isinstance(sanitized_settings, dict):
+            sanitized_settings["worker_mode"] = "foreground_snapshot"
         return await self.service.configure(sanitized_settings)
+
+    async def clear_ws_credentials(
+        self, *, worker_mode: str = "foreground_snapshot"
+    ) -> dict[str, Any]:
+        """Clear only WS token/periodic worker while preserving offline alarms & DB."""
+        if not self.service:
+            return {}
+        clear_ws = getattr(self.service, "clear_ws_credentials", None)
+        if not callable(clear_ws):
+            return {}
+        try:
+            result = await clear_ws(worker_mode=worker_mode)
+        except (NotImplementedError, RuntimeError) as exc:
+            if _is_unimplemented_method_error(exc):
+                logger.debug(
+                    "Native background plugin does not implement clear_ws_credentials"
+                )
+                return {}
+            raise
+        return result if isinstance(result, dict) else {}
 
     async def import_activities(
         self, activities: list[dict[str, Any]], *, authoritative: bool = True

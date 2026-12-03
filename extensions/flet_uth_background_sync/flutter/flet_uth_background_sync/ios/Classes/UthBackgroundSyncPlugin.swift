@@ -191,11 +191,25 @@ public final class UthBackgroundSyncPlugin: NSObject, FlutterPlugin, UNUserNotif
         case "install_update":
             result(["status": "unavailable_on_ios"])
 
+        case "clear_ws_credentials":
+            // Stage A non-WS mode: iOS never stores WS tokens and schedules
+            // exclusively from foreground snapshots. Keep stored notification
+            // preferences, delivery receipts, and pending calendar triggers intact.
+            let arguments = call.arguments as? [String: Any]
+            let rawMode = text(arguments?["worker_mode"])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let workerMode = rawMode == "ws_periodic" ? "ws_periodic" : "foreground_snapshot"
+            result([
+                "cleared": true,
+                "worker_mode": workerMode,
+            ])
+
         case "logout":
             // Moodle data only: Portal class-schedule notifications are owned
             // by "schedule_class_sessions" (enabled=false) and must survive a
-            // Moodle logout, otherwise a configure() without a token would wipe
-            // a freshly armed class schedule.
+            // Moodle logout. Explicit logout wipes deadline notifications,
+            // stored preferences, and delivery receipts.
             clearDeadlineNotifications()
             defaults.removeObject(forKey: Self.settingsKey)
             defaults.removeObject(forKey: Self.receiptsKey)
@@ -495,13 +509,25 @@ public final class UthBackgroundSyncPlugin: NSObject, FlutterPlugin, UNUserNotif
         "finished",
         "submitted for grading",
         "đã nộp",
+        "đã nộp để chấm điểm",
         "đã nộp, chờ chấm",
         "đã làm",
+        "đã xong",
         "đã hoàn thành",
         "đã chấm",
         "đã chấm điểm",
+        "đã cho điểm",
         "đã công bố",
         "released",
+    ]
+
+    private static let coursesSources: Set<String> = [
+        "ws_api",
+        "ws_assign_api",
+        "ws_quiz_calendar_api",
+        "ajax_api",
+        "web_assign_api",
+        "web_quiz_api",
     ]
 
     private func isThnnActivity(_ activity: [String: Any]) -> Bool {
@@ -530,7 +556,7 @@ public final class UthBackgroundSyncPlugin: NSObject, FlutterPlugin, UNUserNotif
         let source = text(activity["source"] ?? activity["source_kind"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        if site == "courses" || ["ws_api", "ws_assign_api", "ws_quiz_calendar_api"].contains(source) {
+        if site == "courses" || Self.coursesSources.contains(source) {
             return true
         }
         let rawUrl = text(activity["url"]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -554,7 +580,7 @@ public final class UthBackgroundSyncPlugin: NSObject, FlutterPlugin, UNUserNotif
             if let statusData = details["status_data"] as? [String: Any] {
                 for key in ["Chấm điểm", "Grading status", "Trạng thái chấm"] {
                     let gVal = text(statusData[key]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if ["graded", "released", "đã chấm", "đã chấm điểm", "đã công bố"].contains(gVal) {
+                    if ["graded", "released", "đã chấm", "đã chấm điểm", "đã cho điểm", "đã công bố"].contains(gVal) {
                         return "graded"
                     }
                 }
@@ -740,6 +766,7 @@ public final class UthBackgroundSyncPlugin: NSObject, FlutterPlugin, UNUserNotif
                 let pending = requests.filter { $0.identifier.hasPrefix(Self.requestPrefix) }.count
                 self.finish(result, [
                     "worker_backend": "ios_user_notifications",
+                    "worker_mode": "foreground_snapshot",
                     "permission_status": settings.authorizationStatus.rawValue,
                     "exact_alarm_allowed": true,
                     "pending_reminders": pending,

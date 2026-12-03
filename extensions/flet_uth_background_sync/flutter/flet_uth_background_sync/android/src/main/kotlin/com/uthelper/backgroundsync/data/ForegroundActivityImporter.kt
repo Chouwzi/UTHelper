@@ -137,13 +137,15 @@ class ForegroundActivityImporter {
             "graded", "in_progress", "overdue", "abandoned", "attempted",
             -> cleaned
             "new", "reopened", "not submitted", "no submission", "no submissions",
-            "chưa nộp", "chưa làm", "được mở lại",
+            "no submissions have been made yet", "nothing has been submitted for this assignment",
+            "no attempt", "chưa nộp", "chưa làm", "không có bài nộp",
+            "không có bài nộp nào cho bài tập này", "không làm lại", "được mở lại", "đã mở lại",
             -> "not_submitted"
-            "bản nháp" -> "draft"
-            "submitted for grading", "finished", "đã nộp", "đã nộp, chờ chấm",
-            "đã làm", "đã hoàn thành",
+            "bản nháp", "draft (not submitted)", "bản nháp (chưa nộp)" -> "draft"
+            "submitted for grading", "finished", "đã nộp", "đã nộp để chấm điểm",
+            "đã nộp, chờ chấm", "đã làm", "đã xong", "đã hoàn thành",
             -> "submitted"
-            "released", "đã chấm", "đã chấm điểm", "đã công bố" -> "graded"
+            "released", "đã chấm", "đã chấm điểm", "đã cho điểm", "đã công bố" -> "graded"
             "not opened", "chưa mở" -> "not_opened"
             "inprogress", "đang làm" -> "in_progress"
             "quá hạn" -> "overdue"

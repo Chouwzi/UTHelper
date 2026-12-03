@@ -281,10 +281,16 @@ class ActivityCard(ft.Container):
         effective_cd_color = C.TEXT_SECONDARY if _is_submitted else cd_color
         self._countdown_ctrl.value = cd_text
         self._countdown_ctrl.color = effective_cd_color
-        self._progress_ctrl.value = progress_val
+        show_progress = (
+            bool(deadline_str)
+            and not _is_submitted
+            and not overdue
+            and progress_val is not None
+        )
+        self._progress_ctrl.value = progress_val if progress_val is not None else 0.0
         self._progress_ctrl.color = bar_color
         self._progress_ctrl.bgcolor = C.BORDER
-        self._progress_ctrl.visible = bool(deadline_str) and not _is_submitted and not overdue
+        self._progress_ctrl.visible = show_progress
 
         self._optional_rows.controls.clear()
         if submission:
@@ -307,37 +313,54 @@ class ActivityCard(ft.Container):
         is_late_active = (status_label == "NỘP MUỘN")
         late_status = data.get("late_status", "")
         cutoff_ts = data.get("cutoff_date", 0)
-        if is_late_active and cutoff_ts and not _is_submitted:
-            try:
-                if isinstance(cutoff_ts, (int, float)) and cutoff_ts > 0:
-                    cutoff_dt = datetime.fromtimestamp(cutoff_ts)
-                else:
-                    cutoff_dt = parse_datetime(str(cutoff_ts))
-                if cutoff_dt:
-                    cutoff_text = f"Hạn chót: {cutoff_dt.strftime('%d/%m %H:%M')}"
-                    self._optional_rows.controls.append(
-                        ft.Container(
-                            content=ft.Text(
-                                cutoff_text,
-                                size=10.5,
-                                color=C.WARNING,
-                                weight=ft.FontWeight.W_600,
-                            ),
-                            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-                            bgcolor=ft.Colors.with_opacity(0.11, C.WARNING),
-                            border_radius=6,
+        has_cutoff = bool(cutoff_ts) and (
+            (isinstance(cutoff_ts, (int, float)) and cutoff_ts > 0)
+            or (isinstance(cutoff_ts, str) and cutoff_ts.strip() not in ("", "0"))
+        )
+        if is_late_active and not _is_submitted:
+            cutoff_badge_added = False
+            if has_cutoff:
+                try:
+                    if isinstance(cutoff_ts, (int, float)) and cutoff_ts > 0:
+                        cutoff_dt = datetime.fromtimestamp(cutoff_ts)
+                    else:
+                        cutoff_dt = parse_datetime(str(cutoff_ts))
+                    if cutoff_dt:
+                        cutoff_text = f"Hạn chót: {cutoff_dt.strftime('%d/%m %H:%M')}"
+                        self._optional_rows.controls.append(
+                            ft.Container(
+                                content=ft.Text(
+                                    cutoff_text,
+                                    size=10.5,
+                                    color=C.WARNING,
+                                    weight=ft.FontWeight.W_600,
+                                ),
+                                padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+                                bgcolor=ft.Colors.with_opacity(0.11, C.WARNING),
+                                border_radius=6,
+                            )
                         )
+                        cutoff_badge_added = True
+                except Exception:
+                    pass
+            if not cutoff_badge_added:
+                self._optional_rows.controls.append(
+                    ft.Container(
+                        content=ft.Text(
+                            "Vẫn cho nộp muộn",
+                            size=10.5,
+                            color=C.WARNING,
+                            weight=ft.FontWeight.W_600,
+                        ),
+                        padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+                        bgcolor=ft.Colors.with_opacity(0.11, C.WARNING),
+                        border_radius=6,
                     )
-            except Exception:
-                pass
+                )
         elif (
             not _is_submitted
             and (late_status == "closed" or overdue)
-            and bool(cutoff_ts)
-            and (
-                (isinstance(cutoff_ts, (int, float)) and cutoff_ts > 0)
-                or (isinstance(cutoff_ts, str) and cutoff_ts.strip() not in ("", "0"))
-            )
+            and has_cutoff
         ):
             self._optional_rows.controls.append(
                 ft.Container(
@@ -470,16 +493,17 @@ class ActivityCard(ft.Container):
         cd_text, overdue, cd_color, progress_val = get_card_countdown(self.data)
         is_submitted = getattr(self, "_is_submitted", False)
         effective_cd_color = C.TEXT_SECONDARY if is_submitted else cd_color
-        show_progress = not is_submitted and not overdue
+        show_progress = not is_submitted and not overdue and progress_val is not None
+        effective_progress = progress_val if progress_val is not None else 0.0
         changed = (
             self._countdown_ctrl.value != cd_text
             or self._countdown_ctrl.color != effective_cd_color
-            or self._progress_ctrl.value != progress_val
+            or self._progress_ctrl.value != effective_progress
             or self._progress_ctrl.visible != show_progress
         )
         self._countdown_ctrl.value = cd_text
         self._countdown_ctrl.color = effective_cd_color
-        self._progress_ctrl.value = progress_val
+        self._progress_ctrl.value = effective_progress
         self._progress_ctrl.color = cd_color
         self._progress_ctrl.visible = show_progress
         return changed

@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from core.activity_status import (
@@ -61,10 +61,13 @@ def _extract_item_cmid(item: dict[str, Any]) -> int | None:
     return None
 
 
+_UNVERIFIED_ACTION_EVENT_SOURCES: frozenset[str] = frozenset({"ws_api", "ajax_api"})
+
+
 def status_hydration_candidates(
     items: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Return only Courses cards whose student status still requires Moodle WS verification."""
+    """Return only Courses cards whose student status still requires Moodle verification."""
     candidates = []
     for item in items:
         if not item.get("url"):
@@ -92,15 +95,22 @@ def status_hydration_candidates(
             and (
                 raw_norm == "new"
                 or (
-                    item.get("source") == "ws_api"
+                    item.get("source") in _UNVERIFIED_ACTION_EVENT_SOURCES
                     and status == "not_submitted"
                     and not has_verified_status_data
                 )
             )
         )
+        is_unverified_quiz = (
+            activity_type == "quiz"
+            and status == "not_submitted"
+            and not (
+                item.get("source") == "web_quiz_api" and has_verified_status_data
+            )
+        )
         if (
             status == "unknown"
-            or (activity_type == "quiz" and status == "not_submitted")
+            or is_unverified_quiz
             or is_unverified_action_assign
         ):
             candidates.append(item)
@@ -187,21 +197,34 @@ def apply_pre_dispatch_status_hydration(
             item["submission_status"] = "unknown"
 
 
+def apply_cached_course_completions(
+    items: list[dict[str, Any]],
+    completed_cmids_by_source: Mapping[str, set[int]],
+) -> None:
+    """Promote activities on both ``courses`` and ``thnn`` to ``'submitted'`` when CourseCacheStore marks cmid completed."""
+    courses_done = completed_cmids_by_source.get("courses") or set()
+    thnn_done = completed_cmids_by_source.get("thnn") or set()
+    if not courses_done and not thnn_done:
+        return
+    for item in items:
+        if normalize_submission_status(item.get("submission_status")) != "unknown":
+            continue
+        target_set = thnn_done if _is_thnn_item(item) else courses_done
+        if not target_set:
+            continue
+        cmid = _extract_item_cmid(item)
+        if cmid is not None and cmid in target_set:
+            item["submission_status"] = "submitted"
+
+
 def apply_cached_thnn_completions(
     items: list[dict[str, Any]],
     completed_thnn_cmids: set[int],
 ) -> None:
-    """Promote THNN activities to 'submitted' when CourseCacheStore already marks cmid completed."""
+    """Backward-compatible wrapper promoting THNN activities from cached course trees."""
     if not completed_thnn_cmids:
         return
-    for item in items:
-        if not _is_thnn_item(item):
-            continue
-        if normalize_submission_status(item.get("submission_status")) != "unknown":
-            continue
-        cmid = _extract_item_cmid(item)
-        if cmid is not None and cmid in completed_thnn_cmids:
-            item["submission_status"] = "submitted"
+    apply_cached_course_completions(items, {"thnn": completed_thnn_cmids})
 
 
 def card_detail_prefetch_candidates(

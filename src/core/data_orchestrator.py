@@ -1,5 +1,6 @@
 import html
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -17,20 +18,64 @@ from core.activity_status import (
 from core.demo_sandbox import is_demo_account, normalize_demo_username
 from core.grade_monitor import GradeMonitor
 from core.maintenance import MaintenanceNotice, UthMaintenanceError
+from core.moodle.capability_gate import WsCapabilityGate
+from core.moodle.quiz_overview_parser import parse_quiz_overview_html
+from core.moodle.web_sync_adapter import (
+    MoodleWebSyncAdapter,
+    SiteSyncResult,
+    parse_activity_detail_html,
+)
 from core.moodle_service import MoodleService
-from config import settings
+from config import _USER_DATA_DIR, settings
 from models import Assignment
 
 logger = logging.getLogger(__name__)
 
+_TIER2_FULL_RECONCILE_INTERVAL_SECONDS = 900.0  # 15 minutes (Spec §5.3C)
+
+_STATUS_KEY_SUBMISSION_ALIASES: frozenset[str] = frozenset(
+    {
+        "submission status",
+        "trạng thái bài nộp",
+        "trạng thái nộp bài",
+    }
+)
+_STATUS_KEY_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
+    _STATUS_KEY_SUBMISSION_ALIASES,
+    frozenset(
+        {
+            "grading status",
+            "trạng thái chấm",
+            "trạng thái chấm điểm",
+            "chấm điểm",
+        }
+    ),
+    frozenset(
+        {
+            "last modified",
+            "sửa lần cuối",
+            "lần sửa đổi cuối",
+            "chỉnh sửa lần cuối",
+            "sửa đổi lần cuối",
+        }
+    ),
+)
+
+
 class DataOrchestrator:
     """
     Điều phối việc lấy dữ liệu trực tiếp từ server Moodle UTH.
-    Sử dụng MoodleClient để kết nối và MoodleParser để phân tích.
+    Sử dụng MoodleClient để kết nối và MoodleWebSyncAdapter / MoodleService để đồng bộ.
     """
     
     def __init__(self):
-        self.client = MoodleClient()
+        gate_path = (
+            None
+            if os.environ.get("UTH_TEST_MODE") == "1"
+            else _USER_DATA_DIR / "cache" / "ws_capabilities.json"
+        )
+        self._ws_gate = WsCapabilityGate(state_path=gate_path)
+        self.client = MoodleClient(ws_gate=self._ws_gate)
         self.moodle_service = MoodleService(
             self.client.call_ws_api,
             grade_report_fetcher=self.client.fetch_grade_report_html,
@@ -38,16 +83,25 @@ class DataOrchestrator:
                 self.client, "last_grade_report_error", ""
             ),
             client=self.client,
+            ws_gate=self._ws_gate,
         )
-        self.thnn_client = MoodleClient("https://thnn.ut.edu.vn")
+        self.thnn_client = MoodleClient("https://thnn.ut.edu.vn", ws_gate=self._ws_gate)
         self.thnn_service = MoodleService(
             self.thnn_client.call_ajax_api,
             client=self.thnn_client,
+            ws_gate=self._ws_gate,
         )
         self._thnn_lock = threading.RLock()
         self._thnn_generation: int = 0
+        self._courses_cache_by_account: dict[str, List[Dict[str, Any]]] = {}
         self._thnn_cache_by_account: dict[str, List[Dict[str, Any]]] = {}
+        self.last_enrolled_courses_by_source: dict[str, list[Any]] = {}
         self._last_thnn_fetch_ts_by_account: dict[str, float] = {}
+        self._last_server_ts_by_site: dict[tuple[str, str], int] = {}
+        self._last_full_tier2_at_by_site: dict[tuple[str, str], float] = {}
+        self._force_full_tier2_sites: set[str] = set()
+        self._quiz_overview_parser = parse_quiz_overview_html
+        self._web_sync_adapters: dict[str, tuple[int, MoodleWebSyncAdapter]] = {}
         self._ws_parallel_timeout: float = 25.0
         self._courses_cache = None
         self.is_logged_in = False
@@ -121,6 +175,16 @@ class DataOrchestrator:
                     self._thnn_generation = (
                         int(getattr(self, "_thnn_generation", 0)) + 1
                     )
+                    for adapter_pair in getattr(self, "_web_sync_adapters", {}).values():
+                        try:
+                            adapter_pair[1].clear_cache()
+                        except Exception:
+                            pass
+                    if hasattr(self, "_last_server_ts_by_site"):
+                        self._last_server_ts_by_site.clear()
+                    if hasattr(self, "_last_full_tier2_at_by_site"):
+                        self._last_full_tier2_at_by_site.clear()
+                    self._force_full_tier2_sites = {"courses", "thnn"}
             if hasattr(self, "_detail_lock"):
                 self.clear_detail_cache()
             client = getattr(self, "client", None)
@@ -249,8 +313,22 @@ class DataOrchestrator:
                     )
                     if hasattr(self, "_thnn_cache_by_account"):
                         self._thnn_cache_by_account.clear()
+                    if hasattr(self, "_courses_cache_by_account"):
+                        self._courses_cache_by_account.clear()
+                    if hasattr(self, "last_enrolled_courses_by_source"):
+                        self.last_enrolled_courses_by_source.clear()
                     if hasattr(self, "_last_thnn_fetch_ts_by_account"):
                         self._last_thnn_fetch_ts_by_account.clear()
+                    for adapter_pair in getattr(self, "_web_sync_adapters", {}).values():
+                        try:
+                            adapter_pair[1].clear_cache()
+                        except Exception:
+                            pass
+                    if hasattr(self, "_last_server_ts_by_site"):
+                        self._last_server_ts_by_site.clear()
+                    if hasattr(self, "_last_full_tier2_at_by_site"):
+                        self._last_full_tier2_at_by_site.clear()
+                    self._force_full_tier2_sites = {"courses", "thnn"}
             if hasattr(self, "_detail_lock"):
                 self.clear_detail_cache()
             for client_attr in ("client", "thnn_client"):
@@ -322,6 +400,36 @@ class DataOrchestrator:
                 fut.cancel()
             pool.shutdown(wait=False, cancel_futures=True)
 
+    @staticmethod
+    def _is_thnn_activity(activity_data: Dict[str, Any]) -> bool:
+        if (
+            activity_data.get("site_identity") == "thnn"
+            or activity_data.get("source") == "thnn_sync"
+        ):
+            return True
+        raw_url = str(activity_data.get("url") or "").strip()
+        if not raw_url:
+            return False
+        host = (urlsplit(raw_url).hostname or "").casefold()
+        return host == "thnn.ut.edu.vn" or host.endswith(".thnn.ut.edu.vn")
+
+    def _mark_force_full_tier2_for_url(self, url: str) -> None:
+        site_key = "thnn" if self._is_thnn_activity({"url": url}) else "courses"
+        lock = getattr(self, "_thnn_lock", None)
+        if lock is not None:
+            with lock:
+                sites = getattr(self, "_force_full_tier2_sites", None)
+                if not isinstance(sites, set):
+                    sites = set()
+                    self._force_full_tier2_sites = sites
+                sites.add(site_key)
+        else:
+            sites = getattr(self, "_force_full_tier2_sites", None)
+            if not isinstance(sites, set):
+                sites = set()
+                self._force_full_tier2_sites = sites
+            sites.add(site_key)
+
     def update_cached_submission_status(self, url: str, new_status: str):
         """Cập nhật trạng thái nộp bài trực tiếp trong cache để đồng bộ giao diện."""
         canonical_status = normalize_submission_status(new_status)
@@ -336,6 +444,7 @@ class DataOrchestrator:
                     status_data = details.get("status_data", {})
                     if isinstance(status_data, dict):
                         status_data["Trạng thái nộp bài"] = canonical_status
+        self._mark_force_full_tier2_for_url(url)
 
     def invalidate_detail_cache(self, url: str):
         """Xóa cache chi tiết của một URL cụ thể (khi có tác vụ ghi như nộp/xóa bài)."""
@@ -343,6 +452,7 @@ class DataOrchestrator:
             self._detail_cache.pop(url, None)
             self._detail_cache_saved_at.pop(url, None)
             self._detail_cache_lru.pop(url, None)
+        self._mark_force_full_tier2_for_url(url)
         logger.debug("Đã invalidate cache chi tiết cho URL: %s", url)
 
     def _get_userid(self) -> Optional[int]:
@@ -419,13 +529,264 @@ class DataOrchestrator:
             raise UthMaintenanceError(maint_notice)
         return self.is_logged_in
 
-    def get_latest_activities(self) -> List[Dict[str, Any]]:
-        """Đăng nhập và lấy danh sách hoạt động mới nhất qua WS API."""
+    def _is_ws_available_for(self, client_obj: Any) -> bool:
+        if client_obj is None:
+            return False
+        origin = getattr(client_obj, "moodle_site_origin", "")
+        if not isinstance(origin, str) or not origin:
+            return True
+        gate = getattr(client_obj, "ws_gate", None) or getattr(self, "_ws_gate", None)
+        if gate is not None and callable(getattr(gate, "is_ws_available", None)):
+            return bool(gate.is_ws_available(origin))
+        return True
+
+    def _is_client_quiz_leased(self, client_obj: Any) -> bool:
+        fn = getattr(client_obj, "_is_active_quiz_session_leased", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return False
+        return False
+
+    def _get_web_sync_adapter(self, site_identity: str) -> MoodleWebSyncAdapter:
+        site_key = "thnn" if site_identity == "thnn" else "courses"
+        client_obj = self.thnn_client if site_key == "thnn" else self.client
+        client_id = id(client_obj)
+        with self._thnn_lock:
+            adapters = getattr(self, "_web_sync_adapters", None)
+            if adapters is None:
+                adapters = {}
+                self._web_sync_adapters = adapters
+            existing = adapters.get(site_key)
+            if existing is not None and existing[0] == client_id:
+                return existing[1]
+            crit = int(getattr(settings, "URGENCY_CRITICAL_HOURS", 24) or 24)
+            warn = int(getattr(settings, "URGENCY_WARNING_HOURS", 72) or 72)
+            adapter = MoodleWebSyncAdapter(
+                client_obj,
+                site_key,
+                is_moodle_45=(site_key == "thnn"),
+                quiz_overview_parser=getattr(self, "_quiz_overview_parser", None),
+                critical_hours=crit,
+                warning_hours=warn,
+            )
+            adapters[site_key] = (client_id, adapter)
+            return adapter
+
+    def _sync_one_web_site(
+        self,
+        site_identity: str,
+        *,
+        force_full_tier2: bool = False,
+    ) -> SiteSyncResult:
+        site_key = "thnn" if site_identity == "thnn" else "courses"
+        client_obj = self.thnn_client if site_key == "thnn" else self.client
+        account_key = self._thnn_account_key()
+        with self._thnn_lock:
+            start_gen = self._thnn_generation
+            cache_map = (
+                self._thnn_cache_by_account
+                if site_key == "thnn"
+                else self._courses_cache_by_account
+            )
+            last_known_good = list(cache_map.get(account_key, []))
+            last_server_ts = self._last_server_ts_by_site.get((account_key, site_key))
+            last_full_mono = float(
+                self._last_full_tier2_at_by_site.get((account_key, site_key), 0.0)
+            )
+            pending_force_site = site_key in getattr(
+                self, "_force_full_tier2_sites", set()
+            )
+
+        if self._is_client_quiz_leased(client_obj):
+            return SiteSyncResult(
+                site_identity=site_key,
+                activities=list(last_known_good),
+                deferred=True,
+                defer_reason="quiz_session_active",
+                ok=True,
+            )
+
+        can_web = getattr(client_obj, "can_access_web_session", None)
+        if callable(can_web) and not bool(can_web()):
+            if site_key == "thnn":
+                return SiteSyncResult(site_identity=site_key, activities=[], ok=True)
+            return SiteSyncResult(
+                site_identity=site_key,
+                activities=[],
+                ok=False,
+                error="missing_credentials",
+            )
+
+        fetch_months = max(1, min(int(getattr(settings, "FETCH_MONTHS", 1)), 3))
+        include_past_due = bool(
+            getattr(settings, "INCLUDE_PAST_DUE", False)
+            or getattr(settings, "SHOW_OVERDUE", False)
+        )
+        now_mono = time.monotonic()
+        should_force_full = bool(
+            force_full_tier2
+            or pending_force_site
+            or last_server_ts is None
+            or last_full_mono <= 0.0
+            or (now_mono - last_full_mono) >= _TIER2_FULL_RECONCILE_INTERVAL_SECONDS
+        )
+        adapter = self._get_web_sync_adapter(site_key)
+        site_result = adapter.fetch_site_activities(
+            include_past_due=include_past_due,
+            fetch_months=fetch_months,
+            last_server_ts=last_server_ts,
+            force_full_tier2=should_force_full,
+            previous_activities=last_known_good,
+        )
+
+        if site_result.deferred:
+            if site_result.defer_reason == "maintenance":
+                maint = self._client_maintenance_notice(client_obj)
+                if maint is not None and site_key == "courses":
+                    raise UthMaintenanceError(maint)
+            return SiteSyncResult(
+                site_identity=site_key,
+                activities=list(last_known_good),
+                deferred=True,
+                defer_reason=site_result.defer_reason,
+                ok=True,
+            )
+
+        if not site_result.ok:
+            maint = self._client_maintenance_notice(client_obj)
+            if maint is not None and site_key == "courses":
+                raise UthMaintenanceError(maint)
+            if site_key == "thnn":
+                return SiteSyncResult(
+                    site_identity=site_key,
+                    activities=list(last_known_good),
+                    error=site_result.error,
+                    ok=False,
+                )
+            return site_result
+
+        with self._thnn_lock:
+            if self._thnn_state_matches_locked(account_key, start_gen):
+                cache_map[account_key] = list(site_result.activities)
+                if site_key == "thnn":
+                    self._last_thnn_fetch_ts_by_account[account_key] = time.time()
+                if site_result.server_ts is not None:
+                    self._last_server_ts_by_site[(account_key, site_key)] = (
+                        site_result.server_ts
+                    )
+                if site_result.tier2_full_reconciled:
+                    self._last_full_tier2_at_by_site[(account_key, site_key)] = (
+                        time.monotonic()
+                    )
+                    if isinstance(getattr(self, "_force_full_tier2_sites", None), set):
+                        self._force_full_tier2_sites.discard(site_key)
+                if site_result.courses:
+                    try:
+                        from core.moodle.web_course_provider import (
+                            build_course_summary_from_ajax_dict,
+                        )
+
+                        cli_obj = self.thnn_client if site_key == "thnn" else self.client
+                        base_origin = str(getattr(cli_obj, "moodle_site_origin", "") or "")
+                        built_summaries = []
+                        seen_cids: set[int] = set()
+                        for raw_c in site_result.courses:
+                            if not isinstance(raw_c, dict):
+                                continue
+                            summary = build_course_summary_from_ajax_dict(
+                                raw_c, source=site_key, base_url=base_origin
+                            )
+                            if summary is not None and summary.id not in seen_cids:
+                                seen_cids.add(summary.id)
+                                built_summaries.append(summary)
+                        if built_summaries:
+                            if not isinstance(
+                                getattr(self, "last_enrolled_courses_by_source", None), dict
+                            ):
+                                self.last_enrolled_courses_by_source = {}
+                            self.last_enrolled_courses_by_source[site_key] = built_summaries
+                    except Exception:
+                        logger.debug(
+                            "Could not build cross-warm summaries for %s",
+                            site_key,
+                            exc_info=True,
+                        )
+                if site_key == "courses":
+                    if site_result.courses:
+                        self._courses_cache = list(site_result.courses)
+                    if site_result.userid is not None:
+                        self._userid_cache = site_result.userid
+            else:
+                return SiteSyncResult(site_identity=site_key, activities=[], ok=True)
+        return site_result
+
+    def _fetch_thnn_via_web_adapter(
+        self, *, force_full_tier2: bool = False
+    ) -> List[Dict[str, Any]]:
+        result = self._sync_one_web_site("thnn", force_full_tier2=force_full_tier2)
+        return list(result.activities)
+
+    def _fetch_via_web_sync(
+        self, *, force_full_tier2: bool = False
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Run unified Non-WS Tier-1/Tier-2 web sync across ``courses || thnn`` in parallel."""
         self._sync_account_scope()
-        ws_result = self._fetch_via_ws_api()
+        try:
+            courses_res, thnn_res = self._run_parallel_bounded(
+                [
+                    lambda: self._sync_one_web_site(
+                        "courses", force_full_tier2=force_full_tier2
+                    ),
+                    lambda: self._sync_one_web_site(
+                        "thnn", force_full_tier2=force_full_tier2
+                    ),
+                ],
+                timeout=max(30.0, float(self._ws_parallel_timeout)),
+            )
+        except UthMaintenanceError:
+            raise
+        except Exception as exc:
+            maint_notice = self._client_maintenance_notice(self.client)
+            if maint_notice is not None:
+                raise UthMaintenanceError(maint_notice) from exc
+            logger.warning("Dual-site web sync failed: %s", exc)
+            return None
+
+        if not isinstance(courses_res, SiteSyncResult) or not courses_res.ok:
+            maint_notice = self._client_maintenance_notice(self.client)
+            if maint_notice is not None:
+                raise UthMaintenanceError(maint_notice)
+            return None
+        if courses_res.deferred and not courses_res.activities:
+            # Deferred under QuizSessionLease with no warm in-memory snapshot:
+            # fail outcome so caller preserves the last-known-good disk cache.
+            return None
+
+        combined: List[Dict[str, Any]] = list(courses_res.activities)
+        if isinstance(thnn_res, SiteSyncResult) and thnn_res.activities:
+            combined.extend(thnn_res.activities)
+
+        self.is_logged_in = True
+        self._last_fetch_ts = int(time.time())
+        logger.info(
+            "Web/AJAX sync returned %d activities (courses=%d, thnn=%d).",
+            len(combined),
+            len(courses_res.activities),
+            len(thnn_res.activities) if isinstance(thnn_res, SiteSyncResult) else 0,
+        )
+        return combined
+
+    def get_latest_activities(
+        self, *, force_full_tier2: bool = False
+    ) -> List[Dict[str, Any]]:
+        """Đăng nhập và lấy danh sách hoạt động mới nhất qua WS hoặc Web/AJAX."""
+        self._sync_account_scope()
+        ws_result = self._fetch_via_ws_api(force_full_tier2=force_full_tier2)
         if ws_result is not None:
             return ws_result
-        logger.error("Không thể lấy dữ liệu từ WS API.")
+        logger.error("Không thể lấy dữ liệu từ Moodle.")
         return []
 
     def refresh_course_grades(self):
@@ -452,18 +813,82 @@ class DataOrchestrator:
             return courses, changes
 
     def check_grade_changes(self) -> List:
-        """Check for grade changes using GradeMonitor.
+        """Check for grade changes across both ``courses`` and ``thnn`` sites.
 
-        Returns:
-            List of GradeChange objects if changes detected, empty list otherwise.
+        Uses ``/grade/report/overview/index.php`` over authenticated web session on
+        ``thnn`` and on ``courses`` whenever Web Services are unavailable, while
+        strictly respecting each site's ``QuizSessionLease`` and
+        ``InteractiveWebSessionLease``.
         """
         self._sync_account_scope()
-        userid = self._get_userid()
-        if userid is None:
-            return []
-        return self.grade_monitor.check_for_changes(
-            self.moodle_service, userid
+        all_changes: List = []
+
+        # 1. courses.ut.edu.vn
+        courses_client = getattr(self, "client", None)
+        courses_origin = (
+            str(getattr(courses_client, "moodle_site_origin", "") or "").strip()
+            if courses_client is not None
+            else ""
         )
+        ws_gate = getattr(courses_client, "ws_gate", None) if courses_client is not None else None
+        ws_available = (
+            ws_gate is None or not courses_origin or bool(ws_gate.is_ws_available(courses_origin))
+        )
+
+        if ws_available:
+            userid = self._get_userid()
+            if userid is not None:
+                ws_changes = self.grade_monitor.check_for_changes(
+                    self.moodle_service, userid, site_id="courses"
+                )
+                all_changes.extend(ws_changes)
+                if (
+                    not ws_changes
+                    and ws_gate is not None
+                    and courses_origin
+                    and not ws_gate.is_ws_available(courses_origin)
+                    and courses_client is not None
+                ):
+                    can_web_fn = getattr(courses_client, "can_access_web_session", None)
+                    if not callable(can_web_fn) or can_web_fn():
+                        all_changes.extend(
+                            self.grade_monitor.check_web_overview_changes(
+                                courses_client, site_id="courses"
+                            )
+                        )
+            elif courses_client is not None:
+                can_web_fn = getattr(courses_client, "can_access_web_session", None)
+                if not callable(can_web_fn) or can_web_fn():
+                    all_changes.extend(
+                        self.grade_monitor.check_web_overview_changes(
+                            courses_client, site_id="courses"
+                        )
+                    )
+        elif courses_client is not None:
+            can_web_fn = getattr(courses_client, "can_access_web_session", None)
+            if not callable(can_web_fn) or can_web_fn():
+                all_changes.extend(
+                    self.grade_monitor.check_web_overview_changes(
+                        courses_client, site_id="courses"
+                    )
+                )
+
+        # 2. thnn.ut.edu.vn
+        thnn_client = getattr(self, "thnn_client", None)
+        if thnn_client is not None:
+            can_thnn_fn = getattr(
+                thnn_client,
+                "can_access_web_session",
+                getattr(thnn_client, "can_authenticate_html_session", None),
+            )
+            if not callable(can_thnn_fn) or can_thnn_fn():
+                all_changes.extend(
+                    self.grade_monitor.check_web_overview_changes(
+                        thnn_client, site_id="thnn"
+                    )
+                )
+
+        return all_changes
     
 
     def _should_sync_thnn(self, now_ts: float) -> bool:
@@ -731,17 +1156,18 @@ class DataOrchestrator:
             'site_identity': identity
         }
 
-    def _fetch_via_ws_api(self) -> Optional[List[Dict[str, Any]]]:
-        """Lấy activities bằng Moodle Web Services API (stateless, JSON).
-        
-        PERF-OPT: Parallel API calls + eliminated redundant fetches.
-        Kết hợp 3 nguồn:
-        1. calendar action events (bài chưa nộp, có deadline tương lai)
-        2. mod_assign_get_assignments (TẤT CẢ bài tập kể cả đã nộp)
-        3. calendar events + catalog quiz có chọn lọc (quiz đã làm)
-        Merge lại để hoạt động đã hoàn thành không bị mất khỏi danh sách.
+    def _fetch_via_ws_api(
+        self, *, force_full_tier2: bool = False
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Lấy activities bằng Web/AJAX (khi WS tắt) hoặc Moodle Web Services API.
+
+        Khi ``WsCapabilityGate`` ở trạng thái ``OPEN_DISABLED`` (Non-WS), định tuyến
+        thẳng sang ``_fetch_via_web_sync()`` (song song ``courses || thnn``) với 0 RTT WS.
         """
         self._sync_account_scope()
+        demo_mode = is_demo_account(getattr(settings, "UTH_USERNAME", ""))
+        if not demo_mode and not self._is_ws_available_for(self.client):
+            return self._fetch_via_web_sync(force_full_tier2=force_full_tier2)
         try:
             from datetime import datetime
             now_ts = int(datetime.now().timestamp())
@@ -755,6 +1181,8 @@ class DataOrchestrator:
                 maint_notice = self._client_maintenance_notice(self.client)
                 if maint_notice is not None:
                     raise UthMaintenanceError(maint_notice)
+                if not demo_mode and not self._is_ws_available_for(self.client):
+                    return self._fetch_via_web_sync(force_full_tier2=force_full_tier2)
                 logger.warning("Không xác định được Moodle user id; snapshot không đầy đủ.")
                 return None
             
@@ -824,10 +1252,17 @@ class DataOrchestrator:
             results = self.moodle_service.ws_events_to_assignments(events) if events else []
             
             # Đồng bộ THNN
-            if self._should_sync_thnn(now_ts):
-                thnn_results = self._fetch_thnn_activities(now_ts)
-            else:
+            if demo_mode:
+                if self._should_sync_thnn(now_ts):
+                    thnn_results = self._fetch_thnn_activities(now_ts)
+                else:
+                    thnn_results = self._thnn_activities_cache
+            elif not self._should_sync_thnn(now_ts):
                 thnn_results = self._thnn_activities_cache
+            else:
+                thnn_results = self._fetch_thnn_via_web_adapter(
+                    force_full_tier2=force_full_tier2
+                )
             if thnn_results:
                 results.extend(thnn_results)
             
@@ -1043,19 +1478,20 @@ class DataOrchestrator:
 
         return results
     
-    async def _fetch_via_ws_api_async(self) -> Optional[List[Dict[str, Any]]]:
-        """Lấy activities bằng WS API bất đồng bộ (non-blocking).
-        
-        PERF-OPT: Delegates to parallel _fetch_via_ws_api in thread.
-        """
+    async def _fetch_via_ws_api_async(
+        self, *, force_full_tier2: bool = False
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Lấy activities bất đồng bộ (non-blocking) qua Web/AJAX hoặc WS API."""
         try:
             import asyncio
-            result = await asyncio.to_thread(self._fetch_via_ws_api)
+            result = await asyncio.to_thread(
+                self._fetch_via_ws_api, force_full_tier2=force_full_tier2
+            )
             return result
         except UthMaintenanceError:
             raise
         except Exception as e:
-            logger.warning("WS API async fetch thất bại: %s", e)
+            logger.warning("WS/Web API async fetch thất bại: %s", e)
             return None
 
     def _merge_all_assignments(
@@ -1205,22 +1641,28 @@ class DataOrchestrator:
         
         return calendar_results
     
-    async def get_latest_activities_async(self) -> List[Dict[str, Any]]:
+    async def get_latest_activities_async(
+        self, *, force_full_tier2: bool = False
+    ) -> List[Dict[str, Any]]:
         """Phiên bản async của get_latest_activities - dùng trực tiếp trong event loop."""
         self._sync_account_scope()
-        ws_result = await self._fetch_via_ws_api_async()
+        ws_result = await self._fetch_via_ws_api_async(
+            force_full_tier2=force_full_tier2
+        )
         if ws_result is not None:
             return ws_result
-        logger.error("Không thể lấy dữ liệu async từ WS API.")
+        logger.error("Không thể lấy dữ liệu async từ Moodle.")
         return []
 
-    async def fetch_activity_outcome_async(self):
+    async def fetch_activity_outcome_async(self, *, force_full_tier2: bool = False):
         """Return a typed result so failure cannot masquerade as an empty feed."""
         from core.sync_coordinator import FetchOutcome
 
         self._sync_account_scope()
         try:
-            ws_result = await self._fetch_via_ws_api_async()
+            ws_result = await self._fetch_via_ws_api_async(
+                force_full_tier2=force_full_tier2
+            )
         except UthMaintenanceError:
             raise
         except Exception as exc:
@@ -1231,7 +1673,51 @@ class DataOrchestrator:
 
 
     @staticmethod
+    def _normalize_status_key(key: Any) -> str:
+        return " ".join(str(key or "").strip().rstrip(":").casefold().split())
+
+    @classmethod
+    def _status_key_alias_group(cls, norm_key: str) -> Optional[frozenset[str]]:
+        for group in _STATUS_KEY_ALIAS_GROUPS:
+            if norm_key in group:
+                return group
+        return None
+
+    @classmethod
+    def _merge_status_data(
+        cls,
+        existing: Optional[Dict[str, Any]],
+        incoming: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Merge status_data dicts while deduplicating EN/VI semantic key aliases."""
+        merged: Dict[str, Any] = {}
+        for source in (existing, incoming):
+            if not isinstance(source, dict):
+                continue
+            for raw_k, raw_v in source.items():
+                key = str(raw_k or "").strip()
+                if not key:
+                    continue
+                norm = cls._normalize_status_key(key)
+                target_key = (
+                    "Trạng thái nộp bài"
+                    if norm in _STATUS_KEY_SUBMISSION_ALIASES
+                    else key
+                )
+                group = cls._status_key_alias_group(norm)
+                if group is not None:
+                    for prior_key in list(merged.keys()):
+                        if (
+                            prior_key != target_key
+                            and cls._normalize_status_key(prior_key) in group
+                        ):
+                            merged.pop(prior_key, None)
+                merged[target_key] = raw_v
+        return merged
+
+    @classmethod
     def _merge_cached_detail_for_activity(
+        cls,
         activity_data: Dict[str, Any],
         cached: Dict[str, Any],
     ) -> Dict[str, Any]:
@@ -1254,10 +1740,9 @@ class DataOrchestrator:
             current_status_data if isinstance(current_status_data, dict) else {}
         )
         if cached_status_data or current_status_data:
-            details["status_data"] = {
-                **current_status_data,
-                **cached_status_data,
-            }
+            details["status_data"] = cls._merge_status_data(
+                current_status_data, cached_status_data
+            )
 
         incoming_status = extract_canonical_submission_status(activity_data)
         cached_status = extract_canonical_submission_status(cached)
@@ -1342,23 +1827,48 @@ class DataOrchestrator:
                 cache_generation = self._detail_cache_generation
 
         try:
-            # WS API (stateless, không kick browser)
-            if settings.MOODLE_WS_TOKEN or (
-                is_demo_account(getattr(settings, "UTH_USERNAME", ""))
-                and bool(
-                    getattr(
-                        getattr(self, "client", None),
-                        "has_site_credentials",
-                        False,
+            is_thnn = self._is_thnn_activity(activity_data)
+            target_client = self.thnn_client if is_thnn else self.client
+            demo_mode = is_demo_account(getattr(settings, "UTH_USERNAME", ""))
+            ws_usable = (
+                not is_thnn
+                and self._is_ws_available_for(self.client)
+                and (
+                    bool(settings.MOODLE_WS_TOKEN)
+                    or (
+                        demo_mode
+                        and bool(
+                            getattr(
+                                getattr(self, "client", None),
+                                "has_site_credentials",
+                                False,
+                            )
+                        )
                     )
                 )
-            ):
+            )
+            if ws_usable:
                 ws_result = self._fetch_detail_via_ws(activity_data)
                 if ws_result:
                     self._set_cached_detail(url, ws_result, cache_generation)
                     return ws_result
 
-            logger.debug("WS API không lấy được chi tiết cho %s.", url)
+            # Dual-site Non-WS HTML quiz hydration (Moodle 4.3 courses & 4.5 thnn)
+            if self._is_quiz_activity(activity_data):
+                html_quiz_result = self._fetch_quiz_detail_via_html(activity_data)
+                if html_quiz_result:
+                    self._set_cached_detail(url, html_quiz_result, cache_generation)
+                    return html_quiz_result
+            else:
+                # On-demand HTML view.php detail parsing (including assign prefetched_snapshot in 1 GET)
+                can_web_fn = getattr(target_client, "can_access_web_session", None)
+                if callable(can_web_fn) and bool(can_web_fn()):
+                    html_result = self._fetch_detail_via_html(activity_data, target_client)
+                    if html_result:
+                        self._set_cached_detail(url, html_result, cache_generation)
+                        return html_result
+
+            logger.debug("WS/Web API không lấy được chi tiết cho %s.", url)
             return activity_data
         finally:
             if owned_inflight is not None:
@@ -1366,16 +1876,119 @@ class DataOrchestrator:
                     if self._detail_inflight.get(url) is owned_inflight:
                         self._detail_inflight.pop(url, None)
                     owned_inflight.set()
+
+    def _fetch_detail_via_html(
+        self,
+        activity_data: Dict[str, Any],
+        target_client: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """On-demand HTML detail hydration from ``/mod/<mod>/view.php`` (1 GET)."""
+        url = str(activity_data.get("url") or "").strip()
+        if not url or not callable(getattr(target_client, "open_session_url", None)):
+            return None
+        modulename = self._detail_module_name(activity_data)
+        try:
+            final_url, html_text, redirected = target_client.open_session_url(url)
+        except UthMaintenanceError:
+            raise
+        except Exception as exc:
+            logger.debug("HTML detail fetch error for %s: %s", url, exc)
+            return None
+        if redirected or not html_text:
+            return None
+
+        parsed = parse_activity_detail_html(
+            html_text,
+            final_url or url,
+            modulename,
+            quiz_overview_parser=getattr(self, "_quiz_overview_parser", None),
+        )
+        result = dict(activity_data)
+        details = result.get("details")
+        details = dict(details) if isinstance(details, dict) else {}
+
+        if parsed.get("description_html"):
+            details["description_html"] = parsed["description_html"]
+        if parsed.get("intro_attachments"):
+            details["intro_attachments"] = list(parsed["intro_attachments"])
+        if parsed.get("status_data"):
+            details["status_data"] = self._merge_status_data(
+                details.get("status_data"), parsed["status_data"]
+            )
+        if parsed.get("course_full_name") and not details.get("course_full_name"):
+            details["course_full_name"] = parsed["course_full_name"]
+        if parsed.get("open_time") and not details.get("open_time"):
+            details["open_time"] = parsed["open_time"]
+        if parsed.get("quiz_info"):
+            details["quiz_info"] = list(parsed["quiz_info"])
+        if parsed.get("quiz_attempt_status"):
+            details["quiz_attempt_status"] = parsed["quiz_attempt_status"]
+        if parsed.get("attempts_allowed"):
+            details["attempts_allowed"] = parsed["attempts_allowed"]
+        if parsed.get("time_limit"):
+            details["time_limit"] = parsed["time_limit"]
+
+        parsed_status = normalize_submission_status(parsed.get("submission_status"))
+        if modulename in {"assign", "assignment"}:
+            cmid = self._extract_cmid_from_activity(activity_data)
+            if cmid:
+                from core.moodle.submission_web_gateway import parse_assign_view_details
+
+                assign_parsed = parse_assign_view_details(
+                    html_text, final_url or url, int(cmid)
+                )
+                if assign_parsed.get("description_html") and not details.get("description_html"):
+                    details["description_html"] = assign_parsed["description_html"]
+                if assign_parsed.get("intro_attachments") and not details.get("intro_attachments"):
+                    details["intro_attachments"] = assign_parsed["intro_attachments"]
+                if assign_parsed.get("status_data"):
+                    details["status_data"] = self._merge_status_data(
+                        details.get("status_data"), assign_parsed["status_data"]
+                    )
+                if assign_parsed.get("time_remaining_text"):
+                    details["time_remaining_text"] = assign_parsed["time_remaining_text"]
+                details["prefetched_snapshot"] = assign_parsed["prefetched_snapshot"]
+                assign_status = normalize_submission_status(
+                    assign_parsed.get("submission_status")
+                )
+                if assign_status != "unknown":
+                    parsed_status = assign_status
+
+        result["details"] = details
+        if parsed_status != "unknown":
+            result["submission_status"] = parsed_status
+        return result
+
+    def _fetch_detail_via_web(self, activity_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Fetch assignment detail + prefetched SubmissionSnapshot in ONE GET view.php."""
+        url = str(activity_data.get("url") or "").strip()
+        if not url:
+            return None
+        if self._detail_module_name(activity_data) != "assign":
+            return None
+        is_thnn = self._is_thnn_activity(activity_data)
+        site_client = (
+            getattr(self, "thnn_client", None)
+            if is_thnn
+            else getattr(self, "client", None)
+        )
+        if site_client is None or not callable(getattr(site_client, "open_session_url", None)):
+            return None
+        can_access = getattr(site_client, "can_access_web_session", None)
+        if callable(can_access):
+            try:
+                if not can_access():
+                    return None
+            except Exception:
+                return None
+        return self._fetch_detail_via_html(activity_data, site_client)
     
     def _fetch_detail_via_ws(self, activity_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Lấy chi tiết bài tập qua WS API - không cần session, không kick browser."""
         # Xác định cmid và course_id từ activity_data
         url = str(activity_data.get("url") or "")
         activity_type = activity_data.get("type", "other")
-        if (
-            activity_data.get("site_identity") == "thnn"
-            or urlsplit(url).netloc.lower().endswith("thnn.ut.edu.vn")
-        ):
+        if self._is_thnn_activity(activity_data):
             # Tránh gửi nhầm cmid/course_id của THNN sang Moodle WS của courses.ut.edu.vn.
             return None
         
@@ -1485,6 +2098,156 @@ class DataOrchestrator:
         return result
 
     @staticmethod
+    def _is_quiz_activity(activity_data: Dict[str, Any]) -> bool:
+        if str(activity_data.get("type") or "").strip().casefold() == "quiz":
+            return True
+        url = str(activity_data.get("url") or "")
+        return "/mod/quiz/view.php" in url.casefold()
+
+    def _fetch_quiz_detail_via_html(
+        self, activity_data: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Hydrate quiz details & review links from ``/mod/quiz/view.php`` on both 4.3 & 4.5."""
+        url = str(activity_data.get("url") or "").strip()
+        if not url:
+            return None
+
+        is_thnn = self._is_thnn_activity(activity_data)
+        client = getattr(self, "thnn_client" if is_thnn else "client", None)
+        if client is None:
+            return None
+        open_fn = getattr(client, "open_session_url", None)
+        if not callable(open_fn):
+            return None
+        can_access_fn = getattr(client, "can_access_web_session", None)
+        if callable(can_access_fn):
+            try:
+                if not can_access_fn():
+                    return None
+            except Exception:
+                return None
+
+        try:
+            final_url, html_text, redirected = open_fn(url)
+        except UthMaintenanceError:
+            raise
+        except Exception as exc:
+            logger.debug("HTML quiz detail fetch error for %s: %s", url, exc)
+            return None
+        if redirected or not html_text:
+            return None
+
+        overview = parse_quiz_overview_html(html_text, final_url or url)
+        result = dict(activity_data)
+        raw_details = result.get("details")
+        details: Dict[str, Any] = dict(raw_details) if isinstance(raw_details, dict) else {}
+
+        if overview.intro_html:
+            details["description_html"] = overview.intro_html
+        if overview.attempts_allowed_text:
+            details["attempts_allowed"] = overview.attempts_allowed_text
+        elif overview.max_attempts > 0:
+            details["attempts_allowed"] = str(overview.max_attempts)
+        if overview.time_limit_text:
+            details["time_limit"] = overview.time_limit_text
+        elif overview.time_limit_seconds > 0:
+            details["time_limit"] = f"{overview.time_limit_seconds // 60} phút"
+        if overview.time_open > 0 and not details.get("open_time"):
+            from datetime import datetime as _dt
+
+            try:
+                details["open_time"] = _dt.fromtimestamp(overview.time_open).isoformat()
+            except (OSError, OverflowError, ValueError):
+                if overview.time_open_text:
+                    details["open_time"] = overview.time_open_text
+        elif overview.time_open_text and not details.get("open_time"):
+            details["open_time"] = overview.time_open_text
+
+        quiz_info_lines = list(overview.quiz_info)
+        serialized_attempts: list[dict[str, Any]] = []
+        for att in overview.attempts:
+            score_display = att.grade_text or att.marks_text
+            if (
+                score_display
+                and att.max_grade is not None
+                and "/" not in score_display
+                and "out of" not in score_display.casefold()
+                and "trên" not in score_display.casefold()
+            ):
+                score_display = f"{score_display} / {att.max_grade:g}"
+            info_line = f"Lần {att.attempt_number}: {att.state_label or att.raw_state or att.state}"
+            if score_display:
+                info_line += f" - Điểm: {score_display}"
+            quiz_info_lines.append(info_line)
+            serialized_attempts.append(
+                {
+                    "attempt_number": att.attempt_number,
+                    "attempt_id": att.attempt_id,
+                    "cmid": att.cmid or overview.cmid,
+                    "state": att.state,
+                    "state_label": att.state_label,
+                    "score_text": score_display,
+                    "grade_value": att.grade_value,
+                    "time_submitted": att.time_submitted or att.completed_on,
+                    "review_url": att.review_url if att.review_permitted else "",
+                    "review_permitted": bool(att.review_permitted and att.review_url),
+                    "review_notice": att.review_notice,
+                }
+            )
+
+        if quiz_info_lines:
+            details["quiz_info"] = quiz_info_lines
+        details["quiz_attempts"] = serialized_attempts
+        details["quiz_has_unfinished_attempt"] = overview.has_unfinished_attempt
+        details["quiz_attempts_remaining"] = overview.attempts_remaining
+        if overview.prevent_messages:
+            details["quiz_prevent_messages"] = list(overview.prevent_messages)
+
+        latest_rev = overview.latest_reviewable_attempt
+        details["quiz_review_permitted"] = latest_rev is not None
+        details["quiz_review_url"] = latest_rev.review_url if latest_rev is not None else ""
+        details["quiz_review_attempt_id"] = (
+            latest_rev.attempt_id if latest_rev is not None else 0
+        )
+        details["quiz_review_attempt_number"] = (
+            latest_rev.attempt_number if latest_rev is not None else 0
+        )
+        details["quiz_review_state_label"] = (
+            latest_rev.state_label if latest_rev is not None else ""
+        )
+
+        quiz_security = dict(details.get("quiz_security") or {})
+        if overview.requires_seb:
+            rules = list(quiz_security.get("activerulenames") or [])
+            if "quizaccess_seb" not in rules:
+                rules.append("quizaccess_seb")
+            quiz_security["activerulenames"] = rules
+            quiz_security["browsersecurity"] = "safebrowser"
+        if overview.requires_password:
+            quiz_security["requires_password"] = True
+        if quiz_security:
+            details["quiz_security"] = quiz_security
+
+        status_data = dict(details.get("status_data") or {})
+        if overview.attempts:
+            last = overview.attempts[-1]
+            status_data["Trạng thái"] = last.state_label or last.raw_state or last.state
+            status_data["Số lần đã làm"] = str(len(overview.attempts))
+            if overview.final_grade_text:
+                status_data["Điểm"] = overview.final_grade_text
+            elif last.grade_text:
+                status_data["Điểm"] = last.grade_text
+        else:
+            status_data.setdefault("Trạng thái", "Chưa thực hiện")
+        details["status_data"] = status_data
+
+        canonical_status = overview.canonical_submission_status
+        details["quiz_attempt_status"] = canonical_status
+        result["submission_status"] = canonical_status
+        result["details"] = details
+        return result
+
+    @staticmethod
     def _extract_cmid_from_activity(activity_data: Dict[str, Any]) -> Optional[int]:
         raw_cmid = activity_data.get("cmid")
         if raw_cmid is not None and not isinstance(raw_cmid, bool):
@@ -1507,7 +2270,9 @@ class DataOrchestrator:
     def _fetch_one_activity_status(
         self, activity_data: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
-        """Fetch student state using IDs already present in the catalog."""
+        """Fetch student state using IDs already present in the catalog (WS mode only)."""
+        if not self._is_ws_available_for(self.client):
+            return None
         activity_type = activity_data.get("type")
         status = "unknown"
 
@@ -1531,44 +2296,78 @@ class DataOrchestrator:
                 return None
             status = resolve_moodle_assign_submission_status(response)
         elif activity_type == "quiz":
-            quiz_id = activity_data.get("quiz_id")
-            if not quiz_id:
-                cmid = self._extract_cmid_from_activity(activity_data)
-                course_id = activity_data.get("course_id")
-                get_quizzes = getattr(
-                    self.moodle_service, "get_quizzes_by_courses", None
+            quiz_url = str(activity_data.get("url") or "")
+            is_thnn_quiz = (
+                activity_data.get("site_identity") == "thnn"
+                or activity_data.get("source") == "thnn_sync"
+                or (urlsplit(quiz_url).hostname or "").casefold() == "thnn.ut.edu.vn"
+            )
+            courses_cli = getattr(self, "client", None)
+            ws_gate = (
+                getattr(courses_cli, "ws_gate", None)
+                if courses_cli is not None
+                else None
+            )
+            courses_origin = (
+                str(getattr(courses_cli, "moodle_site_origin", "") or "")
+                if courses_cli is not None
+                else ""
+            )
+            ws_available = (
+                not is_thnn_quiz
+                and (
+                    bool(ws_gate.is_ws_available(courses_origin))
+                    if (ws_gate is not None and courses_origin)
+                    else True
                 )
-                if cmid and course_id and callable(get_quizzes):
-                    try:
-                        quizzes = get_quizzes([int(course_id)]) or []
-                        for q in quizzes:
-                            if isinstance(q, dict) and int(
-                                q.get("coursemodule") or 0
-                            ) == int(cmid):
-                                quiz_id = q.get("id")
-                                break
-                    except (TypeError, ValueError):
-                        quiz_id = None
-            if not quiz_id:
-                return None
-            attempts = self.moodle_service.get_quiz_attempts(int(quiz_id))
+            )
+            attempts = None
+            if ws_available:
+                quiz_id = activity_data.get("quiz_id")
+                if not quiz_id:
+                    cmid = self._extract_cmid_from_activity(activity_data)
+                    course_id = activity_data.get("course_id")
+                    get_quizzes = getattr(
+                        self.moodle_service, "get_quizzes_by_courses", None
+                    )
+                    if cmid and course_id and callable(get_quizzes):
+                        try:
+                            quizzes = get_quizzes([int(course_id)]) or []
+                            for q in quizzes:
+                                if isinstance(q, dict) and int(
+                                    q.get("coursemodule") or 0
+                                ) == int(cmid):
+                                    quiz_id = q.get("id")
+                                    break
+                        except (TypeError, ValueError):
+                            quiz_id = None
+                if quiz_id:
+                    attempts = self.moodle_service.get_quiz_attempts(int(quiz_id))
             if attempts is None:
-                return None
-            states = {
-                normalize_submission_status(attempt.get("state"))
-                for attempt in attempts
-                if isinstance(attempt, dict)
-            }
-            if "graded" in states:
-                status = "graded"
-            elif "submitted" in states:
-                status = "submitted"
-            elif "in_progress" in states:
-                status = "in_progress"
-            elif attempts:
-                status = next((value for value in states if value != "unknown"), "attempted")
+                html_quiz = self._fetch_quiz_detail_via_html(activity_data)
+                if html_quiz is None:
+                    return None
+                status = normalize_submission_status(
+                    html_quiz.get("submission_status")
+                )
             else:
-                status = "not_submitted"
+                states = {
+                    normalize_submission_status(attempt.get("state"))
+                    for attempt in attempts
+                    if isinstance(attempt, dict)
+                }
+                if "graded" in states:
+                    status = "graded"
+                elif "submitted" in states:
+                    status = "submitted"
+                elif "in_progress" in states:
+                    status = "in_progress"
+                elif attempts:
+                    status = next(
+                        (value for value in states if value != "unknown"), "attempted"
+                    )
+                else:
+                    status = "not_submitted"
         else:
             return None
 
@@ -1646,6 +2445,7 @@ class DataOrchestrator:
         """
         Prefetch chi tiết một hoạt động vào cache. Trả về True nếu đã cache sẵn hoặc fetch thành công.
         Dùng cho background prefetch - không raise exception.
+        Builder Check #1: tuyệt đối không cào nền HTML ``/mod/*/view.php`` ở chế độ Non-WS hoặc THNN.
         """
         self._sync_account_scope()
         url = activity_data.get("url")
@@ -1653,6 +2453,13 @@ class DataOrchestrator:
             return True
         if not force_refresh and self._get_cached_detail(url) is not None:
             return True
+        is_thnn = self._is_thnn_activity(activity_data)
+        target_client = self.thnn_client if is_thnn else self.client
+        if is_thnn or (
+            not is_demo_account(getattr(settings, "UTH_USERNAME", ""))
+            and not self._is_ws_available_for(target_client)
+        ):
+            return False
         try:
             self.fetch_full_details(activity_data, force_refresh, cache_generation)
             return self._get_cached_detail(url) is not None
@@ -1662,16 +2469,30 @@ class DataOrchestrator:
     def prefetch_all_details(self, activities: List[Dict[str, Any]], workers: int = 4,
                               cancel_flag=None, force_refresh: bool = False) -> int:
         """
-        Prefetch chi tiết tất cả hoạt động bằng ThreadPoolExecutor.
+        Prefetch chi tiết tất cả hoạt động bằng ThreadPoolExecutor (WS mode only).
         cancel_flag: callable trả về True khi cần dừng.
         force_refresh: bỏ qua cache, load lại từ đầu
         Trả về số lượng đã fetch thành công.
         """
         self._sync_account_scope()
+        if not is_demo_account(getattr(settings, "UTH_USERNAME", "")) and not self._is_ws_available_for(
+            self.client
+        ):
+            return 0
         if force_refresh:
-            pending = [a for a in activities if a.get("url")]
+            pending = [
+                a
+                for a in activities
+                if a.get("url") and not self._is_thnn_activity(a)
+            ]
         else:
-            pending = [a for a in activities if a.get("url") and self._get_cached_detail(a["url"]) is None]
+            pending = [
+                a
+                for a in activities
+                if a.get("url")
+                and not self._is_thnn_activity(a)
+                and self._get_cached_detail(a["url"]) is None
+            ]
             
         if not pending:
             return 0

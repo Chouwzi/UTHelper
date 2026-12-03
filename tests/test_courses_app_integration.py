@@ -389,6 +389,15 @@ def test_courses_coordinator_routes_document_and_archive_overlays(tmp_path: Path
         assert len(coord.courses_view._overlays) == 1
         assert coord.courses_view._overlays[-1].data == "reader:notes.txt"
         assert coord.courses_view.handle_back() is True
+        # Task 11 offload: record_recent is scheduled asynchronously off the UI thread
+        recent_tasks = [
+            item
+            for item in coord._page.scheduled
+            if getattr(item[0], "__name__", "") == "_record_recent_async"
+        ]
+        assert len(recent_tasks) == 2
+        for fn, args, kwargs in recent_tasks:
+            asyncio.run(fn(*args, **kwargs))
         assert len(recents) == 2
     finally:
         coord.close()

@@ -15,7 +15,13 @@ data class NativeSettings(
     val dndEnabled: Boolean = false,
     val dndStartHour: Int = 22,
     val dndEndHour: Int = 7,
-)
+    val workerMode: String = WORKER_MODE_WS_PERIODIC,
+) {
+    companion object {
+        const val WORKER_MODE_WS_PERIODIC = "ws_periodic"
+        const val WORKER_MODE_FOREGROUND_SNAPSHOT = "foreground_snapshot"
+    }
+}
 
 class SettingsStore(context: Context) {
     private val preferences = context.getSharedPreferences(
@@ -40,6 +46,14 @@ class SettingsStore(context: Context) {
             val minute = json.optInt("notify_minutes_before", 0)
             (hours + listOfNotNull(minute.takeIf { it > 0 })).distinct()
         }.ifEmpty { NativeSettings().countdownMinutes }
+        val rawWorkerMode = json.optString("worker_mode", NativeSettings.WORKER_MODE_WS_PERIODIC)
+            .trim()
+            .lowercase()
+        val workerMode = when (rawWorkerMode) {
+            NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT ->
+                NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT
+            else -> NativeSettings.WORKER_MODE_WS_PERIODIC
+        }
         return NativeSettings(
             enabled = json.optBoolean("enabled", true),
             intervalMinutes = json.optInt("interval_minutes", 60)
@@ -52,6 +66,7 @@ class SettingsStore(context: Context) {
             dndEnabled = json.optBoolean("dnd_enabled", false),
             dndStartHour = json.optInt("dnd_start", 22).coerceIn(0, 23),
             dndEndHour = json.optInt("dnd_end", 7).coerceIn(0, 23),
+            workerMode = workerMode,
         )
     }
 

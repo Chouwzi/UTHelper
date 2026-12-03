@@ -336,11 +336,44 @@ class CoursesCoordinator:
             on_course_loaded=lambda c, secs: self._schedule(
                 self._prefetch_course_attachments_async, c, secs
             ),
+            on_completion_toggled=self._handle_completion_toggled,
         )
         if self._telemetry is not None:
             attach_courses = getattr(self._telemetry, "attach_courses_view", None)
             if callable(attach_courses):
                 attach_courses(self.courses_view)
+
+    def _handle_completion_toggled(
+        self, course: CourseSummary, mod: CourseModuleItem, completed: bool
+    ) -> None:
+        """Publish manual completion toggles through ActivityStateBus for cross-tab sync."""
+        cb = getattr(self, "_on_assignment_status_changed", None)
+        if not callable(cb):
+            return
+        url = str(getattr(mod, "url", "") or getattr(mod, "web_url", "") or "").strip()
+        status = "submitted" if completed else "not_submitted"
+        site_identity = str(getattr(course, "source", "") or "").strip()
+        cmid = int(getattr(mod, "cmid", 0) or 0)
+        course_id = int(getattr(course, "id", 0) or 0) or None
+        epoch = self._resolve_account_epoch()
+        kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(cb)
+            params = sig.parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if accepts_var_kw or "expected_account_epoch" in params:
+                kwargs["expected_account_epoch"] = epoch
+            if accepts_var_kw or "site_identity" in params:
+                kwargs["site_identity"] = site_identity
+            if accepts_var_kw or "cmid" in params:
+                kwargs["cmid"] = cmid
+            if accepts_var_kw or "course_id" in params:
+                kwargs["course_id"] = course_id
+        except (TypeError, ValueError):
+            pass
+        cb(url, status, **kwargs)
 
     def _emit_course_activity_opened(self, activity_kind: str, source_site: str) -> None:
         telemetry = getattr(self, "_telemetry", None)
@@ -382,16 +415,24 @@ class CoursesCoordinator:
         if callable(fn):
             fn(action=action, outcome=outcome, file_count=file_count)
 
-    def _schedule(self, coro_fn: Callable[..., Any], *args: Any) -> None:
+    def _schedule(self, coro_fn: Callable[..., Any], *args: Any) -> bool:
         run_task = getattr(self._page, "run_task", None)
         if callable(run_task):
             run_task(coro_fn, *args)
-            return
+            return True
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(coro_fn(*args))
         except RuntimeError:
-            pass
+            loop = None
+        if loop is not None:
+            coro = coro_fn(*args)
+            try:
+                loop.create_task(coro)
+            except BaseException:
+                coro.close()
+                raise
+            return True
+        return False
 
     def _dispatch_cb(self, fn: Callable[..., Any], *args: Any) -> None:
         if not callable(fn):
@@ -578,6 +619,8 @@ class CoursesCoordinator:
             on_telemetry_submission=self._emit_submission_telemetry,
             embedded_in_pane=True,
             on_open_url=self._handle_course_url_action,
+            on_open_external=self._launch_url_safe,
+            get_account_epoch=self._resolve_account_epoch,
         )
         pane_assign_holder: dict[str, PaneAssignmentView] = {}
 
@@ -618,11 +661,16 @@ class CoursesCoordinator:
                 if desc_html:
                     from gui.core.utils import (
                         clear_cached_description_images,
+                        html_to_markdown,
                         pre_cache_description_images,
                     )
 
-                    cached_html = await asyncio.to_thread(
-                        pre_cache_description_images, desc_html
+                    def _prepare_desc(raw_html: str) -> tuple[str, str]:
+                        cached = pre_cache_description_images(raw_html)
+                        return cached, html_to_markdown(cached)
+
+                    cached_html, desc_md = await asyncio.to_thread(
+                        _prepare_desc, desc_html
                     )
                     if getattr(self, "_account_epoch", 0) != start_epoch:
                         try:
@@ -633,6 +681,7 @@ class CoursesCoordinator:
                     full_data = dict(full_data)
                     full_data["details"] = dict(full_data["details"])
                     full_data["details"]["description_html"] = cached_html
+                    full_data["details"]["description_markdown"] = desc_md
             if getattr(self, "_account_epoch", 0) != start_epoch:
                 return
             pane_assign.update_detail(full_data)
@@ -944,8 +993,6 @@ class CoursesCoordinator:
         self, course: CourseSummary, sections: list[CourseSection]
     ) -> None:
         """Concurrently prefetch up to 4 uncached previewable documents (<= 5 MiB) in background."""
-        if course.source != "courses":
-            return
         fetch_cache_fn = getattr(self.catalog_service, "fetch_or_cache_preview_file", None)
         if not callable(fetch_cache_fn):
             return
@@ -1000,7 +1047,7 @@ class CoursesCoordinator:
                 try:
                     await asyncio.to_thread(
                         fetch_cache_fn,
-                        "courses",
+                        course.source,
                         att.file_url,
                         att.time_modified,
                         att.file_name,
@@ -1099,6 +1146,23 @@ class CoursesCoordinator:
         )
         return raw
 
+    async def _record_recent_async(self, entry: RecentMaterialEntry) -> None:
+        """Persist recent material access off the UI thread with epoch guard."""
+        start_epoch = getattr(self, "_account_epoch", 0)
+        recorder = getattr(self.catalog_service, "record_recent", None)
+        if not callable(recorder):
+            return
+        try:
+            updated = await asyncio.to_thread(recorder, entry)
+            if (
+                getattr(self, "_account_epoch", 0) == start_epoch
+                and isinstance(updated, list)
+                and hasattr(self.courses_view, "_state")
+            ):
+                self.courses_view._state.recent_items = list(updated)
+        except Exception:
+            logger.debug("Ignoring async record_recent failure", exc_info=True)
+
     def open_attachment_bytes_in_overlay(
         self,
         course: CourseSummary,
@@ -1112,27 +1176,31 @@ class CoursesCoordinator:
         preprepared_office_viewer: Optional[OfficeViewerDescriptor] = None,
         cached_file_path: Optional[Path] = None,
     ) -> None:
-        """Record recent access and open ArchiveExplorerView or DocumentReaderView overlay."""
+        """Record recent access off-thread and open ArchiveExplorerView or DocumentReaderView overlay."""
         try:
             recorder = getattr(self.catalog_service, "record_recent", None)
             if callable(recorder):
-                updated = recorder(
-                    RecentMaterialEntry(
-                        course_key=course.course_key,
-                        course_name=course.display_name or course.fullname,
-                        cmid=mod.cmid,
-                        title=mod.name,
-                        attachment_url=att.file_url,
-                        file_name=att.file_name,
-                        opened_at=int(time.time()),
-                        source=course.source,
-                        course_id=course.id,
-                    )
+                entry = RecentMaterialEntry(
+                    course_key=course.course_key,
+                    course_name=course.display_name or course.fullname,
+                    cmid=mod.cmid,
+                    title=mod.name,
+                    attachment_url=att.file_url,
+                    file_name=att.file_name,
+                    opened_at=int(time.time()),
+                    source=course.source,
+                    course_id=course.id,
                 )
-                if isinstance(updated, list) and hasattr(self.courses_view, "_state"):
-                    self.courses_view._state.recent_items = list(updated)
+                if hasattr(self.courses_view, "_state"):
+                    prev = list(getattr(self.courses_view._state, "recent_items", []) or [])
+                    filtered = [r for r in prev if r.attachment_url != entry.attachment_url]
+                    self.courses_view._state.recent_items = [entry, *filtered][:10]
+                if not self._schedule(self._record_recent_async, entry):
+                    updated = recorder(entry)
+                    if isinstance(updated, list) and hasattr(self.courses_view, "_state"):
+                        self.courses_view._state.recent_items = list(updated)
         except Exception:
-            logger.debug("Ignoring record_recent failure", exc_info=True)
+            logger.debug("Ignoring record_recent scheduling failure", exc_info=True)
 
         if att.is_archive or att.preview_kind == "archive":
             explorer = ArchiveExplorerView(

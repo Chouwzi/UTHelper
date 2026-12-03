@@ -6,8 +6,8 @@ from dataclasses import dataclass
 import html
 import logging
 import re
-from typing import Any, Optional
-from urllib.parse import parse_qs, urljoin, urlsplit
+from typing import Any, Optional, Sequence
+from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
@@ -119,6 +119,74 @@ class QuizAttemptInfo:
     score_text: str = ""
     time_submitted: str = ""
     review_url: str = ""
+    review_permitted: bool = True
+    review_notice: str = ""
+    has_grade: bool = False
+    grade_value: Optional[float] = None
+
+
+_UNGRADED_SCORE_VALUES = frozenset({"", "-", "–", "—", "--", "n/a"})
+_UNGRADED_SCORE_PHRASES = (
+    "not yet graded",
+    "chưa được chấm",
+    "chưa chấm",
+    "chưa có điểm",
+    "not graded",
+)
+
+
+def _score_text_has_numeric_grade(score_text: str) -> bool:
+    cleaned = " ".join(str(score_text or "").strip().split())
+    low = cleaned.casefold()
+    if low in _UNGRADED_SCORE_VALUES:
+        return False
+    if any(phrase in low for phrase in _UNGRADED_SCORE_PHRASES):
+        return False
+    return bool(re.search(r"\d", cleaned))
+
+
+def resolve_quiz_summary_submission_status(summary: Any) -> str:
+    """Resolve canonical submission status (``graded``/``submitted``/...) from a quiz summary."""
+    attempts = getattr(summary, "attempts", None) or ()
+    if not attempts:
+        return "unknown"
+    from core.activity_status import (
+        COMPLETED_SUBMISSION_STATUSES,
+        normalize_submission_status,
+    )
+
+    normalized_states = [
+        normalize_submission_status(getattr(att, "state", ""))
+        for att in attempts
+    ]
+    has_completed = any(
+        st in COMPLETED_SUBMISSION_STATUSES for st in normalized_states
+    )
+    has_graded = any(
+        st == "graded"
+        or (
+            st in COMPLETED_SUBMISSION_STATUSES
+            and (
+                getattr(att, "grade_value", None) is not None
+                or bool(getattr(att, "has_grade", False))
+                or _score_text_has_numeric_grade(
+                    str(getattr(att, "score_text", "") or "")
+                )
+            )
+        )
+        for att, st in zip(attempts, normalized_states)
+    )
+    if has_graded:
+        return "graded"
+    if has_completed:
+        return "submitted"
+    if "in_progress" in normalized_states:
+        return "in_progress"
+    if "overdue" in normalized_states:
+        return "overdue"
+    if "abandoned" in normalized_states:
+        return "abandoned"
+    return "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +296,7 @@ class QuizReviewQuestion:
     right_answer_text: str = ""
     specific_feedback: str = ""
     general_feedback: str = ""
+    media_hints: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +315,10 @@ class QuizAttemptReviewReport:
     partial_count: int = 0
     unanswered_count: int = 0
     questions: tuple[QuizReviewQuestion, ...] = ()
+    has_rich_media: bool = False
+    media_hints: tuple[str, ...] = ()
+    review_not_permitted: bool = False
+    notice: str = ""
 
 
 _NON_READABLE_TAGS = (
@@ -537,11 +610,87 @@ def _classify_question_state(
         return "incorrect", "Sai"
     if "partial" in low_status or "một phần" in low_status:
         return "partial", "Đúng một phần"
-    if "not answered" in low_status or "chưa trả lời" in low_status:
+    if "not answered" in low_status or "chưa trả lời" in low_status or "không trả lời" in low_status:
         return "unanswered", "Chưa trả lời"
-    if "complete" in low_status or st == "complete":
+    if (
+        "complete" in low_status
+        or "hoàn thành" in low_status
+        or st == "complete"
+        or "complete" in classes
+    ):
         return "complete", status_clean or "Đã trả lời"
     return "neutral", status_clean or "Đã chấm"
+
+
+_AUDIO_HREF_RE = re.compile(r"\.(?:mp3|wav|ogg|m4a|aac|flac)(?:[?#]|$)", re.IGNORECASE)
+_ICON_IMG_CLASSES = frozenset(
+    {"icon", "iconsmall", "smallicon", "questioncorrectnessicon"}
+)
+
+
+def _detect_question_media_hints(
+    que_root: Any, qtype: str, que_classes: set[str]
+) -> tuple[str, ...]:
+    """Detect audio, non-icon content images, Cloze subquestions, and MathJax before tag stripping."""
+    hints: list[str] = []
+    lower_classes = {c.lower() for c in que_classes}
+
+    has_audio = (
+        que_root.find("audio") is not None
+        or que_root.select_one(
+            "source[type^='audio'], .mediaplugin_videojs, .mediaplugin_html5audio"
+        )
+        is not None
+        or any(
+            _AUDIO_HREF_RE.search(str(a.get("href") or ""))
+            for a in que_root.find_all("a", href=True)
+        )
+    )
+    if has_audio:
+        hints.append("audio")
+
+    content_imgs = que_root.select(".qtext img, .answer img, .formulation img, .feedback img")
+    if not content_imgs:
+        content_imgs = que_root.find_all("img")
+    has_content_image = False
+    for img in content_imgs:
+        src = str(img.get("src") or "").strip()
+        if not src:
+            continue
+        img_cls = {str(c).lower() for c in (img.get("class") or [])}
+        src_low = src.lower()
+        if (img_cls & _ICON_IMG_CLASSES) or "/theme/image.php" in src_low or "/pix/" in src_low:
+            continue
+        has_content_image = True
+        break
+    if has_content_image:
+        hints.append("image")
+
+    if (
+        qtype == "multianswer"
+        or "multianswer" in lower_classes
+        or que_root.select_one(".subquestion, span.subquestion") is not None
+    ):
+        hints.append("cloze")
+
+    has_mathjax = (
+        que_root.select_one(
+            "script[type*='math/tex'], .filter_mathjaxloader_equation, math"
+        )
+        is not None
+    )
+    if not has_mathjax:
+        raw_qtext = _clean_text(que_root.select_one(".qtext") or que_root)
+        if (
+            ("\\(" in raw_qtext and "\\)" in raw_qtext)
+            or ("\\[" in raw_qtext and "\\]" in raw_qtext)
+            or "$$" in raw_qtext
+        ):
+            has_mathjax = True
+    if has_mathjax:
+        hints.append("mathjax")
+
+    return tuple(hints)
 
 
 def _extract_choice_label(raw_num: str, idx: int) -> str:
@@ -559,6 +708,28 @@ def _parse_single_quiz_question_dom(
 ) -> tuple[QuizReviewQuestion, bool]:
     """Parse one Moodle ``div.que`` DOM block into a structured ``QuizReviewQuestion``."""
     meta = raw_meta or {}
+    que_root_pre = que_soup.select_one("div.que") or que_soup
+    raw_classes_pre = que_root_pre.get("class") if hasattr(que_root_pre, "get") else None
+    que_classes_pre = {str(c) for c in (raw_classes_pre or []) if c}
+    qtype_pre = str(meta.get("type") or "").strip().lower()
+    if not qtype_pre:
+        for cls_tok in que_classes_pre:
+            if cls_tok.lower() in {
+                "multichoice",
+                "truefalse",
+                "shortanswer",
+                "match",
+                "numerical",
+                "essay",
+                "multianswer",
+                "description",
+                "gapselect",
+                "ddwtos",
+            }:
+                qtype_pre = cls_tok.lower()
+                break
+    media_hints = _detect_question_media_hints(que_root_pre, qtype_pre, que_classes_pre)
+
     for junk in list(que_soup.find_all(_NON_READABLE_TAGS)):
         if not getattr(junk, "decomposed", False):
             junk.decompose()
@@ -840,6 +1011,7 @@ def _parse_single_quiz_question_dom(
             right_answer_text=clean_right,
             specific_feedback=specific_fb,
             general_feedback=general_fb,
+            media_hints=media_hints,
         ),
         not is_info_only,
     )
@@ -907,6 +1079,12 @@ def parse_quiz_attempt_review_payload(
             elif parsed_q.state_kind == "unanswered":
                 unanswered_n += 1
 
+    all_media_hints: list[str] = []
+    for q in questions:
+        for hint in q.media_hints:
+            if hint not in all_media_hints:
+                all_media_hints.append(hint)
+
     grade_display = formatted_grade_banner or (f"{grade_str} / 10" if grade_str else sumgrades_str)
     return QuizAttemptReviewReport(
         attempt_id=attempt_id,
@@ -921,38 +1099,99 @@ def parse_quiz_attempt_review_payload(
         partial_count=partial_n,
         unanswered_count=unanswered_n,
         questions=tuple(questions),
+        has_rich_media=bool(all_media_hints),
+        media_hints=tuple(all_media_hints),
     )
 
 
+_REVIEW_STATE_LABEL_MAP: dict[str, str] = {
+    "finished": "Đã hoàn thành",
+    "đã xong": "Đã hoàn thành",
+    "đã hoàn thành": "Đã hoàn thành",
+    "in progress": "Đang làm",
+    "inprogress": "Đang làm",
+    "đang hoàn thiện": "Đang làm",
+    "đang làm": "Đang làm",
+    "overdue": "Quá hạn",
+    "quá hạn": "Quá hạn",
+    "never submitted": "Đã hủy",
+    "không bao giờ được nộp": "Đã hủy",
+    "abandoned": "Đã hủy",
+    "đã hủy": "Đã hủy",
+}
+
+_REVIEW_DENIED_PHRASES = (
+    "review not permitted",
+    "reviewing is not permitted",
+    "you are not allowed to review",
+    "không được phép xem lại",
+    "bạn không được phép xem lại",
+    "không được phép",
+    "not permitted",
+)
+
+
 def parse_quiz_review_html_page(
-    html_text: str, *, attempt_id: int = 0
+    html_text: str,
+    *,
+    attempt_id: int = 0,
+    attempt_number: int = 1,
+    state_label: str = "",
+    final_url: str = "",
 ) -> QuizAttemptReviewReport:
-    """Parse ``/mod/quiz/review.php`` HTML directly (for THNN or session fallback)."""
+    """Parse ``/mod/quiz/review.php`` HTML directly (Moodle 4.3 & 4.5, EN & VI)."""
     soup = BeautifulSoup(html_text or "", BS4_PARSER)
+    root = soup.select_one("#region-main") or soup
     grade_text = ""
+    raw_score_text = ""
     duration_text = ""
     finished_text = ""
-    for tr in soup.select("table.quizreviewsummary tr"):
-        th = _clean_text(tr.find("th")).lower()
+    parsed_state_label = ""
+    diem_values: list[str] = []
+
+    for tr in root.select("table.quizreviewsummary tr"):
+        th = " ".join(_clean_text(tr.find("th")).casefold().split())
         td = _clean_text(tr.find("td"))
         if not td:
             continue
-        if "grade" in th or "điểm" in th:
+        if th in {"status", "state", "trạng thái"} or "status" in th or "trạng thái" in th:
+            parsed_state_label = _REVIEW_STATE_LABEL_MAP.get(td.casefold(), td)
+        elif "grade" in th:
             grade_text = td
-        elif "time taken" in th or "thời gian thực hiện" in th:
+        elif "marks" in th or "điểm số" in th:
+            raw_score_text = td
+        elif "điểm" in th:
+            diem_values.append(td)
+        elif (
+            "time taken" in th
+            or "duration" in th
+            or "thời gian thực hiện" in th
+            or "thời gian" in th
+        ):
             duration_text = td
         elif "completed" in th or "kết thúc" in th:
             finished_text = td
 
+    if not grade_text and diem_values:
+        if len(diem_values) >= 2:
+            raw_score_text = raw_score_text or diem_values[0]
+            grade_text = diem_values[-1]
+        else:
+            grade_text = diem_values[0]
+
     questions: list[QuizReviewQuestion] = []
+    all_media_hints: list[str] = []
     seq = 1
     correct_n = 0
     incorrect_n = 0
     partial_n = 0
     unanswered_n = 0
-    for que_div in soup.select("div.que"):
+    for que_div in root.select("div.que"):
         parsed_q, counted = _parse_single_quiz_question_dom(que_div, seq_number=seq)
         questions.append(parsed_q)
+        for hint in parsed_q.media_hints:
+            if hint not in all_media_hints:
+                all_media_hints.append(hint)
         if counted:
             seq += 1
             if parsed_q.state_kind == "correct":
@@ -964,11 +1203,33 @@ def parse_quiz_review_html_page(
             elif parsed_q.state_kind == "unanswered":
                 unanswered_n += 1
 
+    review_not_permitted = False
+    notice = ""
+    if not questions:
+        redirected_to_view = (
+            bool(final_url)
+            and urlsplit(final_url).path.casefold().endswith("/mod/quiz/view.php")
+        )
+        norev_node = root.select_one(".noreviewmessage")
+        root_low = _clean_text(root).casefold()
+        if (
+            redirected_to_view
+            or norev_node is not None
+            or any(phrase in root_low for phrase in _REVIEW_DENIED_PHRASES)
+        ):
+            review_not_permitted = True
+            notice = (
+                _clean_text(norev_node)
+                or "Không được phép xem lại chi tiết bài làm này."
+            )
+
+    resolved_state = state_label or parsed_state_label or "Đã hoàn thành"
     return QuizAttemptReviewReport(
         attempt_id=attempt_id,
-        attempt_number=1,
-        state_label="Đã hoàn thành",
+        attempt_number=max(1, int(attempt_number or 1)),
+        state_label=resolved_state,
         grade_text=grade_text,
+        raw_score_text=raw_score_text,
         duration_text=duration_text,
         finished_at_text=finished_text,
         correct_count=correct_n,
@@ -976,6 +1237,10 @@ def parse_quiz_review_html_page(
         partial_count=partial_n,
         unanswered_count=unanswered_n,
         questions=tuple(questions),
+        has_rich_media=bool(all_media_hints),
+        media_hints=tuple(all_media_hints),
+        review_not_permitted=review_not_permitted,
+        notice=notice,
     )
 
 
@@ -988,18 +1253,111 @@ def _extract_cmid_from_url(url: str) -> int:
         return 0
 
 
+_HIDDEN_HEADING_CLASSES = frozenset({"sr-only", "accesshide", "visually-hidden"})
+_EDLY_CHROME_HEADINGS = frozenset(
+    {
+        "các khối",
+        "blocks",
+        "dàn bài theo chủ đề",
+        "topic outline",
+        "course blocks",
+    }
+)
+
+
+def _is_hidden_or_chrome_heading(node: Any) -> bool:
+    if node is None:
+        return True
+    classes = {str(c).lower() for c in (node.get("class") or [])}
+    if classes & _HIDDEN_HEADING_CLASSES:
+        return True
+    if node.find_parent(("nav", "header", "aside")) is not None:
+        return True
+    if node.find_parent("section", class_="block") is not None:
+        return True
+    return False
+
+
+def _clean_visible_heading_text(node: Any) -> str:
+    if node is None:
+        return ""
+    parts: list[str] = []
+    for child in node.descendants:
+        if isinstance(child, str):
+            parent = child.parent
+            skip = False
+            while parent is not None and parent is not node:
+                p_classes = {str(c).lower() for c in (parent.get("class") or [])}
+                if p_classes & _HIDDEN_HEADING_CLASSES:
+                    skip = True
+                    break
+                parent = parent.parent
+            if not skip:
+                parts.append(str(child))
+    return " ".join(" ".join(parts).split())
+
+
+def _extract_main_heading(soup: BeautifulSoup, fallback: str) -> str:
+    """Scope heading lookup to ``#region-main`` ``div[role='main'] h2`` skipping edly chrome."""
+    region = soup.select_one("#region-main")
+    main_div = (
+        region.select_one('div[role="main"]')
+        if region is not None
+        else soup.select_one('div[role="main"]')
+    )
+    candidate_groups: list[list[Any]] = []
+    if main_div is not None:
+        candidate_groups.append(main_div.select("h2"))
+    if region is not None:
+        candidate_groups.append(region.select("h2"))
+        candidate_groups.append(region.select(".page-header-headings h1"))
+    if not candidate_groups:
+        candidate_groups.append(soup.select("h2, .page-header-headings h1"))
+    else:
+        candidate_groups.append(soup.select(".page-header-headings h1"))
+
+    for group in candidate_groups:
+        for heading in group:
+            if _is_hidden_or_chrome_heading(heading):
+                continue
+            text = _clean_visible_heading_text(heading)
+            if not text or text.casefold() in _EDLY_CHROME_HEADINGS:
+                continue
+            return text
+    return fallback
+
+
+def _with_query_param(url: str, key: str, value: str) -> str:
+    parsed = urlsplit(url)
+    pairs = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() != key.lower()
+    ]
+    pairs.append((key, value))
+    return urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            urlencode(pairs, doseq=True),
+            parsed.fragment,
+        )
+    )
+
+
 def parse_attendance_html(
     html_text: str, *, base_url: str, page_url: str, title: str = "Điểm danh"
 ) -> AttendanceSummary:
     """Parse Moodle ``mod_attendance`` summary stats, session table, and self check-in form."""
     soup = BeautifulSoup(html_text or "", BS4_PARSER)
-    heading = soup.select_one("h2, .page-header-headings h1")
-    clean_title = _clean_text(heading) or title
+    root = soup.select_one("#region-main") or soup
+    clean_title = _extract_main_heading(soup, title)
 
     taken_sessions = ""
     points_over_taken = ""
     percentage = ""
-    for row in soup.select("table.attlist tr"):
+    for row in root.select("table.attlist tr"):
         cells = row.find_all(["th", "td"])
         if len(cells) < 2:
             continue
@@ -1013,7 +1371,7 @@ def parse_attendance_html(
             taken_sessions = value
 
     records: list[AttendanceRecord] = []
-    att_table = soup.select_one("table.generaltable.attwidth") or soup.select_one(
+    att_table = root.select_one("table.generaltable.attwidth") or root.select_one(
         "table.generaltable"
     )
     submit_form: Optional[dict[str, str]] = None
@@ -1050,7 +1408,7 @@ def parse_attendance_html(
             )
 
     # Detect direct self-attendance submission form if present on page
-    for form in soup.select("form[action*='attendance']"):
+    for form in root.select("form[action*='attendance']"):
         radios = form.select("input[type='radio'][name='status']")
         pwd_input = form.select_one("input[name='studentpassword']")
         if not radios and pwd_input is None:
@@ -1085,7 +1443,7 @@ def parse_attendance_html(
             submit_form = fields
             break
 
-    status_notice_el = soup.select_one(".alert-success, .alert-info, .alert-danger")
+    status_notice_el = root.select_one(".alert-success, .alert-info, .alert-danger")
     status_message = _clean_text(status_notice_el)
 
     return AttendanceSummary(
@@ -1113,12 +1471,12 @@ def parse_groupselect_html(
 ) -> GroupActivitySummary:
     """Parse Moodle ``mod_groupselect`` HTML table and join/leave form actions."""
     soup = BeautifulSoup(html_text or "", BS4_PARSER)
-    heading = soup.select_one("h2, .page-header-headings h1")
-    clean_title = _clean_text(heading) or title
-    intro_el = soup.select_one("#intro, .activity-description")
+    root = soup.select_one("#region-main") or soup
+    clean_title = _extract_main_heading(soup, title)
+    intro_el = root.select_one("#intro, .activity-description")
     intro = _clean_text(intro_el)
 
-    table = soup.select_one("table.groupselect-table") or soup.select_one("table.generaltable")
+    table = root.select_one("table.groupselect-table") or root.select_one("table.generaltable")
     groups: list[CourseGroupEntry] = []
     if table is not None:
         for row_idx, row in enumerate(table.select("tbody tr")):
@@ -1184,7 +1542,7 @@ def parse_groupselect_html(
                 )
             )
 
-    notice = _clean_text(soup.select_one(".alert-success, .alert-info, .alert-danger"))
+    notice = _clean_text(root.select_one(".alert-success, .alert-info, .alert-danger"))
     return GroupActivitySummary(
         cmid=_extract_cmid_from_url(page_url),
         modname="groupselect",
@@ -1207,11 +1565,11 @@ def parse_choicegroup_html(
 ) -> GroupActivitySummary:
     """Parse Moodle ``mod_choicegroup`` radio/checkbox form into ``GroupActivitySummary``."""
     soup = BeautifulSoup(html_text or "", BS4_PARSER)
-    heading = soup.select_one("h2, .page-header-headings h1")
-    clean_title = _clean_text(heading) or title
-    intro = _clean_text(soup.select_one("#intro, .activity-description"))
+    root = soup.select_one("#region-main") or soup
+    clean_title = _extract_main_heading(soup, title)
+    intro = _clean_text(root.select_one("#intro, .activity-description"))
 
-    form = soup.select_one("form[action*='choicegroup']") or soup.select_one("form#form")
+    form = root.select_one("form[action*='choicegroup']") or root.select_one("form#form")
     submit_url = ""
     submit_fields: list[tuple[str, str]] = []
     groups: list[CourseGroupEntry] = []
@@ -1262,7 +1620,7 @@ def parse_choicegroup_html(
                 )
             )
 
-    notice = _clean_text(soup.select_one(".alert-success, .alert-info, .alert-danger"))
+    notice = _clean_text(root.select_one(".alert-success, .alert-info, .alert-danger"))
     return GroupActivitySummary(
         cmid=_extract_cmid_from_url(page_url),
         modname="choicegroup",
@@ -1275,6 +1633,292 @@ def parse_choicegroup_html(
         submit_fields=tuple(submit_fields),
         message=notice,
     )
+
+
+def parse_choice_html(
+    html_text: str,
+    cmid: int = 0,
+    *,
+    base_url: str = "",
+    page_url: str = "",
+    title: str = "Lựa chọn",
+    my_groups: tuple[str, ...] = (),
+) -> GroupActivitySummary:
+    """Parse Moodle ``mod_choice`` radio/checkbox form or read-only ``#yourselection``."""
+    soup = BeautifulSoup(html_text or "", BS4_PARSER)
+    root = soup.select_one("#region-main") or soup
+    clean_title = _extract_main_heading(soup, title)
+    intro = _clean_text(root.select_one("#intro, .activity-description"))
+    resolved_cmid = int(cmid or 0) or _extract_cmid_from_url(page_url)
+
+    effective_base = (base_url or "").strip().rstrip("/")
+    if not effective_base and page_url:
+        parsed_page = urlsplit(page_url)
+        if parsed_page.scheme and parsed_page.netloc:
+            effective_base = f"{parsed_page.scheme}://{parsed_page.netloc}"
+
+    choice_form = None
+    for candidate_form in root.select("form"):
+        if candidate_form.select_one(
+            "input[name='answer'], input[name='answer[]'], input[name='action'][value='makechoice']"
+        ):
+            choice_form = candidate_form
+            break
+
+    submit_url = ""
+    submit_fields: list[tuple[str, str]] = []
+    groups: list[CourseGroupEntry] = []
+    has_checkbox = False
+    del_url = ""
+
+    del_link = root.select_one("a[href*='action=delchoice']")
+    if del_link is not None:
+        raw_del = re.sub(
+            r"&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);",
+            lambda m: html.unescape(m.group(0)),
+            str(del_link.get("href") or ""),
+        ).strip()
+        if raw_del:
+            resolved_del = (
+                _safe_http_url(urljoin(f"{effective_base}/", raw_del))
+                if effective_base
+                else _safe_http_url(raw_del)
+            )
+            if resolved_del and (not effective_base or _same_origin(resolved_del, effective_base)):
+                del_url = resolved_del
+
+    if choice_form is not None:
+        raw_action = re.sub(
+            r"&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);",
+            lambda m: html.unescape(m.group(0)),
+            str(choice_form.get("action") or page_url or "/mod/choice/view.php"),
+        ).strip()
+        if effective_base:
+            resolved_act = _safe_http_url(urljoin(f"{effective_base}/", raw_action))
+            if resolved_act and _same_origin(resolved_act, effective_base):
+                submit_url = resolved_act
+        else:
+            submit_url = _safe_http_url(raw_action) or raw_action
+
+        seen_hidden: set[str] = set()
+        for inp in choice_form.select("input[type='hidden']"):
+            n = str(inp.get("name") or "").strip()
+            if n:
+                submit_fields.append((n, str(inp.get("value") or "")))
+                seen_hidden.add(n)
+        if resolved_cmid > 0 and "id" not in seen_hidden:
+            submit_fields.append(("id", str(resolved_cmid)))
+        if "action" not in seen_hidden:
+            submit_fields.append(("action", "makechoice"))
+
+        inputs = choice_form.select("input[name='answer'], input[name='answer[]']")
+        for idx, inp in enumerate(inputs):
+            itype = str(inp.get("type") or "radio").lower()
+            iname = str(inp.get("name") or "answer")
+            if itype == "checkbox" or iname.endswith("[]"):
+                has_checkbox = True
+            opt_val = str(inp.get("value") or "").strip() or str(idx + 1)
+            opt_id = int(opt_val) if opt_val.isdigit() else None
+            checked = inp.has_attr("checked")
+            disabled = inp.has_attr("disabled")
+
+            lbl = None
+            inp_id = inp.get("id")
+            if inp_id:
+                lbl = choice_form.find("label", attrs={"for": inp_id})
+            if lbl is None:
+                lbl = inp.find_parent("label")
+            opt_name = _clean_text(lbl)
+            if not opt_name:
+                parent_li = inp.find_parent("li") or inp.find_parent("div")
+                opt_name = _clean_text(parent_li)
+            if not opt_name:
+                opt_name = f"Lựa chọn {idx + 1}"
+
+            hidden_sesskey = next(
+                (v for k, v in submit_fields if k == "sesskey" and v), ""
+            )
+            if checked and del_url:
+                del_qs = parse_qs(urlsplit(del_url).query)
+                del_sesskey = (del_qs.get("sesskey") or [hidden_sesskey])[0]
+                del_action_fields: list[tuple[str, str]] = [
+                    ("id", str(resolved_cmid)),
+                    ("action", "delchoice"),
+                ]
+                if del_sesskey:
+                    del_action_fields.append(("sesskey", del_sesskey))
+                entry_action_url = del_url
+                entry_action_fields = tuple(del_action_fields)
+            else:
+                entry_action_url = submit_url
+                entry_action_fields = tuple([*submit_fields, (iname, opt_val)])
+
+            groups.append(
+                CourseGroupEntry(
+                    group_id=opt_val,
+                    name=opt_name,
+                    is_member=checked,
+                    can_join=(not disabled) and bool(submit_url),
+                    can_leave=bool(del_url) and checked,
+                    action_url=entry_action_url,
+                    action_fields=entry_action_fields,
+                    choice_option_id=opt_id,
+                )
+            )
+
+    your_sel_el = root.select_one("#yourselection, .yourselection")
+    your_sel_text = _clean_text(your_sel_el)
+    notice = _clean_text(root.select_one(".alert-success, .alert-info, .alert-danger"))
+    message = notice or your_sel_text
+
+    return GroupActivitySummary(
+        cmid=resolved_cmid,
+        modname="choice",
+        title=clean_title,
+        intro=intro,
+        my_group_names=my_groups,
+        groups=tuple(groups),
+        is_radio_choice=not has_checkbox,
+        submit_url=submit_url,
+        submit_fields=tuple(submit_fields),
+        message=message,
+    )
+
+
+def _is_login_page_url(url: str) -> bool:
+    if not url:
+        return False
+    return "/login/index.php" in urlsplit(url).path.lower()
+
+
+def _extract_region_error_box(html_text: str) -> str:
+    soup = BeautifulSoup(html_text or "", BS4_PARSER)
+    root = soup.select_one("#region-main") or soup
+    err_box = root.select_one(".alert-danger, .errorbox")
+    return _clean_text(err_box) if err_box is not None else ""
+
+
+def submit_choice_html(
+    client: Any,
+    *,
+    cmid: int,
+    answers: int | str | Sequence[int | str] = (),
+    sesskey: str = "",
+    action_url: str = "",
+    is_multiple: bool = False,
+    delete: bool = False,
+    base_url: str = "",
+    fallback_title: str = "Lựa chọn",
+) -> tuple[bool, str, GroupActivitySummary]:
+    """Submit or delete a Moodle ``mod_choice`` response over web session HTML."""
+    empty = GroupActivitySummary(cmid=int(cmid or 0), modname="choice", title=fallback_title)
+    if client is None or int(cmid or 0) <= 0:
+        return (False, "Thiếu phiên Moodle hoặc mã hoạt động để gửi lựa chọn.", empty)
+
+    origin = (
+        base_url.rstrip("/")
+        or str(getattr(client, "moodle_site_origin", "") or "").rstrip("/")
+    )
+    if not origin and action_url:
+        p = urlsplit(action_url)
+        if p.scheme and p.netloc:
+            origin = f"{p.scheme}://{p.netloc}"
+    post_url = _safe_http_url(action_url) or (
+        f"{origin}/mod/choice/view.php" if origin else ""
+    )
+    if not post_url or (origin and not _same_origin(post_url, origin)):
+        return (False, "Đường dẫn gửi lựa chọn không hợp lệ.", empty)
+
+    action_qs = parse_qs(urlsplit(action_url).query) if action_url else {}
+    effective_sesskey = str(
+        sesskey
+        or (action_qs.get("sesskey") or [""])[0]
+        or getattr(client, "_sesskey", "")
+        or ""
+    ).strip()
+
+    if delete:
+        del_params: list[tuple[str, str]] = [
+            ("id", str(int(cmid))),
+            ("action", "delchoice"),
+        ]
+        if effective_sesskey:
+            del_params.append(("sesskey", effective_sesskey))
+        del_base = f"{origin}/mod/choice/view.php" if origin else post_url.split("?", 1)[0]
+        del_url = f"{del_base}?{urlencode(del_params)}"
+        try:
+            final_url, resp_html, redirected = client.open_session_url(del_url)
+        except Exception as exc:
+            return (False, f"Hủy lựa chọn thất bại: {exc}", empty)
+        if redirected or _is_login_page_url(final_url):
+            return (False, "Phiên Moodle đã hết hạn hoặc chuyển hướng ngoài hệ thống.", empty)
+        parsed = parse_choice_html(
+            resp_html,
+            int(cmid),
+            base_url=origin,
+            page_url=final_url or del_url,
+            title=fallback_title,
+        )
+        err_msg = _extract_region_error_box(resp_html)
+        if err_msg:
+            return (False, err_msg, parsed)
+        return (True, parsed.message or "Đã hủy lựa chọn.", parsed)
+
+    if isinstance(answers, (int, str)):
+        answer_values = [str(answers)]
+    else:
+        answer_values = [str(a) for a in answers if str(a).strip()]
+    if not answer_values:
+        return (False, "Vui lòng chọn ít nhất một phương án.", empty)
+
+    use_array_key = bool(is_multiple or len(answer_values) > 1)
+    pairs: list[tuple[str, str]] = [
+        ("id", str(int(cmid))),
+        ("action", "makechoice"),
+    ]
+    if effective_sesskey:
+        pairs.append(("sesskey", effective_sesskey))
+    key_name = "answer[]" if use_array_key else "answer"
+    for val in answer_values:
+        pairs.append((key_name, val))
+
+    try:
+        if len(answer_values) > 1 and callable(getattr(client, "open_session_raw", None)):
+            encoded = urlencode(pairs).encode("utf-8")
+            status, final_url, _ctype, body = client.open_session_raw(
+                post_url,
+                method="POST",
+                body=encoded,
+                content_type="application/x-www-form-urlencoded",
+            )
+            if status >= 400:
+                return (False, f"Gửi lựa chọn thất bại (HTTP {status}).", empty)
+            resp_html = (
+                body.decode("utf-8", errors="replace")
+                if isinstance(body, (bytes, bytearray))
+                else ""
+            )
+            redirected = bool(origin and final_url and not _same_origin(final_url, origin))
+        else:
+            final_url, resp_html, redirected = client.submit_session_form(
+                post_url, dict(pairs)
+            )
+    except Exception as exc:
+        return (False, f"Gửi lựa chọn thất bại: {exc}", empty)
+
+    if redirected or _is_login_page_url(final_url):
+        return (False, "Phiên Moodle đã hết hạn hoặc chuyển hướng bất thường.", empty)
+    parsed = parse_choice_html(
+        resp_html,
+        int(cmid),
+        base_url=origin,
+        page_url=final_url or post_url,
+        title=fallback_title,
+    )
+    err_msg = _extract_region_error_box(resp_html)
+    if err_msg:
+        return (False, err_msg, parsed)
+    return (True, parsed.message or "Đã lưu lựa chọn thành công.", parsed)
 
 
 def parse_forum_html(
@@ -1400,6 +2044,8 @@ class CourseActivityService:
                 title=module.name or "Điểm danh",
                 status_message="Chưa có phiên Moodle để tải dữ liệu điểm danh.",
             )
+        if "/mod/attendance/view.php" in target_url:
+            target_url = _with_query_param(target_url, "view", "5")
         try:
             final_url, html_text, redirected = client.open_session_url(target_url)
         except Exception as exc:
@@ -1489,8 +2135,23 @@ class CourseActivityService:
     # ------------------------------------------------------------------
     # Groups (groupselect / choicegroup / choice)
     # ------------------------------------------------------------------
+    def _is_ws_allowed(self, source: CourseSource, module_url: str = "") -> bool:
+        if source != "courses":
+            return False
+        client = self._client_for(source)
+        if client is None:
+            return True
+        ws_gate = getattr(client, "ws_gate", None)
+        origin = self._origin_for(client, module_url)
+        return ws_gate is None or not origin or bool(ws_gate.is_ws_available(origin))
+
     def _my_group_names(self, source: CourseSource, course_id: int) -> tuple[str, ...]:
-        if source != "courses" or self._service is None or course_id <= 0:
+        if (
+            source != "courses"
+            or self._service is None
+            or course_id <= 0
+            or not self._is_ws_allowed(source)
+        ):
             return ()
         getter = getattr(self._service, "get_course_user_groups", None)
         if not callable(getter):
@@ -1515,7 +2176,13 @@ class CourseActivityService:
         my_groups = self._my_group_names(source, course_id)
         modname = (module.modname or "").lower()
 
-        if modname == "choice" and source == "courses" and self._service is not None and module.instance_id > 0:
+        if (
+            modname == "choice"
+            and source == "courses"
+            and self._service is not None
+            and module.instance_id > 0
+            and self._is_ws_allowed(source, module.web_url or module.url)
+        ):
             opts_fn = getattr(self._service, "get_choice_options", None)
             if callable(opts_fn):
                 raw_opts = opts_fn(int(module.instance_id)) or []
@@ -1587,6 +2254,15 @@ class CourseActivityService:
                 message="Trang chọn nhóm chuyển hướng ra ngoài.",
             )
         base = self._origin_for(client, final_url or target_url)
+        if modname == "choice":
+            return parse_choice_html(
+                html_text,
+                module.cmid,
+                base_url=base,
+                page_url=final_url or target_url,
+                title=module.name or "Lựa chọn",
+                my_groups=my_groups,
+            )
         if modname == "choicegroup":
             return parse_choicegroup_html(
                 html_text,
@@ -1614,18 +2290,62 @@ class CourseActivityService:
         course_id: int = 0,
     ) -> tuple[bool, str, GroupActivitySummary]:
         modname = (module.modname or "").lower()
-        if modname == "choice" and choice_option_id is not None and self._service is not None:
-            submit_fn = getattr(self._service, "submit_choice_response", None)
-            if callable(submit_fn) and module.instance_id > 0:
-                ok = bool(submit_fn(int(module.instance_id), [int(choice_option_id)]))
-                refreshed = self.fetch_group_activity(source, module, course_id=course_id)
-                return (
-                    ok,
-                    "Đã lưu lựa chọn thành công." if ok else "Không thể gửi lựa chọn.",
-                    refreshed,
-                )
-
         client = self._client_for(source)
+        field_map = dict(fields or {})
+        is_delchoice = (
+            str(field_map.get("action") or "").strip().lower() == "delchoice"
+            or "action=delchoice" in (action_url or "").lower()
+        )
+
+        # Route explicit mod_choice deletion before WS or makechoice
+        if modname == "choice" and client is not None and is_delchoice:
+            ok, msg, updated = submit_choice_html(
+                client,
+                cmid=module.cmid,
+                sesskey=field_map.get("sesskey", ""),
+                action_url=action_url,
+                delete=True,
+                fallback_title=module.name or "Lựa chọn",
+            )
+            return (ok, msg, updated)
+
+        if (
+            modname == "choice"
+            and source == "courses"
+            and choice_option_id is not None
+            and self._service is not None
+            and module.instance_id > 0
+            and self._is_ws_allowed(source, module.web_url or module.url)
+        ):
+            submit_fn = getattr(self._service, "submit_choice_response", None)
+            if callable(submit_fn):
+                ok = bool(submit_fn(int(module.instance_id), [int(choice_option_id)]))
+                if ok or client is None:
+                    refreshed = self.fetch_group_activity(source, module, course_id=course_id)
+                    return (
+                        ok,
+                        "Đã lưu lựa chọn thành công." if ok else "Không thể gửi lựa chọn.",
+                        refreshed,
+                    )
+
+        if modname == "choice" and client is not None and (choice_option_id is not None or field_map):
+            ans_val: str | int = (
+                choice_option_id
+                if choice_option_id is not None
+                else (field_map.get("answer") or field_map.get("answer[]") or "")
+            )
+            if str(ans_val).strip():
+                ok, msg, updated = submit_choice_html(
+                    client,
+                    cmid=module.cmid,
+                    answers=ans_val,
+                    sesskey=field_map.get("sesskey", ""),
+                    action_url=action_url,
+                    is_multiple=("answer[]" in field_map),
+                    fallback_title=module.name or "Lựa chọn",
+                )
+                return (ok, msg, updated)
+
         if client is None or not action_url:
             empty = GroupActivitySummary(cmid=module.cmid, modname=modname, title=module.name)
             return (False, "Thiếu đường dẫn xác nhận tham gia/rời nhóm.", empty)
@@ -1645,6 +2365,77 @@ class CourseActivityService:
     # ------------------------------------------------------------------
     # Quiz
     # ------------------------------------------------------------------
+    def _ws_available_for_courses(self, web_url: str = "") -> bool:
+        courses_cli = self._client_for("courses")
+        if courses_cli is None:
+            return True
+        ws_gate = getattr(courses_cli, "ws_gate", None)
+        if ws_gate is None:
+            return True
+        origin = self._origin_for(courses_cli, web_url or "https://courses.ut.edu.vn")
+        if not origin:
+            return True
+        try:
+            return bool(ws_gate.is_ws_available(origin))
+        except Exception:
+            return True
+
+    @staticmethod
+    def build_quiz_summary_from_overview(
+        module: CourseModuleItem,
+        overview: Any,
+        *,
+        web_url: str = "",
+        quiz_id: int = 0,
+    ) -> QuizActivitySummary:
+        """Convert a ``ParsedQuizOverview`` into ``QuizActivitySummary``."""
+        resolved_web_url = _safe_http_url(web_url or module.web_url or module.url)
+        attempts: list[QuizAttemptInfo] = []
+        for att in getattr(overview, "attempts", ()) or ():
+            score_text = str(att.grade_text or att.marks_text or "").strip()
+            if (
+                score_text
+                and att.max_grade is not None
+                and "/" not in score_text
+                and "out of" not in score_text.casefold()
+                and "trên" not in score_text.casefold()
+            ):
+                score_text = f"{score_text} / {_format_score_num(att.max_grade)}"
+            review_url = att.review_url if att.review_permitted else ""
+            attempts.append(
+                QuizAttemptInfo(
+                    attempt_number=int(att.attempt_number),
+                    attempt_id=int(att.attempt_id or 0),
+                    state=str(att.state_label or att.raw_state or att.state or "Đã hoàn thành"),
+                    score_text=score_text,
+                    time_submitted=str(att.time_submitted or att.completed_on or ""),
+                    review_url=_safe_http_url(review_url),
+                    review_permitted=bool(att.review_permitted and review_url),
+                    review_notice=str(att.review_notice or ""),
+                    has_grade=att.grade_value is not None,
+                    grade_value=att.grade_value,
+                )
+            )
+        intro_src = str(getattr(overview, "intro_html", "") or module.description_html or "")
+        return QuizActivitySummary(
+            cmid=int(module.cmid or getattr(overview, "cmid", 0) or 0),
+            quiz_id=int(quiz_id or module.instance_id or 0),
+            title=html.unescape(
+                str(getattr(overview, "title", "") or module.name or "Bài kiểm tra")
+            ),
+            intro=_html_to_readable_markdown(intro_src) if intro_src else "",
+            time_open=int(getattr(overview, "time_open", 0) or 0),
+            time_close=int(getattr(overview, "time_close", 0) or 0),
+            time_limit_seconds=int(getattr(overview, "time_limit_seconds", 0) or 0),
+            max_attempts=int(getattr(overview, "max_attempts", 0) or 0),
+            grade_method=str(getattr(overview, "grade_method", "") or ""),
+            access_rules=tuple(getattr(overview, "access_rules", ()) or ()),
+            prevent_reasons=tuple(getattr(overview, "prevent_messages", ()) or ()),
+            attempts=tuple(attempts),
+            can_attempt_in_webview=bool(resolved_web_url),
+            web_url=resolved_web_url,
+        )
+
     def fetch_quiz_activity(
         self,
         source: CourseSource,
@@ -1657,8 +2448,13 @@ class CourseActivityService:
         attempts: list[QuizAttemptInfo] = []
         quiz_id = int(module.instance_id or 0)
         web_url = _safe_http_url(module.web_url or module.url)
+        ws_used = False
 
-        if source == "courses" and self._service is not None:
+        if (
+            source == "courses"
+            and self._service is not None
+            and self._ws_available_for_courses(web_url)
+        ):
             try:
                 quizzes = self._service.get_quizzes_by_courses([int(course_id)]) or []
                 for q in quizzes:
@@ -1668,6 +2464,7 @@ class CourseActivityService:
                     ):
                         quiz_meta = q
                         quiz_id = int(q.get("id") or quiz_id)
+                        ws_used = True
                         break
             except Exception as exc:
                 logger.warning("get_quizzes_by_courses failed: %s", exc)
@@ -1701,6 +2498,7 @@ class CourseActivityService:
                         max_sum = quiz_meta.get("sumgrades")
                         max_grade = quiz_meta.get("grade")
                         score_text = ""
+                        grade_val_f: Optional[float] = None
                         if sumgrades is not None:
                             try:
                                 sg_f = float(sumgrades)
@@ -1708,10 +2506,13 @@ class CourseActivityService:
                                 mg_f = float(max_grade) if max_grade is not None else 0.0
                                 if ms_f > 0 and mg_f > 0 and abs(ms_f - mg_f) > 1e-6:
                                     scaled = (sg_f / ms_f) * mg_f
+                                    grade_val_f = scaled
                                     score_text = f"{_format_score_num(scaled)} / {_format_score_num(mg_f)}"
                                 elif max_sum is not None:
+                                    grade_val_f = sg_f
                                     score_text = f"{sumgrades} / {max_sum}"
                                 else:
+                                    grade_val_f = sg_f
                                     score_text = str(sumgrades)
                             except (TypeError, ValueError):
                                 score_text = (
@@ -1720,9 +2521,13 @@ class CourseActivityService:
                         raw_st = str(att.get("state") or "finished").lower()
                         fin_str = _format_epoch_vn(att.get("timefinish"))
                         rev_url = (
-                            f"{origin_base}/mod/quiz/review.php?attempt={att_id}"
-                            if att_id > 0
-                            else ""
+                            f"{origin_base}/mod/quiz/review.php?attempt={att_id}&cmid={module.cmid}&showall=1"
+                            if att_id > 0 and module.cmid > 0
+                            else (
+                                f"{origin_base}/mod/quiz/review.php?attempt={att_id}&showall=1"
+                                if att_id > 0
+                                else ""
+                            )
                         )
                         attempts.append(
                             QuizAttemptInfo(
@@ -1732,41 +2537,40 @@ class CourseActivityService:
                                 score_text=score_text,
                                 time_submitted=fin_str,
                                 review_url=rev_url,
+                                review_permitted=bool(rev_url),
+                                has_grade=(
+                                    grade_val_f is not None
+                                    or _score_text_has_numeric_grade(score_text)
+                                ),
+                                grade_value=grade_val_f,
                             )
                         )
+                    if attempts:
+                        ws_used = True
                 except Exception as exc:
                     logger.warning("get_quiz_attempts failed: %s", exc)
-        elif source == "thnn":
-            client = self._client_for("thnn")
+
+        if not ws_used:
+            client = self._client_for(source)
             if client is not None and web_url:
                 try:
                     final_u, html_text, redir = client.open_session_url(web_url)
                     if not redir and html_text:
-                        base = self._origin_for(client, final_u or web_url)
-                        soup_q = BeautifulSoup(html_text, BS4_PARSER)
-                        for idx_r, tr in enumerate(
-                            soup_q.select("table.quizattemptsummary tbody tr"), start=1
-                        ):
-                            rev_a = tr.select_one("a[href*='review.php']")
-                            href = str(rev_a.get("href") or "").strip() if rev_a else ""
-                            full_rev = _safe_http_url(urljoin(f"{base}/", href)) if href else ""
-                            qs_rev = parse_qs(urlsplit(full_rev).query)
-                            raw_aid = (qs_rev.get("attempt") or ["0"])[0]
-                            aid = int(raw_aid) if raw_aid.isdigit() else 0
-                            cells = [_clean_text(td) for td in tr.find_all(["td", "th"])]
-                            st_txt = cells[1] if len(cells) > 1 else "Đã hoàn thành"
-                            sc_txt = cells[2] if len(cells) > 2 else ""
-                            attempts.append(
-                                QuizAttemptInfo(
-                                    attempt_number=idx_r,
-                                    attempt_id=aid,
-                                    state=st_txt,
-                                    score_text=sc_txt,
-                                    review_url=full_rev,
-                                )
-                            )
+                        from core.moodle.quiz_overview_parser import (
+                            parse_quiz_overview_html,
+                        )
+
+                        overview = parse_quiz_overview_html(
+                            html_text, final_u or web_url
+                        )
+                        return self.build_quiz_summary_from_overview(
+                            module,
+                            overview,
+                            web_url=final_u or web_url,
+                            quiz_id=quiz_id,
+                        )
                 except Exception as exc:
-                    logger.debug("THNN quiz summary HTML parse skipped: %s", exc)
+                    logger.debug("%s quiz summary HTML parse skipped: %s", source, exc)
 
         grade_methods = {
             1: "Điểm cao nhất",
@@ -1799,9 +2603,16 @@ class CourseActivityService:
         *,
         source: CourseSource = "courses",
         review_url: str = "",
+        attempt_number: int = 1,
+        state_label: str = "",
     ) -> QuizAttemptReviewReport:
         """Fetch and parse structured quiz review questions, options, and feedback."""
-        if source == "courses" and self._service is not None and attempt_id > 0:
+        if (
+            source == "courses"
+            and self._service is not None
+            and attempt_id > 0
+            and self._ws_available_for_courses(review_url)
+        ):
             fn = getattr(self._service, "get_quiz_attempt_review", None)
             if callable(fn):
                 try:
@@ -1813,7 +2624,7 @@ class CourseActivityService:
                 except Exception as exc:
                     logger.warning("get_quiz_attempt_review failed: %s", exc)
 
-        # Fallback: session HTML scrape (/mod/quiz/review.php?attempt=ID&showall=1)
+        # Session HTML scrape (/mod/quiz/review.php?attempt=ID&cmid=CMID&showall=1)
         client = self._client_for(source)
         if client is not None and (review_url or attempt_id > 0):
             base = self._origin_for(client, review_url or f"https://{source}.ut.edu.vn")
@@ -1822,15 +2633,25 @@ class CourseActivityService:
                 sep = "&" if "?" in target else "?"
                 target = f"{target}{sep}showall=1"
             try:
-                _final, html_text, redir = client.open_session_url(target)
+                final_u, html_text, redir = client.open_session_url(target)
                 if not redir and html_text:
-                    report = parse_quiz_review_html_page(html_text, attempt_id=int(attempt_id))
-                    if report.questions:
+                    report = parse_quiz_review_html_page(
+                        html_text,
+                        attempt_id=int(attempt_id),
+                        attempt_number=int(attempt_number or 1),
+                        state_label=state_label,
+                        final_url=final_u or target,
+                    )
+                    if report.questions or report.review_not_permitted:
                         return report
             except Exception as exc:
                 logger.debug("Quiz HTML review fallback skipped: %s", exc)
 
-        return QuizAttemptReviewReport(attempt_id=int(attempt_id))
+        return QuizAttemptReviewReport(
+            attempt_id=int(attempt_id),
+            attempt_number=max(1, int(attempt_number or 1)),
+            state_label=state_label,
+        )
 
     def fetch_quiz_review(self, attempt_id: int) -> list[dict[str, Any]]:
         report = self.fetch_quiz_review_report(attempt_id, source="courses")
@@ -1924,16 +2745,12 @@ class CourseActivityService:
             discussions=tuple(discussions),
         )
 
-    def fetch_discussion_posts(
-        self, source: CourseSource, discussion_id: int
-    ) -> list[ForumPostEntry]:
-        if source != "courses" or self._service is None or discussion_id <= 0:
-            return []
-        posts_fn = getattr(self._service, "get_discussion_posts", None)
-        if not callable(posts_fn):
+    @staticmethod
+    def _parse_forum_posts(raw_posts: Any) -> list[ForumPostEntry]:
+        if not isinstance(raw_posts, list):
             return []
         posts: list[ForumPostEntry] = []
-        for p in posts_fn(int(discussion_id)) or []:
+        for p in raw_posts:
             if not isinstance(p, dict):
                 continue
             author_obj = p.get("author") or {}
@@ -1958,6 +2775,63 @@ class CourseActivityService:
                 )
             )
         return posts
+
+    def fetch_discussion_posts(
+        self, source: CourseSource, discussion_id: int
+    ) -> list[ForumPostEntry]:
+        if discussion_id <= 0:
+            return []
+        client = self._client_for(source)
+
+        # Prefer WS only on courses when WS capability gate is closed/available
+        if source == "courses" and self._service is not None:
+            ws_gate = getattr(client, "ws_gate", None) if client is not None else None
+            origin = self._origin_for(client, "") if client is not None else ""
+            ws_allowed = ws_gate is None or not origin or bool(ws_gate.is_ws_available(origin))
+            posts_fn = getattr(self._service, "get_discussion_posts", None)
+            if ws_allowed and callable(posts_fn):
+                ws_posts = self._parse_forum_posts(posts_fn(int(discussion_id)))
+                if ws_posts or client is None:
+                    return ws_posts
+
+        # AJAX /lib/ajax/service.php works on BOTH courses (4.3) and thnn (4.5)
+        if client is None or not callable(getattr(client, "call_ajax_api", None)):
+            return []
+        try:
+            gen = int(getattr(client, "_session_generation", 0) or 0)
+            res = client.call_ajax_api(
+                "mod_forum_get_discussion_posts",
+                discussionid=int(discussion_id),
+            )
+            if isinstance(res, dict) and res.get("error"):
+                err_text = f"{res.get('errorcode') or ''} {res.get('message') or ''}".lower()
+                if any(
+                    tok in err_text
+                    for tok in ("requirelogin", "invalidsesskey", "sessionipnomatch2", "sesskey")
+                ):
+                    login_fn = getattr(client, "login_session", None)
+                    if callable(login_fn):
+                        try:
+                            ok_login = bool(login_fn(stale_generation=gen))
+                        except TypeError:
+                            ok_login = bool(login_fn(force=True))
+                        if ok_login:
+                            res = client.call_ajax_api(
+                                "mod_forum_get_discussion_posts",
+                                discussionid=int(discussion_id),
+                            )
+            if not isinstance(res, dict) or res.get("error"):
+                return []
+            data = res.get("data") if isinstance(res.get("data"), dict) else res
+            return self._parse_forum_posts(data.get("posts") if isinstance(data, dict) else [])
+        except Exception as exc:
+            logger.warning(
+                "AJAX mod_forum_get_discussion_posts failed (source=%s discussion=%s): %s",
+                source,
+                discussion_id,
+                exc,
+            )
+            return []
 
     # ------------------------------------------------------------------
     # Book / Page / Label

@@ -1,9 +1,36 @@
 import flet as ft
 import asyncio
+import inspect
+import config
 from config import settings, save_settings
 from core.demo_sandbox import is_demo_account, normalize_demo_username
 from gui.components.terms_dialog import show_terms_dialog
 from gui.core.theme import C
+
+
+def format_login_error_message(
+    error_reason: str,
+    maintenance_notice=None,
+) -> str:
+    """Map MoodleClient login error codes to clear, non-misleading Vietnamese messages."""
+    reason = str(error_reason or "").strip().lower()
+    if reason == "maintenance":
+        window = str(getattr(maintenance_notice, "window_text", "") or "").strip()
+        if window:
+            return f"Hệ thống UTH đang bảo trì ({window}). Vui lòng thử lại sau."
+        return "Hệ thống UTH đang bảo trì. Vui lòng thử lại sau."
+    if reason == "quiz_session_active":
+        return "Đang có bài kiểm tra (Quiz) đang mở. Hãy đóng bài kiểm tra trước khi đăng nhập lại."
+    if reason == "network_error":
+        return "Không thể kết nối server. Kiểm tra mạng."
+    if reason == "missing_credentials":
+        return "Vui lòng nhập đầy đủ MSSV và mật khẩu."
+    if reason in {"server_error", "session_cookie_missing", "session_invalidated"}:
+        return "Máy chủ UTH tạm thời gặp sự cố xác thực. Vui lòng thử lại sau."
+    if reason == "untrusted_site":
+        return "Địa chỉ máy chủ Moodle không hợp lệ."
+    return "Sai mã số sinh viên hoặc mật khẩu."
+
 
 async def show_login_dialog(
     page: ft.Page,
@@ -11,6 +38,7 @@ async def show_login_dialog(
     on_success_callback,
     *,
     allow_cancel: bool = False,
+    on_before_auth=None,
 ):
     """
     Component hiển thị hộp thoại đăng nhập ban đầu nếu chưa có thông tin username/password.
@@ -133,6 +161,65 @@ async def show_login_dialog(
             if is_demo_account(raw_username)
             else raw_username
         )
+
+        # Red-Team #13: Snapshot previous owners BEFORE on_before_auth() clears
+        # in-memory client sessions, then invalidate active WebViews and wipe
+        # prior account's session, Keep-Alive pool & persisted secrets BEFORE
+        # authenticating the new account so credentials/cookies never cross-contaminate.
+        prev_user = str(getattr(settings, "UTH_USERNAME", "") or "").strip()
+        client_owner = str(
+            getattr(getattr(orchestrator, "client", None), "_session_owner", "") or ""
+        ).strip()
+        thnn_owner = str(
+            getattr(getattr(orchestrator, "thnn_client", None), "_session_owner", "")
+            or ""
+        ).strip()
+        switching_account = bool(
+            (prev_user and prev_user.casefold() != canonical_username.casefold())
+            or (client_owner and client_owner.casefold() != canonical_username.casefold())
+            or (thnn_owner and thnn_owner.casefold() != canonical_username.casefold())
+        )
+
+        if callable(on_before_auth):
+            try:
+                pre_res = on_before_auth()
+                if inspect.isawaitable(pre_res):
+                    await pre_res
+            except Exception:
+                pass
+
+        if switching_account:
+            for client_attr in ("client", "thnn_client"):
+                client_obj = getattr(orchestrator, client_attr, None)
+                if client_obj is None:
+                    continue
+                clear_sess = getattr(client_obj, "clear_session", None)
+                if callable(clear_sess):
+                    try:
+                        clear_sess()
+                    except Exception:
+                        pass
+                reset_pool = getattr(client_obj, "_reset_keep_alive_pool", None)
+                if callable(reset_pool):
+                    try:
+                        reset_pool()
+                    except Exception:
+                        pass
+                else:
+                    ka = getattr(client_obj, "_keep_alive_handler", None)
+                    ka_reset = getattr(ka, "reset_pool", None)
+                    if callable(ka_reset):
+                        try:
+                            ka_reset()
+                        except Exception:
+                            pass
+            clear_secrets_fn = getattr(config, "clear_persisted_secrets", None)
+            if callable(clear_secrets_fn):
+                try:
+                    await asyncio.to_thread(clear_secrets_fn)
+                except Exception:
+                    pass
+
         success = await asyncio.to_thread(
             orchestrator.client.login, canonical_username,
             password_field.value, True
@@ -188,12 +275,10 @@ async def show_login_dialog(
             loading_bar.visible = False
             # UX: Specific error messages based on failure reason
             error_reason = getattr(orchestrator.client, '_last_login_error', '')
-            if error_reason == 'network_error':
-                error_msg = "Không thể kết nối server. Kiểm tra mạng."
-            elif error_reason == 'missing_credentials':
-                error_msg = "Vui lòng nhập đầy đủ MSSV và mật khẩu."
-            else:
-                error_msg = "Sai mã số sinh viên hoặc mật khẩu."
+            maint_notice = getattr(orchestrator.client, 'last_maintenance_notice', None)
+            error_msg = format_login_error_message(
+                error_reason, maintenance_notice=maint_notice
+            )
             _show_error(error_msg)
 
     # --- Auto-clear error on typing ---

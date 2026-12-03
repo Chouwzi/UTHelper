@@ -15,6 +15,8 @@ from gui.core import utils
 
 
 IMAGE_URL = "https://courses.ut.edu.vn/pluginfile.php/42/mod_assign/intro/picture.png"
+WS_IMAGE_URL = "https://courses.ut.edu.vn/webservice/pluginfile.php/42/mod_assign/intro/picture.png?token=secret"
+THNN_IMAGE_URL = "https://thnn.ut.edu.vn/pluginfile.php/88/mod_assign/intro/thnn_diagram.png"
 IMAGE_HTML = f'<p>Before</p><img src="{IMAGE_URL}" alt="sample"><p>After</p>'
 
 
@@ -82,7 +84,14 @@ def test_description_image_download_streams_bounded_chunks_and_publishes_complet
     image_cache_env, monkeypatch
 ):
     response = _ChunkedResponse(b"a" * 150_000)
-    monkeypatch.setattr(utils.urllib.request, "urlopen", lambda *_a, **_k: response)
+    requested_urls = []
+
+    def fake_urlopen(req, timeout=8):
+        del timeout
+        requested_urls.append(req.full_url)
+        return response
+
+    monkeypatch.setattr(utils.urllib.request, "urlopen", fake_urlopen)
 
     rewritten = utils.pre_cache_description_images(IMAGE_HTML)
 
@@ -90,11 +99,14 @@ def test_description_image_download_streams_bounded_chunks_and_publishes_complet
     assert len(cached_files) == 1
     assert cached_files[0].read_bytes() == b"a" * 150_000
     assert all(0 < size <= 64 * 1024 for size in response.read_sizes)
+    assert requested_urls == [IMAGE_URL]
+    assert "/webservice/" not in requested_urls[0]
+    assert "token=" not in requested_urls[0]
     assert "cache/images/" in rewritten
     assert IMAGE_URL not in rewritten
 
 
-def test_description_image_over_limit_keeps_online_fallback_and_no_partial_file(
+def test_description_image_over_limit_keeps_session_pluginfile_fallback_and_no_partial_file(
     image_cache_env, monkeypatch
 ):
     response = _GeneratedResponse(8 * 1024 * 1024 + 1)
@@ -102,7 +114,9 @@ def test_description_image_over_limit_keeps_online_fallback_and_no_partial_file(
 
     rewritten = utils.pre_cache_description_images(IMAGE_HTML)
 
-    assert "webservice/pluginfile.php" in rewritten
+    assert IMAGE_URL in rewritten
+    assert "/webservice/" not in rewritten
+    assert "token=" not in rewritten
     assert list(image_cache_env.glob("*")) == []
     assert all(0 < size <= 64 * 1024 for size in response.read_sizes)
 
@@ -115,7 +129,8 @@ def test_description_image_rejects_non_image_content_without_reading_body(
 
     rewritten = utils.pre_cache_description_images(IMAGE_HTML)
 
-    assert "webservice/pluginfile.php" in rewritten
+    assert IMAGE_URL in rewritten
+    assert "/webservice/" not in rewritten
     assert response.read_sizes == []
     assert list(image_cache_env.glob("*")) == []
 
@@ -128,8 +143,50 @@ def test_description_image_download_failure_removes_temporary_file(
 
     rewritten = utils.pre_cache_description_images(IMAGE_HTML)
 
-    assert "webservice/pluginfile.php" in rewritten
+    assert IMAGE_URL in rewritten
+    assert "/webservice/" not in rewritten
     assert list(image_cache_env.glob("*")) == []
+
+
+def test_description_image_caches_both_courses_and_thnn_via_download_session_file(
+    image_cache_env,
+):
+    downloads: list[tuple[str, str, int]] = []
+
+    class _SessionClient:
+        def __init__(self, origin: str, payload: bytes):
+            self.moodle_site_origin = origin
+            self._payload = payload
+
+        def download_session_file(self, url: str, *, max_bytes: int = 0):
+            downloads.append((self.moodle_site_origin, url, max_bytes))
+            return self._payload
+
+    courses_client = _SessionClient("https://courses.ut.edu.vn", b"\x89PNG\r\n\x1a\ncourses")
+    thnn_client = _SessionClient("https://thnn.ut.edu.vn", b"\x89PNG\r\n\x1a\nthnn")
+
+    html = (
+        f'<img src="{WS_IMAGE_URL}" alt="c">'
+        f'<img src="{THNN_IMAGE_URL}" alt="t">'
+        f'<img src="https://evil.example/pluginfile.php/1/x.png" alt="bad">'
+    )
+    rewritten = utils.pre_cache_description_images(
+        html,
+        clients_by_origin={
+            "https://courses.ut.edu.vn": courses_client,
+            "https://thnn.ut.edu.vn": thnn_client,
+        },
+    )
+
+    assert downloads == [
+        ("https://courses.ut.edu.vn", IMAGE_URL, 8 * 1024 * 1024),
+        ("https://thnn.ut.edu.vn", THNN_IMAGE_URL, 8 * 1024 * 1024),
+    ]
+    assert "token=secret" not in rewritten
+    assert "/webservice/" not in rewritten
+    assert rewritten.count("cache/images/") == 2
+    assert "https://evil.example/pluginfile.php/1/x.png" in rewritten
+    assert len(list(image_cache_env.glob("*"))) == 2
 
 
 def test_show_detail_keeps_event_loop_running_while_images_are_cached(monkeypatch):

@@ -34,9 +34,11 @@ class UthQuizSessionCleanerService extends FletService {
   Future<dynamic> _invokeMethod(String name, dynamic args) async {
     if (_disposed) return false;
     if (name == 'clear_sessions') {
+      final force = args is Map && args['force'] == true;
       return await clearPersistedQuizSessions(
         activeWindowsProfilePaths: _activeWindowsProfilePaths,
         cancelled: _disposeSignal.future,
+        force: force,
       );
     }
     if (name == 'prewarm') {
@@ -128,19 +130,20 @@ Future<bool> clearPersistedQuizSessions({
   Future<void> Function()? deleteAllCookiesFn,
   Future<void> Function(TargetPlatform platform)? purgeWebStorageFn,
   Future<void> Function()? clearAllCacheFn,
+  bool force = false,
 }) async {
   if (kIsWeb) return true;
   final platform = platformOverride ?? defaultTargetPlatform;
   if (platform == TargetPlatform.windows) {
     try {
-      await disposeCachedQuizWebViewEnvironments();
+      await disposeCachedQuizWebViewEnvironments(force: force);
       final supportDirectory = await getApplicationSupportDirectory();
       final profilesRoot = Directory(
         path.join(supportDirectory.path, 'uthhelper', 'quiz-webview'),
       );
       await sweepQuizProfileDirectories(
         profilesRoot,
-        activePaths: activeWindowsProfilePaths,
+        activePaths: force ? const <String>{} : activeWindowsProfilePaths,
       );
       return true;
     } catch (_) {
@@ -150,7 +153,10 @@ Future<bool> clearPersistedQuizSessions({
   if (platform == TargetPlatform.android ||
       platform == TargetPlatform.iOS ||
       platform == TargetPlatform.macOS) {
-    final cancelSignal = cancelled ?? Completer<void>().future;
+    var cancelFired = false;
+    final cancelSignal = (cancelled ?? Completer<void>().future).then((_) {
+      cancelFired = true;
+    });
     final timeout = Completer<void>();
     final timer = Timer(_cleanerTimeout, timeout.complete);
     final queue = sessionQueue ?? sharedMobileSessionQueue;
@@ -159,7 +165,7 @@ Future<bool> clearPersistedQuizSessions({
       lease = await queue.acquire(
         cancelled: Future.any<void>([cancelSignal, timeout.future]),
       );
-      if (lease == null) return false;
+      if (lease == null && (!force || cancelFired)) return false;
       final deleteCookies = deleteAllCookiesFn ??
           () => CookieManager.instance().deleteAllCookies();
       await deleteCookies().timeout(_cleanerTimeout);

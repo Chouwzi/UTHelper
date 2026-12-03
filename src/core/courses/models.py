@@ -76,6 +76,7 @@ class CourseSection:
     summary_html: str = ""
     visible: bool = True
     modules: tuple[CourseModuleItem, ...] = ()
+    section_url: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +106,7 @@ class CourseSummary:
     is_pinned: bool = False
     is_current_term: bool = False
     credits: int = 0
+    idnumber: str = ""
 
     @property
     def course_key(self) -> str:

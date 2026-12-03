@@ -20,6 +20,7 @@ _EMPTY_GRADE_TOKENS = frozenset({"", "-", "–", "—", "trống", "n/a", "null"
 _COURSE_TOTAL_PHRASES = (
     "tổng kết môn",
     "điểm tổng kết",
+    "tổng khóa học",
     "tổng cộng khóa học",
     "course total",
     "trung bình môn",

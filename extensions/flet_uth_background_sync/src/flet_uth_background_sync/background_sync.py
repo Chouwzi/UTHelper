@@ -20,6 +20,14 @@ class AndroidBackgroundSync(Service):
             "set_credentials", {"base_url": base_url, "token": token}
         )
 
+    async def clear_ws_credentials(
+        self, worker_mode: str = "foreground_snapshot"
+    ) -> dict[str, Any] | None:
+        """Clear only WS token and periodic WS worker, preserving offline alarms & cache."""
+        return await self._invoke_method(
+            "clear_ws_credentials", {"worker_mode": worker_mode}
+        )
+
     async def read_app_secrets(self) -> dict[str, str]:
         raw = await self._invoke_method("read_app_secrets", timeout=5)
         if not isinstance(raw, dict):

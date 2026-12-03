@@ -14,6 +14,7 @@ from dataclasses import replace
 from urllib.parse import urlsplit
 from core.demo_sandbox import is_demo_account, normalize_demo_username
 from core.distribution import DistributionProfile, resolve_distribution_channel
+from gui.core.flet_diff_guard import set_switcher_content
 from gui.core.theme import (
     C,
     THEME_ORDER,
@@ -647,7 +648,7 @@ class SettingsView(ft.Container):
                 detail_ctrl = ft.Container()
 
         self._detail_content_holder.controls = [detail_ctrl]
-        self._view_switcher.content = self._detail_container
+        set_switcher_content(self._view_switcher, self._detail_container)
         self._save_status.value = ""
         self._update_save_button_state()
         self.update()
@@ -773,7 +774,7 @@ class SettingsView(ft.Container):
     def _navigate_to_hub(self):
         self._active_category_id = None
         self._current_screen = "hub"
-        self._view_switcher.content = self._hub_container
+        set_switcher_content(self._view_switcher, self._hub_container)
         self._save_status.value = ""
         if hasattr(self, '_unsaved_dot'):
             self._unsaved_dot.visible = self.has_changes()
@@ -1817,31 +1818,61 @@ class SettingsView(ft.Container):
                         await cb_res
                 else:
                     prev_user = str(getattr(settings, "UTH_USERNAME", "") or "").strip()
+                    client_obj = getattr(self._orchestrator, "client", None)
                     settings.UTH_USERNAME = user
                     settings.UTH_PASSWORD = pwd
                     if is_demo_account(user):
                         settings.MOODLE_WS_TOKEN = ""
                         settings.MOODLE_WS_TOKEN_ORIGIN = ""
                         settings.MOODLE_WS_TOKEN_USERNAME = ""
+                        settings.MOODLE_SESSION = ""
+                        if prev_user.casefold() != user.strip().casefold() and callable(
+                            getattr(client_obj, "clear_session", None)
+                        ):
+                            client_obj.clear_session()
                     elif supports_persist:
-                        settings.UTH_CREDENTIALS_ORIGIN = ""
+                        client_origin = str(
+                            getattr(
+                                client_obj,
+                                "moodle_site_origin",
+                                "",
+                            )
+                            or ""
+                        ).strip()
+                        if client_origin:
+                            settings.UTH_CREDENTIALS_ORIGIN = client_origin
+                        else:
+                            settings.UTH_CREDENTIALS_ORIGIN = ""
                         raw_owner = getattr(settings, "MOODLE_WS_TOKEN_USERNAME", "")
                         token_owner = (
                             raw_owner.strip() if isinstance(raw_owner, str) else ""
                         )
                         clean_user = user.strip()
+                        account_changed = prev_user.casefold() != clean_user.casefold()
+                        if account_changed:
+                            settings.MOODLE_SESSION = ""
+                            if callable(getattr(client_obj, "clear_session", None)):
+                                client_obj.clear_session()
                         if (
-                            prev_user.casefold() != clean_user.casefold()
+                            account_changed
                             or not token_owner
                             or token_owner.casefold() != clean_user.casefold()
                         ):
                             settings.MOODLE_WS_TOKEN = ""
                             settings.MOODLE_WS_TOKEN_ORIGIN = ""
                             settings.MOODLE_WS_TOKEN_USERNAME = ""
+                    can_web_session = bool(
+                        callable(getattr(client_obj, "can_access_web_session", None))
+                        and client_obj.can_access_web_session()
+                    )
                     has_persisted_auth = (
                         is_demo_account(user)
                         or not supports_persist
                         or bool(str(getattr(settings, "MOODLE_WS_TOKEN", "") or "").strip())
+                        or bool(
+                            str(getattr(settings, "UTH_CREDENTIALS_ORIGIN", "") or "").strip()
+                        )
+                        or can_web_session
                     )
                     if self._orchestrator is not None:
                         self._orchestrator.is_logged_in = has_persisted_auth
@@ -1868,7 +1899,28 @@ class SettingsView(ft.Container):
                     self._test_login_status_icon.color = C.SAFE
                     self._test_login_status_icon.visible = True
             else:
-                self._test_login_status.value = "Đăng nhập thất bại. Kiểm tra lại thông tin!"
+                client_obj = getattr(self._orchestrator, "client", None)
+                err_reason = str(
+                    getattr(client_obj, "_last_login_error", "") or ""
+                ).strip().lower()
+                if err_reason in {
+                    "maintenance",
+                    "quiz_session_active",
+                    "network_error",
+                    "server_error",
+                }:
+                    from gui.components.login_dialog import format_login_error_message
+
+                    self._test_login_status.value = format_login_error_message(
+                        err_reason,
+                        maintenance_notice=getattr(
+                            client_obj, "last_maintenance_notice", None
+                        ),
+                    )
+                else:
+                    self._test_login_status.value = (
+                        "Đăng nhập thất bại. Kiểm tra lại thông tin!"
+                    )
                 self._test_login_status.color = C.CRITICAL
                 if hasattr(self, "_test_login_status_icon"):
                     self._test_login_status_icon.name = ft.Icons.ERROR_OUTLINE_ROUNDED
@@ -2124,23 +2176,45 @@ class SettingsView(ft.Container):
 
         def _worker():
             try:
-                ok = self._orchestrator.client.login(force=True)
+                client_obj = self._orchestrator.client
+                ok = client_obj.login(force=True)
                 if ok:
-                    token = (
-                        getattr(self._orchestrator.client, "token", None)
-                        or settings.MOODLE_WS_TOKEN
-                        or "?"
-                    )
-                    masked = token[:6] + "..." + token[-4:] if len(token) > 10 else token
+                    ws_token = str(getattr(settings, "MOODLE_WS_TOKEN", "") or "").strip()
+                    last_mode = str(getattr(client_obj, "_last_auth_mode", "") or "").strip().lower()
+                    if last_mode == "ws" or (ws_token and last_mode != "web_session"):
+                        auth_mode = "Web Services (WS)"
+                    else:
+                        auth_mode = "Web Session (AJAX/HTML)"
                     uid = (
-                        getattr(self._orchestrator.client, "user_id", None)
+                        getattr(client_obj, "userid", None)
+                        or getattr(client_obj, "user_id", None)
                         or getattr(self._orchestrator, "_userid_cache", None)
                         or "?"
                     )
-                    result = f"Kết nối Moodle OK\nToken: {masked}\nUser ID: {uid}"
+                    result = f"Kết nối Moodle OK\nChế độ: {auth_mode}\nUser ID: {uid}"
                     color = C.SAFE
                 else:
-                    result = "Đăng nhập Moodle thất bại!"
+                    err_reason = str(
+                        getattr(client_obj, "_last_login_error", "") or ""
+                    ).strip().lower()
+                    if err_reason in {
+                        "maintenance",
+                        "quiz_session_active",
+                        "network_error",
+                        "server_error",
+                    }:
+                        from gui.components.login_dialog import (
+                            format_login_error_message,
+                        )
+
+                        result = format_login_error_message(
+                            err_reason,
+                            maintenance_notice=getattr(
+                                client_obj, "last_maintenance_notice", None
+                            ),
+                        )
+                    else:
+                        result = "Đăng nhập Moodle thất bại!"
                     color = C.CRITICAL
             except Exception as ex:
                 result = f"Lỗi kết nối: {ex}"
@@ -3191,7 +3265,7 @@ class SettingsView(ft.Container):
         try:
             self._collapse_setting_groups()
             if hasattr(self, "_view_switcher") and hasattr(self, "_hub_container"):
-                self._view_switcher.content = self._hub_container
+                set_switcher_content(self._view_switcher, self._hub_container)
                 self._current_screen = "hub"
                 self._active_category_id = None
 

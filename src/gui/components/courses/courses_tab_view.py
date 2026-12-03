@@ -29,6 +29,7 @@ from gui.view_models.courses_state import (
     extract_readable_html_and_links,
     format_file_size,
     is_compact_height,
+    prewarm_sections_html_cache,
     real_module_attachments,
     safe_http_url,
 )
@@ -74,6 +75,9 @@ class CoursesTabView(ft.Container):
         on_open_custom_activity: Optional[Callable[[CourseSummary, CourseModuleItem], Any]] = None,
         on_course_loaded: Optional[Callable[[CourseSummary, list[Any]], Any]] = None,
         on_immersive_changed: Optional[Callable[[bool], None]] = None,
+        on_completion_toggled: Optional[
+            Callable[[CourseSummary, CourseModuleItem, bool], Any]
+        ] = None,
         **kwargs,
     ) -> None:
         super().__init__(expand=True, **kwargs)
@@ -88,6 +92,7 @@ class CoursesTabView(ft.Container):
         self._on_open_custom_activity = on_open_custom_activity
         self._on_course_loaded = on_course_loaded
         self._on_immersive_changed = on_immersive_changed
+        self._on_completion_toggled = on_completion_toggled
 
         self._state = CoursesState()
         self._current_width: float = 1100.0
@@ -695,13 +700,36 @@ class CoursesTabView(ft.Container):
                 self._state.offline_notice = f"Không thể tải danh sách môn học: {_format_err(exc)}"
             self._render()
 
+    def _load_cached_catalog_with_portal_sync(
+        self,
+    ) -> tuple[list[CourseSummary], list[RecentMaterialEntry], int, bool]:
+        if self._svc is None:
+            return [], [], 0, False
+        loader = self._svc.load_cached_catalog
+        try:
+            sig = inspect.signature(loader)
+            supports_portal = "include_portal" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_portal = False
+        if supports_portal:
+            res = loader(include_portal=True)
+            if isinstance(res, tuple) and len(res) == 4:
+                return res[0], res[1], res[2], bool(res[3])
+        courses, recent, synced_at = loader()
+        has_portal = bool(getattr(self._svc, "has_portal_current_term", False))
+        return courses, recent, synced_at, has_portal
+
     async def load_initial_async(self) -> None:
         """Load cached catalog immediately and refresh if stale or empty."""
         if self._svc is None:
             return
         cat_seq = self._catalog_request_seq
         try:
-            courses, recent, synced_at = await asyncio.to_thread(self._svc.load_cached_catalog)
+            courses, recent, synced_at, has_portal = await asyncio.to_thread(
+                self._load_cached_catalog_with_portal_sync
+            )
             if cat_seq != self._catalog_request_seq:
                 return
             self._state.set_courses(courses)
@@ -713,7 +741,6 @@ class CoursesTabView(ft.Container):
             self._render()
 
             stale = await asyncio.to_thread(self._svc.is_catalog_stale, self.CATALOG_STALE_HOURS)
-            has_portal = bool(getattr(self._svc, "has_portal_current_term", False))
             missing_portal_flags = has_portal and bool(courses) and not any(
                 c.is_current_term for c in courses
             )
@@ -817,7 +844,13 @@ class CoursesTabView(ft.Container):
             return req_id
 
         try:
-            cached = await asyncio.to_thread(self._svc.open_course_cached, course.source, course.id)
+            def _open_cached_and_prewarm():
+                snap = self._svc.open_course_cached(course.source, course.id)
+                if snap.sections:
+                    prewarm_sections_html_cache(snap.sections)
+                return snap
+
+            cached = await asyncio.to_thread(_open_cached_and_prewarm)
             if not self._is_active_detail(req_id, target_key):
                 return req_id
             self._state.sections = list(cached.sections)
@@ -834,20 +867,22 @@ class CoursesTabView(ft.Container):
                 if not self._is_active_detail(req_id, target_key):
                     return req_id
 
+            def _sync_delta_and_prewarm():
+                sync_res = self._svc.sync_course_delta(course.source, course.id, False)
+                if sync_res.sections:
+                    prewarm_sections_html_cache(sync_res.sections)
+                return sync_res
+
             has_groups_api = hasattr(self._svc, "get_user_course_groups")
             if has_groups_api and course.source == "courses":
                 res, groups = await asyncio.gather(
-                    asyncio.to_thread(
-                        self._svc.sync_course_delta, course.source, course.id, False
-                    ),
+                    asyncio.to_thread(_sync_delta_and_prewarm),
                     asyncio.to_thread(
                         self._svc.get_user_course_groups, course.source, course.id
                     ),
                 )
             else:
-                res = await asyncio.to_thread(
-                    self._svc.sync_course_delta, course.source, course.id, False
-                )
+                res = await asyncio.to_thread(_sync_delta_and_prewarm)
                 groups = (
                     await asyncio.to_thread(
                         self._svc.get_user_course_groups, course.source, course.id
@@ -908,9 +943,13 @@ class CoursesTabView(ft.Container):
         self._state.loading_detail = True
         self._render()
         try:
-            res = await asyncio.to_thread(
-                self._svc.sync_course_delta, course.source, course.id, True
-            )
+            def _force_sync_and_prewarm():
+                sync_res = self._svc.sync_course_delta(course.source, course.id, True)
+                if sync_res.sections:
+                    prewarm_sections_html_cache(sync_res.sections)
+                return sync_res
+
+            res = await asyncio.to_thread(_force_sync_and_prewarm)
             if not self._is_active_detail(req_id, target_key):
                 return
             self._state.sections = list(res.sections)
@@ -923,7 +962,8 @@ class CoursesTabView(ft.Container):
                     grade_req_id != self._grade_request_seq
                 ):
                     return
-                self._state.grades = list(grades)
+                if grades or not self._state.grades:
+                    self._state.grades = list(grades)
             refreshed, _, _ = await asyncio.to_thread(self._svc.load_cached_catalog)
             self._state.set_courses(refreshed)
             if not self._is_active_detail(req_id, target_key):
@@ -940,7 +980,9 @@ class CoursesTabView(ft.Container):
                 self._state.loading_detail = False
                 self._render()
 
-    async def _on_subtab_change_async(self, index: int) -> None:
+    async def _on_subtab_change_async(
+        self, index: int, *, force: bool = False
+    ) -> None:
         self._state.active_subtab = index
         course = self._state.selected_course()
         if index != 2 or self._svc is None or course is None:
@@ -950,17 +992,25 @@ class CoursesTabView(ft.Container):
         self._grade_request_seq += 1
         grade_req_id = self._grade_request_seq
         target_key = course.course_key
-        self._state.loading_detail = True
-        self._render()
+        has_cached_grades = bool(self._state.grades)
+        if has_cached_grades:
+            # SWR: keep cached grades visible immediately at 0ms while hairline bar refreshes.
+            self._detail_pane.sync_subtab(index, update=False)
+            self._state.loading_detail = True
+            self._render()
+        else:
+            self._state.loading_detail = True
+            self._render()
         try:
             grades = await asyncio.to_thread(
-                self._svc.load_course_grades, course.source, course.id, False
+                self._svc.load_course_grades, course.source, course.id, force
             )
             if grade_req_id != self._grade_request_seq or (
                 self._state.selected_course_key != target_key
             ):
                 return
-            self._state.grades = list(grades)
+            if grades or not has_cached_grades:
+                self._state.grades = list(grades)
             self._state.offline_notice = self._collect_provider_notice(course)
         except Exception as exc:
             logger.warning("Failed to load grades for %s: %s", target_key, exc)
@@ -974,6 +1024,59 @@ class CoursesTabView(ft.Container):
             ):
                 self._state.loading_detail = False
                 self._render()
+
+    def apply_local_module_completion(
+        self, source: str, course_id: int, cmid: int, completed: bool
+    ) -> bool:
+        """Patch in-memory module completion and course progress in place without network I/O."""
+        target_key = f"{source}:{course_id}"
+        new_state = 1 if completed else 0
+        changed = False
+        if self._state.selected_course_key == target_key and self._state.sections:
+            updated_sections = []
+            for sec in self._state.sections:
+                mods = []
+                for mod in sec.modules:
+                    if mod.cmid == cmid and mod.completion_state != new_state:
+                        mods.append(replace(mod, completion_state=new_state))
+                        changed = True
+                    else:
+                        mods.append(mod)
+                updated_sections.append(replace(sec, modules=tuple(mods)))
+            if changed:
+                self._state.sections = updated_sections
+                trackable = [
+                    m
+                    for s in updated_sections
+                    for m in s.modules
+                    if m.completion_mode > 0
+                ]
+                done_count = sum(1 for m in trackable if m.completion_state > 0)
+                new_progress = (done_count / len(trackable)) if trackable else None
+                updated_courses = [
+                    replace(
+                        c,
+                        completed_count=done_count,
+                        total_trackable=len(trackable),
+                        progress=new_progress if new_progress is not None else c.progress,
+                    )
+                    if c.course_key == target_key
+                    else c
+                    for c in self._state.courses
+                ]
+                self._state.set_courses(updated_courses)
+                self._render()
+        return changed
+
+    def refresh_active_course_grades_if_open(self, source: str, course_id: int) -> None:
+        """Trigger SWR force-refresh if the Điểm môn subtab for ``(source, course_id)`` is open."""
+        target_key = f"{source}:{course_id}"
+        if (
+            self._state.selected_course_key == target_key
+            and self._state.active_subtab == 2
+            and self._svc is not None
+        ):
+            self._schedule_task(self._on_subtab_change_async, 2, force=True)
 
     async def _toggle_completion_async(self, mod: CourseModuleItem, completed: bool) -> None:
         course = self._state.selected_course()
@@ -998,6 +1101,15 @@ class CoursesTabView(ft.Container):
                 self._state.set_courses(refreshed)
                 if not self._is_active_detail(detail_req_id, target_key):
                     return
+                if callable(getattr(self, "_on_completion_toggled", None)):
+                    try:
+                        self._on_completion_toggled(course, mod, bool(completed))
+                    except Exception:
+                        logger.debug(
+                            "on_completion_toggled callback failed (cmid=%s)",
+                            mod.cmid,
+                            exc_info=True,
+                        )
             else:
                 self._state.offline_notice = (
                     self._collect_provider_notice(course)

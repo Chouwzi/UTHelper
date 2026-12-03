@@ -26,8 +26,14 @@ from core.data_orchestrator import DataOrchestrator
 from core.demo_sandbox import is_demo_account, normalize_demo_username
 from core.distribution import DistributionProfile, resolve_distribution_channel
 from core.maintenance import MaintenanceNotice, UthMaintenanceError
+from core.moodle.ports import MoodleTransportPort
+from core.moodle.submission_web_gateway import WebSubmissionGateway
 from core.moodle_service import MoodleService
-from core.moodle_sites import moodle_site_from_origin
+from core.moodle_sites import (
+    THNN_MOODLE_SITE,
+    moodle_site_from_origin,
+    moodle_site_from_url,
+)
 from core.portal_client import PortalClient, PortalMaintenanceError
 from core.today_schedule import (
     ScheduleLoadStatus,
@@ -54,6 +60,7 @@ except ImportError:
     _CoreUthWebViewAuthService = None
     _core_classify_uth_webview_url = None
     _core_normalize_uth_webview_target_url = None
+import config
 from config import (
     get_sync_interval_minutes,
     hydrate_secrets,
@@ -100,7 +107,7 @@ from core.activity_status import (
     extract_canonical_submission_status,
 )
 from gui.controllers.refresh_coordinator import (
-    apply_cached_thnn_completions,
+    apply_cached_course_completions,
     apply_pre_dispatch_status_hydration,
     build_prefetched_dataset,
     build_refresh_dataset,
@@ -108,6 +115,7 @@ from gui.controllers.refresh_coordinator import (
     notification_status_hydration_candidates,
     status_hydration_candidates,
 )
+from gui.controllers.state_sync_bus import ActivityStateBus
 from gui.controllers.window_activator import WindowActivator
 
 if TYPE_CHECKING:
@@ -117,6 +125,37 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+
+def _supports_kwarg(fn: object, name: str) -> bool:
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _reset_client_keepalive_pool(client_obj: object) -> None:
+    if client_obj is None:
+        return
+    reset_fn = getattr(client_obj, "_reset_keep_alive_pool", None)
+    if callable(reset_fn):
+        try:
+            reset_fn()
+            return
+        except Exception:
+            pass
+    ka = getattr(client_obj, "_keep_alive_handler", None)
+    ka_reset = getattr(ka, "reset_pool", None)
+    if callable(ka_reset):
+        try:
+            ka_reset()
+        except Exception:
+            pass
 
 _LAZY_MODULE_ATTRS = {
     "NotificationManager": ("notifiers.manager", "NotificationManager"),
@@ -279,6 +318,16 @@ class _MaintenanceAwareSubmissionWorkflow(SubmissionWorkflow):
             notice = getattr(self.client, "last_maintenance_notice", None)
         if isinstance(notice, MaintenanceNotice) and callable(self._on_maintenance):
             self._on_maintenance(notice)
+
+    def mutate_files(self, *args, **kwargs):
+        try:
+            res = super().mutate_files(*args, **kwargs)
+        except UthMaintenanceError as exc:
+            self._notify_if_maintenance(exc)
+            raise
+        if not getattr(res, "ok", True):
+            self._notify_if_maintenance()
+        return res
 
     def _mutate_files(self, *args, **kwargs):
         try:
@@ -604,7 +653,7 @@ class AppController:
             self._perform_data_sync,
             interval_provider=get_sync_interval_minutes,
             last_success_provider=lambda: self._last_successful_sync_at,
-            can_sync_provider=self._has_sync_credentials,
+            can_sync_provider=self._can_background_sync,
         )
         
         # Events
@@ -1175,7 +1224,14 @@ class AppController:
                 if getattr(orch, "client", None) is not None
                 else orch
             )
-            await show_login_dialog(self.page, login_orch, _on_login_success)
+            dialog_kwargs = {}
+            if _supports_kwarg(show_login_dialog, "on_before_auth"):
+                dialog_kwargs["on_before_auth"] = (
+                    self._invalidate_active_webviews_before_credential_mutation
+                )
+            await show_login_dialog(
+                self.page, login_orch, _on_login_success, **dialog_kwargs
+            )
         except Exception:
             _call_modal_occlusion("modal_dialog", False, token=modal_token)
             raise
@@ -1218,11 +1274,16 @@ class AppController:
                 if getattr(orch, "client", None) is not None
                 else orch
             )
+            quiz_dialog_kwargs = {"allow_cancel": True}
+            if _supports_kwarg(show_login_dialog, "on_before_auth"):
+                quiz_dialog_kwargs["on_before_auth"] = (
+                    self._invalidate_active_webviews_before_credential_mutation
+                )
             await show_login_dialog(
                 self.page,
                 login_orch,
                 _on_login_success,
-                allow_cancel=True,
+                **quiz_dialog_kwargs,
             )
         except Exception:
             _call_modal_occlusion("modal_dialog", False, token=modal_token)
@@ -1406,14 +1467,32 @@ class AppController:
             self._last_successful_sync_at = None
             self._cache_requires_server_refresh = False
 
-        # Always drop transient Moodle HTML session state on credential change.
+        # Always drop transient Moodle HTML session state on credential change,
+        # UNLESS a freshly authenticated client session already belongs to new_username.
         if reset_moodle_and_caches or account_switched_or_logged_out:
             try:
-                settings.MOODLE_SESSION = ""
+                orch_check = getattr(self, "orchestrator", None)
+                clean_new = str(new_username or "").strip()
+                has_fresh_new_owner = False
+                if (
+                    preserve_login_state
+                    and not mark_logged_out
+                    and clean_new
+                    and orch_check is not None
+                ):
+                    for _cattr in ("client", "thnn_client"):
+                        _cobj = getattr(orch_check, _cattr, None)
+                        _cowner = str(
+                            getattr(_cobj, "_session_owner", "") or ""
+                        ).strip()
+                        if _cowner and _cowner.casefold() == clean_new.casefold():
+                            has_fresh_new_owner = True
+                            break
+                if not has_fresh_new_owner:
+                    settings.MOODLE_SESSION = ""
                 if account_switched_or_logged_out:
                     raw_owner = getattr(settings, "MOODLE_WS_TOKEN_USERNAME", "")
                     token_owner = raw_owner.strip() if isinstance(raw_owner, str) else ""
-                    clean_new = str(new_username or "").strip()
                     if (
                         not clean_new
                         or is_demo_account(clean_new)
@@ -1484,9 +1563,24 @@ class AppController:
                         orchestrator.is_logged_in = preserved_logged_in
                     for client_attr in ("client", "thnn_client"):
                         client_obj = getattr(orchestrator, client_attr, None)
-                        clear_session = getattr(client_obj, "clear_session", None)
-                        if callable(clear_session):
-                            clear_session()
+                        if client_obj is None:
+                            continue
+                        # Always drop pooled idle TCP sockets on logout / account switch (Red-Team #13).
+                        _reset_client_keepalive_pool(client_obj)
+                        client_owner = str(
+                            getattr(client_obj, "_session_owner", "") or ""
+                        ).strip()
+                        keep_fresh_session = bool(
+                            preserve_login_state
+                            and not mark_logged_out
+                            and new_username
+                            and client_owner
+                            and client_owner.casefold() == new_username.casefold()
+                        )
+                        if not keep_fresh_session:
+                            clear_session = getattr(client_obj, "clear_session", None)
+                            if callable(clear_session):
+                                clear_session()
                     for monitor_attr in ("course_grade_monitor", "grade_monitor"):
                         monitor = getattr(orchestrator, monitor_attr, None)
                         if monitor is None:
@@ -1660,7 +1754,10 @@ class AppController:
                 quiz_player_view, "clear_persisted_sessions", None
             )
             if callable(clear_quiz_sessions):
-                self._safe_run_task(clear_quiz_sessions)
+                if _supports_kwarg(clear_quiz_sessions, "force"):
+                    self._safe_run_task(clear_quiz_sessions, force=True)
+                else:
+                    self._safe_run_task(clear_quiz_sessions)
             if self._is_macos_native_runtime():
                 self._safe_run_task(self._clear_macos_persisted_webview_sessions)
 
@@ -1773,6 +1870,8 @@ class AppController:
         if not callable(clear_fn):
             return False
         try:
+            if _supports_kwarg(clear_fn, "force"):
+                return bool(await clear_fn(force=True))
             return bool(await clear_fn())
         except Exception:
             return False
@@ -1826,6 +1925,7 @@ class AppController:
         if orchestrator_pre is not None:
             for client_attr in ("client", "thnn_client"):
                 client_obj = getattr(orchestrator_pre, client_attr, None)
+                _reset_client_keepalive_pool(client_obj)
                 clear_session = getattr(client_obj, "clear_session", None)
                 if callable(clear_session):
                     try:
@@ -1853,6 +1953,12 @@ class AppController:
             else raw_user.strip()
         )
         clean_pass = str(password or "")
+        prev_user = str(getattr(settings, "UTH_USERNAME", "") or "").strip()
+        if prev_user and prev_user.casefold() != clean_user.casefold():
+            try:
+                await asyncio.to_thread(config.clear_persisted_secrets)
+            except Exception:
+                logger.debug("Pre-switch secret wipe skipped", exc_info=True)
         settings.UTH_USERNAME = clean_user
         settings.UTH_PASSWORD = clean_pass
         settings.UTH_CREDENTIALS_ORIGIN = ""
@@ -1869,6 +1975,12 @@ class AppController:
     async def _handle_logout_async(self) -> None:
         """Sign out cleanly: erase persisted secrets, tear down all caches, prompt login."""
         self._invalidate_active_webviews_before_credential_mutation()
+        # Red-Team #13: Purge keyring/AppSecretVault secrets (including legacy
+        # username-keyed entries) BEFORE clearing settings.UTH_USERNAME & saving.
+        try:
+            await asyncio.to_thread(config.clear_persisted_secrets)
+        except Exception:
+            logger.debug("Persisted secret clear failed during logout", exc_info=True)
         settings.UTH_USERNAME = ""
         settings.UTH_PASSWORD = ""
         settings.UTH_CREDENTIALS_ORIGIN = ""
@@ -2255,23 +2367,64 @@ class AppController:
         self._manual_update_check_requested = True
         coordinator.check_now()
 
+    def _resolve_detail_client(self, item_data=None):
+        """Route DetailView Moodle client dynamically by item site (Courses vs THNN)."""
+        data = (
+            item_data
+            if isinstance(item_data, dict)
+            else getattr(getattr(self, "detail_view", None), "_current_data", None)
+        )
+        if isinstance(data, dict):
+            site_id = str(data.get("site_identity") or "").strip().casefold()
+            raw_url = str(data.get("url") or "").strip()
+            item_site = moodle_site_from_url(raw_url) if raw_url else None
+            if site_id == "thnn" or item_site == THNN_MOODLE_SITE:
+                thnn_client = getattr(self.orchestrator, "thnn_client", None)
+                if thnn_client is not None:
+                    return thnn_client
+        return self.orchestrator.client
+
     def _submission_workflow_factory(self, client):
-        """Build a fresh workflow only for the orchestrator's current client."""
-        if client is not getattr(self.orchestrator, "client", None):
+        """Build a fresh workflow for the orchestrator's active primary or THNN client."""
+        primary_client = getattr(self.orchestrator, "client", None)
+        thnn_client = getattr(self.orchestrator, "thnn_client", None)
+        if client is None or (client is not primary_client and client is not thnn_client):
             return None
-        configured_site = moodle_site_from_origin(settings.MOODLE_BASE_URL)
         site = moodle_site_from_origin(getattr(client, "moodle_site_origin", None))
-        call_ws_api = getattr(client, "call_ws_api", None)
-        if (
-            configured_site is None
-            or configured_site != site
-            or not callable(call_ws_api)
-        ):
+        if site is None:
             return None
+        if client is primary_client:
+            configured_site = moodle_site_from_origin(settings.MOODLE_BASE_URL)
+            if configured_site is None or configured_site != site:
+                return None
+        elif site != THNN_MOODLE_SITE:
+            return None
+
+        ws_available = site != THNN_MOODLE_SITE
+        ws_gate = getattr(client, "ws_gate", None)
+        if ws_available and ws_gate is not None and callable(
+            getattr(ws_gate, "is_ws_available", None)
+        ):
+            try:
+                ws_available = bool(ws_gate.is_ws_available(site.origin))
+            except Exception:
+                ws_available = True
+
+        gateway = None
+        if not ws_available and isinstance(client, MoodleTransportPort):
+            gateway = WebSubmissionGateway(client, site.origin)
+
+        call_ws_api = getattr(client, "call_ws_api", None)
+        if gateway is None and not callable(call_ws_api):
+            return None
+        service = (
+            MoodleService(call_ws_api, client=client) if callable(call_ws_api) else None
+        )
         return _MaintenanceAwareSubmissionWorkflow(
             client,
-            MoodleService(call_ws_api),
+            service,
             site_origin=site,
+            gateway=gateway,
             on_maintenance=lambda notice: self._notify_maintenance_from_worker(
                 notice, user_initiated=True
             ),
@@ -2551,9 +2704,11 @@ class AppController:
     # ------------------------------------------------------------------
     def _with_inline_schedule(self, cards: list) -> list:
         """Compact: lịch hôm nay nằm đầu danh sách. Wide: nằm ở cột phải."""
-        if getattr(self, "_wide_layout", False):
-            return list(cards)
-        return [self.today_schedule_panel] + list(cards)
+        schedule_panel = getattr(self, "today_schedule_panel", None)
+        clean_cards = [c for c in cards if c is not schedule_panel]
+        if getattr(self, "_wide_layout", False) or schedule_panel is None:
+            return clean_cards
+        return [schedule_panel, *clean_cards]
 
     def _current_section(self) -> str:
         if getattr(getattr(self, "settings_view", None), "visible", False):
@@ -3658,25 +3813,9 @@ class AppController:
         )
         orig_open_quiz_activity = getattr(self.quiz_player_view, "open_activity", None)
         if callable(orig_open_quiz_activity):
-
-            def _guarded_open_quiz_activity(activity, *q_args, **q_kwargs):
-                quiz_url = (
-                    str(activity.get("url") or "")
-                    if isinstance(activity, dict)
-                    else ""
-                )
-                site_kind = _classify_uth_url(quiz_url) if quiz_url else "courses"
-                if site_kind not in {"courses", "thnn"}:
-                    site_kind = "courses"
-                active_maint = self._resolve_active_maintenance_notice(site_kind)
-                if active_maint is not None:
-                    self._handle_uth_maintenance(
-                        active_maint, user_initiated=True
-                    )
-                    return None
-                return orig_open_quiz_activity(activity, *q_args, **q_kwargs)
-
-            self.quiz_player_view.open_activity = _guarded_open_quiz_activity
+            self.quiz_player_view.open_activity = (
+                self._wrap_guarded_open_quiz_activity(orig_open_quiz_activity)
+            )
         self._app_webview_pane = None
         self._app_webview_host = ft.Container(
             expand=True,
@@ -3690,7 +3829,7 @@ class AppController:
         self.detail_view   = DetailView(
             self.page,
             on_close=lambda: self._safe_run_task(self._close_detail),
-            get_client=lambda: self.orchestrator.client,
+            get_client=self._resolve_detail_client,
             on_status_changed=self._on_activity_status_changed,
             submission_workflow_factory=self._submission_workflow_factory,
             quiz_player_view=self.quiz_player_view,
@@ -3700,6 +3839,7 @@ class AppController:
             get_account_epoch=lambda: getattr(self, "_account_epoch", 0),
             on_telemetry_submission=self._on_submission_telemetry,
             on_telemetry_quiz_action=self._on_quiz_telemetry,
+            on_open_quiz_review=self._open_dashboard_quiz_review,
         )
         self.calendar_view = CalendarView(
             self.page,
@@ -3766,7 +3906,11 @@ class AppController:
         from core.courses.catalog_service import CourseCatalogService
         from core.courses.local_preview_server import LocalPreviewServer
         from core.courses.preview_cache import PreviewFileCache
-        from core.courses.providers import CoursesWsProvider, ThnnCourseProvider
+        from core.courses.providers import CoursesWsProvider
+        from core.moodle.web_course_provider import (
+            AdaptiveCoursesProvider,
+            MoodleWebCourseProvider,
+        )
         from gui.controllers.courses_coordinator import CoursesCoordinator
 
         courses_namespace = (
@@ -3780,8 +3924,20 @@ class AppController:
             origin=settings.MOODLE_BASE_URL,
             userid_resolver=getattr(self.orchestrator, "_get_userid", None),
         )
-        self._thnn_course_provider = ThnnCourseProvider(
+        self._courses_web_provider = MoodleWebCourseProvider(
+            client=self.orchestrator.client,
+            source="courses",
+            origin=settings.MOODLE_BASE_URL,
+        )
+        self._courses_provider = AdaptiveCoursesProvider(
+            ws_provider=self._courses_ws_provider,
+            web_provider=self._courses_web_provider,
+            ws_gate=getattr(self.orchestrator.client, "ws_gate", None),
+            origin=settings.MOODLE_BASE_URL,
+        )
+        self._thnn_course_provider = MoodleWebCourseProvider(
             client=self.orchestrator.thnn_client,
+            source="thnn",
         )
         def _fetch_portal_current_courses() -> tuple[str, list[dict[str, object]]]:
             u_name = settings.UTH_USERNAME
@@ -3797,7 +3953,7 @@ class AppController:
         self._course_catalog_service = CourseCatalogService(
             cache_store=self._course_cache_store,
             preview_cache=self._preview_cache,
-            courses_provider=self._courses_ws_provider,
+            courses_provider=self._courses_provider,
             thnn_provider=self._thnn_course_provider,
             portal_courses_fetcher=_fetch_portal_current_courses,
         )
@@ -5573,18 +5729,23 @@ class AppController:
             self._render_cards_only()
         self._search_task = self._safe_run_task(_delayed_render)
 
-    def _get_moodle_course_grades(self) -> list:
+    def _get_moodle_course_grades(self, *, ram_only: bool = False) -> list:
         """Danh sách môn Moodle kèm báo cáo điểm (đã lưu) để popup Bảng điểm dùng."""
         try:
+            in_mem = getattr(self.orchestrator, "latest_course_grades", None)
+            if in_mem:
+                return list(in_mem)
+            if ram_only:
+                return []
             return list(
-                getattr(self.orchestrator, "latest_course_grades", None)
-                or self.orchestrator.course_grade_monitor.load_cached()
-                or []
+                self.orchestrator.course_grade_monitor.load_cached() or []
             )
         except Exception:
             return []
 
-    def _lookup_legacy_monitor_grades(self, portal_course) -> "MoodleCourseGradesResult":
+    def _lookup_legacy_monitor_grades(
+        self, portal_course, *, ram_only: bool = False
+    ) -> "MoodleCourseGradesResult":
         from gui.components.academic_radar.course_components_dialog import (
             MoodleCourseGradesResult,
         )
@@ -5594,7 +5755,9 @@ class AppController:
         )
 
         try:
-            moodle_course = find_moodle_course(portal_course, self._get_moodle_course_grades())
+            moodle_course = find_moodle_course(
+                portal_course, self._get_moodle_course_grades(ram_only=ram_only)
+            )
         except Exception:
             moodle_course = None
         report = getattr(moodle_course, "report", None)
@@ -5612,7 +5775,7 @@ class AppController:
     def _lookup_moodle_course_grades_cached(
         self, portal_course, semester_name: str = ""
     ) -> "MoodleCourseGradesResult":
-        """Instant cached lookup from CourseCacheStore, falling back to CourseGradeMonitor."""
+        """RAM-only 0ms lookup from CourseCacheStore; disk/network I/O stays off the UI thread."""
         from gui.components.academic_radar.course_components_dialog import (
             MoodleCourseGradesResult,
         )
@@ -5622,41 +5785,54 @@ class AppController:
         catalog_service = getattr(self, "_course_catalog_service", None)
         matched = None
         catalog_courses: list = []
+        ram_cold = False
         if store is not None:
             try:
-                catalog = store.load_catalog()
-                catalog_courses = list(getattr(catalog, "courses", None) or [])
-                matched = match_portal_course_to_summary(
-                    portal_course, catalog_courses, semester_name=semester_name
-                )
-                if matched is not None:
-                    detail = store.load_course_detail(matched.source, matched.id)
-                    grades = list(getattr(detail, "grades", None) or [])
-                    if grades:
-                        return MoodleCourseGradesResult(
-                            grades=grades,
-                            course_id=matched.id,
-                            course_title=matched.display_name or matched.fullname,
-                            source=matched.source,
-                            last_synced_at=int(getattr(detail, "last_synced_at", 0) or 0),
-                            needs_async_fetch=False,
+                peek_catalog = getattr(store, "peek_cached_catalog", None)
+                catalog = peek_catalog() if callable(peek_catalog) else None
+                if catalog is None:
+                    ram_cold = True
+                else:
+                    catalog_courses = list(getattr(catalog, "courses", None) or [])
+                    matched = match_portal_course_to_summary(
+                        portal_course, catalog_courses, semester_name=semester_name
+                    )
+                    if matched is not None:
+                        peek_detail = getattr(store, "peek_cached_course_detail", None)
+                        detail = (
+                            peek_detail(matched.source, matched.id)
+                            if callable(peek_detail)
+                            else None
                         )
-                    if catalog_service is not None:
-                        return MoodleCourseGradesResult(
-                            course_id=matched.id,
-                            course_title=matched.display_name or matched.fullname,
-                            source=matched.source,
-                            needs_async_fetch=True,
-                        )
+                        grades = list(getattr(detail, "grades", None) or [])
+                        if grades:
+                            return MoodleCourseGradesResult(
+                                grades=grades,
+                                course_id=matched.id,
+                                course_title=matched.display_name or matched.fullname,
+                                source=matched.source,
+                                last_synced_at=int(
+                                    getattr(detail, "last_synced_at", 0) or 0
+                                ),
+                                needs_async_fetch=False,
+                            )
+                        if catalog_service is not None:
+                            return MoodleCourseGradesResult(
+                                course_id=matched.id,
+                                course_title=matched.display_name or matched.fullname,
+                                source=matched.source,
+                                needs_async_fetch=True,
+                            )
             except Exception:
-                logger.debug("CourseCacheStore grade lookup failed", exc_info=True)
+                logger.debug("CourseCacheStore RAM grade peek failed", exc_info=True)
 
-        legacy_res = self._lookup_legacy_monitor_grades(portal_course)
-        if legacy_res.grades:
-            return legacy_res
+        if not ram_cold:
+            legacy_res = self._lookup_legacy_monitor_grades(portal_course, ram_only=True)
+            if legacy_res.grades:
+                return legacy_res
 
         can_fetch = catalog_service is not None and (
-            matched is not None or not catalog_courses
+            ram_cold or matched is not None or not catalog_courses
         )
         return MoodleCourseGradesResult(
             course_id=matched.id if matched is not None else None,
@@ -5922,7 +6098,22 @@ class AppController:
         *,
         now: datetime | None = None,
     ) -> int:
-        """Warm card detail cache near-to-far with a single low-impact worker."""
+        """Warm card detail cache near-to-far with a single low-impact worker (WS mode only)."""
+        orch = getattr(self, "orchestrator", None)
+        client = getattr(orch, "client", None)
+        if client is not None and not is_demo_account(settings.UTH_USERNAME):
+            if not settings.MOODLE_WS_TOKEN:
+                return 0
+            origin = getattr(client, "moodle_site_origin", "")
+            gate = getattr(client, "ws_gate", None) or getattr(orch, "_ws_gate", None)
+            if (
+                isinstance(origin, str)
+                and origin
+                and gate is not None
+                and callable(getattr(gate, "is_ws_available", None))
+                and not bool(gate.is_ws_available(origin))
+            ):
+                return 0
         candidates = card_detail_prefetch_candidates(activities, now=now)
         if not candidates or cancel_event.is_set():
             return 0
@@ -5934,17 +6125,50 @@ class AppController:
             False,
         )
 
-    def _has_detail_prefetch_credentials(self) -> bool:
+    def can_fetch_activity_detail(self) -> bool:
+        """Whether on-demand activity detail view can authenticate (WS or Web/AJAX session)."""
+        orch = getattr(self, "orchestrator", None)
+        for attr in ("client", "thnn_client"):
+            cli = getattr(orch, attr, None)
+            if cli is None:
+                continue
+            can_web = getattr(cli, "can_access_web_session", None)
+            if callable(can_web) and bool(can_web()):
+                return True
         if settings.MOODLE_WS_TOKEN:
             return True
-        if not is_demo_account(settings.UTH_USERNAME):
+        if is_demo_account(settings.UTH_USERNAME):
+            client = getattr(orch, "client", None)
+            return bool(getattr(client, "has_site_credentials", False))
+        return False
+
+    def should_background_prefetch_details(self) -> bool:
+        """Whether background full-detail prefetch is allowed (STRICTLY False when Non-WS)."""
+        orch = getattr(self, "orchestrator", None)
+        client = getattr(orch, "client", None)
+        if is_demo_account(settings.UTH_USERNAME):
+            return bool(getattr(client, "has_site_credentials", False))
+        if not settings.MOODLE_WS_TOKEN:
             return False
-        client = getattr(getattr(self, "orchestrator", None), "client", None)
-        return bool(getattr(client, "has_site_credentials", False))
+        if client is not None:
+            origin = getattr(client, "moodle_site_origin", "")
+            gate = getattr(client, "ws_gate", None) or getattr(orch, "_ws_gate", None)
+            if (
+                isinstance(origin, str)
+                and origin
+                and gate is not None
+                and callable(getattr(gate, "is_ws_available", None))
+                and not bool(gate.is_ws_available(origin))
+            ):
+                return False
+        return True
+
+    def _has_detail_prefetch_credentials(self) -> bool:
+        return self.should_background_prefetch_details()
 
     def _schedule_card_detail_warmup(self) -> bool:
-        """Schedule one ordered card-cache pass without affecting sync UI."""
-        if not self._has_detail_prefetch_credentials():
+        """Schedule one ordered card-cache pass without affecting sync UI (WS mode only)."""
+        if not self.should_background_prefetch_details():
             return False
         with self._data_lock:
             activities = list(self.all_data)
@@ -5963,8 +6187,8 @@ class AppController:
         ) is not None
 
     def _schedule_cached_detail_hydration(self, has_cached_snapshot: bool) -> bool:
-        """Hydrate incomplete cached cards immediately without blocking startup."""
-        if not has_cached_snapshot or not self._has_detail_prefetch_credentials():
+        """Hydrate incomplete cached cards immediately without blocking startup (WS mode only)."""
+        if not has_cached_snapshot or not self.should_background_prefetch_details():
             return False
         with self._data_lock:
             cached_items = list(self.all_data)
@@ -6193,6 +6417,22 @@ class AppController:
             return False
         return True
 
+    def _has_active_quiz_session_lease(self) -> bool:
+        orch = getattr(self, "orchestrator", None)
+        for attr in ("client", "thnn_client"):
+            cli = getattr(orch, attr, None)
+            lease_fn = getattr(cli, "_is_active_quiz_session_leased", None)
+            if callable(lease_fn):
+                try:
+                    if lease_fn():
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def _can_background_sync(self) -> bool:
+        return self._has_sync_credentials() and not self._has_active_quiz_session_lease()
+
     async def _perform_data_sync(self, trigger: str = "timer"):
         if self._is_loading:
             return
@@ -6276,7 +6516,12 @@ class AppController:
 
             # A failed or partial result must never replace the last good cache.
             if hasattr(self.orchestrator, "fetch_activity_outcome_async"):
-                outcome = await self.orchestrator.fetch_activity_outcome_async()
+                try:
+                    outcome = await self.orchestrator.fetch_activity_outcome_async(
+                        force_full_tier2=(trigger == "manual")
+                    )
+                except TypeError:
+                    outcome = await self.orchestrator.fetch_activity_outcome_async()
             elif hasattr(self.orchestrator, "get_latest_activities_async"):
                 result = await self.orchestrator.get_latest_activities_async()
                 outcome = FetchOutcome.complete(result or [])
@@ -6298,21 +6543,59 @@ class AppController:
             self._clear_uth_maintenance_banner(update_page=False)
             result = list(outcome.activities or [])
 
+            # Cross-warm Dashboard -> Courses catalog when Tier-1 sync returned enrolled summaries.
+            catalog_svc = getattr(self, "_course_catalog_service", None)
+            ingest_fn = getattr(catalog_svc, "ingest_catalog_from_sync", None)
+            enrolled_by_source = (
+                getattr(outcome, "enrolled_courses_by_source", None)
+                or getattr(self.orchestrator, "last_enrolled_courses_by_source", None)
+            )
+            if callable(ingest_fn) and isinstance(enrolled_by_source, dict):
+                try:
+                    cache_gen = int(getattr(catalog_svc, "cache_generation", 0) or 0)
+                    now_ts = time.time()
+
+                    def _cross_warm_catalog() -> None:
+                        for src_key in ("courses", "thnn"):
+                            summaries = enrolled_by_source.get(src_key)
+                            if summaries:
+                                ingest_fn(
+                                    src_key,
+                                    summaries,
+                                    now_ts,
+                                    generation=cache_gen,
+                                )
+
+                    await asyncio.to_thread(_cross_warm_catalog)
+                    if not _epoch_is_current():
+                        return
+                except Exception:
+                    logger.debug(
+                        "Non-critical Dashboard->Courses catalog cross-warm skipped",
+                        exc_info=True,
+                    )
+
             course_store = getattr(self, "_course_cache_store", None)
             if course_store is not None and callable(
                 getattr(course_store, "completed_module_cmids", None)
             ):
                 try:
-                    thnn_done_cmids = await asyncio.to_thread(
-                        course_store.completed_module_cmids, "thnn"
+                    def _load_completed_by_source() -> dict[str, set[int]]:
+                        return {
+                            "courses": course_store.completed_module_cmids("courses"),
+                            "thnn": course_store.completed_module_cmids("thnn"),
+                        }
+
+                    completed_by_source = await asyncio.to_thread(
+                        _load_completed_by_source
                     )
                     if not _epoch_is_current():
                         return
-                    if thnn_done_cmids:
-                        apply_cached_thnn_completions(result, thnn_done_cmids)
+                    if completed_by_source.get("courses") or completed_by_source.get("thnn"):
+                        apply_cached_course_completions(result, completed_by_source)
                 except Exception:
                     logger.debug(
-                        "Non-critical THNN cached completion lookup skipped",
+                        "Non-critical cached completion lookup skipped",
                         exc_info=True,
                     )
 
@@ -6320,8 +6603,25 @@ class AppController:
             prefetch_statuses_fn = getattr(
                 self.orchestrator, "prefetch_activity_statuses", None
             )
-            if not is_demo_account(settings.UTH_USERNAME) and callable(
-                prefetch_statuses_fn
+            ws_available_for_prefetch = True
+            orch_client = getattr(getattr(self, "orchestrator", None), "client", None)
+            if orch_client is not None:
+                orch_origin = getattr(orch_client, "moodle_site_origin", "")
+                orch_gate = getattr(orch_client, "ws_gate", None) or getattr(
+                    getattr(self, "orchestrator", None), "_ws_gate", None
+                )
+                if (
+                    isinstance(orch_origin, str)
+                    and orch_origin
+                    and orch_gate is not None
+                    and callable(getattr(orch_gate, "is_ws_available", None))
+                    and not bool(orch_gate.is_ws_available(orch_origin))
+                ):
+                    ws_available_for_prefetch = False
+            if (
+                not is_demo_account(settings.UTH_USERNAME)
+                and ws_available_for_prefetch
+                and callable(prefetch_statuses_fn)
             ):
                 with self._data_lock:
                     pending_snap = dict(self._pending_updates)
@@ -6388,19 +6688,31 @@ class AppController:
             # the Flet event loop.
             if not _epoch_is_current():
                 return
-            snapshot_persisted = await asyncio.to_thread(
-                data_cache.save_server_snapshot, data_copy
-            )
+            save_fn = data_cache.save_server_snapshot
+            if _supports_kwarg(save_fn, "return_saved_at"):
+                saved_at_iso = await asyncio.to_thread(
+                    save_fn, data_copy, return_saved_at=True
+                )
+                snapshot_persisted = bool(saved_at_iso)
+            else:
+                raw_save = await asyncio.to_thread(save_fn, data_copy)
+                saved_at_iso = raw_save if isinstance(raw_save, str) else None
+                snapshot_persisted = bool(raw_save)
             if not _epoch_is_current():
                 return
             if snapshot_persisted:
-                saved_snapshot = await asyncio.to_thread(data_cache.load_snapshot)
-                if not _epoch_is_current():
-                    return
-                self._last_successful_sync_at = (
-                    parse_timestamp(saved_snapshot.last_successful_sync_at)
-                    or time.time()
-                )
+                if saved_at_iso:
+                    self._last_successful_sync_at = (
+                        parse_timestamp(saved_at_iso) or time.time()
+                    )
+                else:
+                    saved_snapshot = await asyncio.to_thread(data_cache.load_snapshot)
+                    if not _epoch_is_current():
+                        return
+                    self._last_successful_sync_at = (
+                        parse_timestamp(saved_snapshot.last_successful_sync_at)
+                        or time.time()
+                    )
                 self._set_sync_status("success", success_message)
                 if should_show_snackbar:
                     self._show_snackbar(
@@ -6515,17 +6827,18 @@ class AppController:
 
             if not _epoch_is_current():
                 return
-            self._prefetch_cancel_event.clear()
-            with self._data_lock:
-                prefetch_copy = status_hydration_candidates(list(self.all_data))
-            if prefetch_copy:
-                self._safe_run_task(
-                    self._prefetch_details_async,
-                    prefetch_copy,
-                    self._prefetch_epoch,
-                )
-            else:
-                self._schedule_card_detail_warmup()
+            if self.should_background_prefetch_details():
+                self._prefetch_cancel_event.clear()
+                with self._data_lock:
+                    prefetch_copy = status_hydration_candidates(list(self.all_data))
+                if prefetch_copy:
+                    self._safe_run_task(
+                        self._prefetch_details_async,
+                        prefetch_copy,
+                        self._prefetch_epoch,
+                    )
+                else:
+                    self._schedule_card_detail_warmup()
             elapsed = time.time() - fetch_start_time
             duration = (
                 "lt_250ms" if elapsed < 0.25
@@ -6618,8 +6931,16 @@ class AppController:
                 return
             self._manual_sync_requested = False
             orch_ref = getattr(self, "orchestrator", None)
+            client_ref = getattr(orch_ref, "client", None) if orch_ref is not None else None
+            has_session_auth = bool(
+                client_ref.can_access_web_session()
+                if client_ref is not None
+                and callable(getattr(client_ref, "can_access_web_session", None))
+                else self._has_sync_credentials()
+            )
             if (
                 not is_demo_account(settings.UTH_USERNAME)
+                and not has_session_auth
                 and not str(getattr(settings, "MOODLE_WS_TOKEN", "") or "").strip()
                 and orch_ref is not None
                 and hasattr(orch_ref, "is_logged_in")
@@ -6877,6 +7198,7 @@ class AppController:
             "quiz_closed": "Bài kiểm tra hiện đã đóng.",
             "quiz_unavailable": "Bài kiểm tra hiện không thể mở.",
             "unsupported_action": "Bài kiểm tra hiện không thể mở trong ứng dụng.",
+            "preflight_validation_failed": "Không thể xác nhận điều kiện trước khi làm bài. Hãy mở trang web để kiểm tra.",
             "requires_safe_exam_browser": "Bài kiểm tra yêu cầu Safe Exam Browser. Hãy mở bằng trình duyệt.",
             "entry_in_progress": "Bài kiểm tra đang được thực hiện.",
             "entry_not_opened": "Không thể mở lượt làm bài.",
@@ -6891,8 +7213,140 @@ class AppController:
                 overlay.reload()
             overlay.set_runtime_notice(msg)
 
+    def _wrap_guarded_open_quiz_activity(self, orig_open_quiz_activity):
+        """Route maintenance checks using QuizLaunchTarget (arg0) or activity dict (q_args[0])."""
+        from collections.abc import Mapping as _Mapping
+
+        def _guarded_open_quiz_activity(target_or_activity, *q_args, **q_kwargs):
+            quiz_url = ""
+            site_kind = ""
+            if isinstance(target_or_activity, _Mapping):
+                quiz_url = str(target_or_activity.get("url") or "")
+                site_kind = (
+                    str(target_or_activity.get("site_identity") or "")
+                    .strip()
+                    .casefold()
+                )
+            else:
+                quiz_url = str(getattr(target_or_activity, "url", "") or "")
+                site_kind = (
+                    str(getattr(target_or_activity, "site_identity", "") or "")
+                    .strip()
+                    .casefold()
+                )
+            if q_args and isinstance(q_args[0], _Mapping):
+                if not quiz_url:
+                    quiz_url = str(q_args[0].get("url") or "")
+                if site_kind not in {"courses", "thnn"}:
+                    site_kind = (
+                        str(q_args[0].get("site_identity") or "")
+                        .strip()
+                        .casefold()
+                    )
+            if site_kind not in {"courses", "thnn"}:
+                site_kind = _classify_uth_url(quiz_url) if quiz_url else "courses"
+            if site_kind not in {"courses", "thnn"}:
+                site_kind = "courses"
+            active_maint = self._resolve_active_maintenance_notice(site_kind)
+            if active_maint is not None:
+                self._handle_uth_maintenance(active_maint, user_initiated=True)
+                return None
+            return orig_open_quiz_activity(target_or_activity, *q_args, **q_kwargs)
+
+        return _guarded_open_quiz_activity
+
+    async def _open_dashboard_quiz_review(
+        self, activity: dict, attempt_meta: dict
+    ) -> None:
+        """Open native quiz review from Dashboard DetailView for both Courses and THNN."""
+        from urllib.parse import urlsplit as _urlsplit
+
+        review_url = str(attempt_meta.get("review_url") or "").strip()
+        if not review_url:
+            return
+        title = str(activity.get("title") or "Xem lại bài làm")
+        source_site = str(attempt_meta.get("source_site") or "").strip().casefold()
+        if source_site not in {"courses", "thnn"}:
+            host = (_urlsplit(review_url).hostname or "").casefold()
+            source_site = "thnn" if host == "thnn.ut.edu.vn" else "courses"
+
+        detail_view = getattr(self, "detail_view", None)
+        start_account_epoch = getattr(self, "_account_epoch", 0)
+        expected_url = str(activity.get("url") or "")
+        start_view_gen = (
+            getattr(detail_view, "_view_generation", None)
+            if detail_view is not None
+            else None
+        )
+
+        def _is_still_current() -> bool:
+            if getattr(self, "_account_epoch", 0) != start_account_epoch:
+                return False
+            if detail_view is not None:
+                if not getattr(detail_view, "visible", True):
+                    return False
+                if expected_url and getattr(detail_view, "_current_url", "") != expected_url:
+                    return False
+                if (
+                    start_view_gen is not None
+                    and getattr(detail_view, "_view_generation", None) != start_view_gen
+                ):
+                    return False
+            return True
+
+        act_svc = getattr(self, "_course_activity_service", None)
+        fetch_review_fn = getattr(act_svc, "fetch_quiz_review_report", None)
+        if callable(fetch_review_fn):
+            try:
+                report = await asyncio.to_thread(
+                    fetch_review_fn,
+                    int(attempt_meta.get("attempt_id") or 0),
+                    source=source_site,
+                    review_url=review_url,
+                    attempt_number=int(attempt_meta.get("attempt_number") or 1),
+                    state_label=str(attempt_meta.get("state_label") or ""),
+                )
+            except Exception:
+                logger.debug(
+                    "Dashboard native quiz review fetch failed; falling back to WebView",
+                    exc_info=True,
+                )
+                report = None
+
+            if not _is_still_current():
+                return
+
+            if report is not None:
+                if report.questions and detail_view is not None:
+                    show_dlg = getattr(
+                        detail_view, "show_native_quiz_review_dialog", None
+                    ) or getattr(
+                        detail_view, "_show_native_quiz_review_dialog", None
+                    )
+                    if callable(show_dlg):
+                        show_dlg(title, review_url, report)
+                        return
+                if getattr(report, "review_not_permitted", False):
+                    if detail_view is not None:
+                        show_notice = getattr(
+                            detail_view, "show_quiz_runtime_notice", None
+                        )
+                        if callable(show_notice):
+                            show_notice(
+                                getattr(report, "notice", "")
+                                or "Giảng viên chưa cho phép xem lại chi tiết bài làm này."
+                            )
+                    return
+
+        if not _is_still_current():
+            return
+
+        open_in_app = getattr(self, "_open_url_in_app", None)
+        if callable(open_in_app):
+            open_in_app(review_url, f"Xem lại: {title}")
+
     async def _on_quiz_player_closed(self, activity: dict | None) -> None:
-        """Refresh quiz state from Moodle after the native player is released."""
+        """Refresh quiz state from Moodle in a single GET after the native player is released."""
         self._sync_quiz_immersive(False)
         if not isinstance(activity, dict):
             return
@@ -6921,49 +7375,89 @@ class AppController:
                 or (_urlsplit(url).hostname or "").casefold()
                 == "thnn.ut.edu.vn"
             )
-            if is_thnn:
-                act_svc = getattr(self, "_course_activity_service", None)
-                fetch_quiz_fn = getattr(act_svc, "fetch_quiz_activity", None)
-                if callable(fetch_quiz_fn):
-                    from core.courses.models import CourseModuleItem
+            source_site = "thnn" if is_thnn else "courses"
+            courses_visible = bool(
+                getattr(getattr(self, "courses_view", None), "visible", False)
+            )
+            overlay = (
+                self._active_course_quiz_overlay(activity) if courses_visible else None
+            )
 
-                    raw_cmid = activity.get("cmid")
-                    cmid_val = 0
-                    if raw_cmid is not None and not isinstance(raw_cmid, bool):
-                        try:
-                            cmid_val = int(raw_cmid)
-                        except (TypeError, ValueError):
-                            cmid_val = 0
-                    if cmid_val <= 0 and "id=" in url:
-                        try:
-                            cmid_val = int(url.split("id=")[-1].split("&")[0])
-                        except (ValueError, IndexError):
-                            cmid_val = 0
-                    mod_stub = CourseModuleItem(
-                        cmid=max(0, cmid_val),
-                        instance_id=int(activity.get("quiz_id") or 0),
-                        modname="quiz",
-                        name=str(activity.get("title") or "Bài kiểm tra"),
-                        section_id=0,
-                        url=url,
-                        web_url=url,
+            courses_cli = getattr(self.orchestrator, "client", None)
+            ws_gate = (
+                getattr(courses_cli, "ws_gate", None)
+                if courses_cli is not None
+                else None
+            )
+            ws_origin = (
+                str(getattr(courses_cli, "moodle_site_origin", "") or "")
+                if courses_cli is not None
+                else ""
+            )
+            courses_ws_enabled = (
+                bool(ws_gate.is_ws_available(ws_origin))
+                if (ws_gate is not None and ws_origin)
+                else True
+            )
+
+            act_svc = getattr(self, "_course_activity_service", None)
+            fetch_quiz_fn = getattr(act_svc, "fetch_quiz_activity", None)
+            summary_applied = False
+
+            if not detail_refreshed and callable(fetch_quiz_fn) and (
+                is_thnn or overlay is not None or not courses_ws_enabled
+            ):
+                from core.courses.models import CourseModuleItem
+
+                raw_cmid = activity.get("cmid")
+                cmid_val = 0
+                if raw_cmid is not None and not isinstance(raw_cmid, bool):
+                    try:
+                        cmid_val = int(raw_cmid)
+                    except (TypeError, ValueError):
+                        cmid_val = 0
+                if cmid_val <= 0 and "id=" in url:
+                    try:
+                        cmid_val = int(url.split("id=")[-1].split("&")[0])
+                    except (ValueError, IndexError):
+                        cmid_val = 0
+                course_id_val = int(activity.get("course_id") or 0)
+                mod_stub = CourseModuleItem(
+                    cmid=max(0, cmid_val),
+                    instance_id=int(activity.get("quiz_id") or 0),
+                    modname="quiz",
+                    name=str(activity.get("title") or "Bài kiểm tra"),
+                    section_id=0,
+                    url=url,
+                    web_url=url,
+                )
+                summary = await asyncio.to_thread(
+                    fetch_quiz_fn,
+                    source_site,
+                    mod_stub,
+                    course_id=course_id_val,
+                )
+                from core.courses.activity_service import (
+                    resolve_quiz_summary_submission_status,
+                )
+
+                resolved_status = resolve_quiz_summary_submission_status(summary)
+                if resolved_status in COMPLETED_SUBMISSION_STATUSES:
+                    await self._sync_resolved_activity_status_async(
+                        url,
+                        resolved_status,
+                        expected_epoch=start_account_epoch,
+                        site_identity=source_site,
+                        cmid=cmid_val,
+                        course_id=course_id_val or None,
+                        invalidate_detail=False,
+                        record_pending=True,
                     )
-                    summary = await asyncio.to_thread(
-                        fetch_quiz_fn,
-                        "thnn",
-                        mod_stub,
-                        course_id=int(activity.get("course_id") or 0),
-                    )
-                    if any(
-                        normalize_submission_status(att.state)
-                        in COMPLETED_SUBMISSION_STATUSES
-                        for att in (getattr(summary, "attempts", None) or ())
-                    ):
-                        await self._sync_resolved_activity_status_async(
-                            url,
-                            "submitted",
-                            expected_epoch=start_account_epoch,
-                        )
+                if overlay is not None:
+                    apply_fn = getattr(overlay, "apply_summary", None)
+                    if callable(apply_fn):
+                        apply_fn(summary)
+                        summary_applied = True
             elif not detail_refreshed and callable(
                 getattr(self.orchestrator, "fetch_full_details", None)
             ):
@@ -6983,12 +7477,15 @@ class AppController:
                             else None
                         ),
                         expected_epoch=start_account_epoch,
+                        site_identity=str(activity.get("site_identity") or ""),
+                        cmid=int(activity.get("cmid") or 0),
+                        course_id=activity.get("course_id"),
+                        invalidate_detail=False,
+                        record_pending=True,
                     )
 
-            if getattr(getattr(self, "courses_view", None), "visible", False):
-                overlay = self._active_course_quiz_overlay(activity)
-                if overlay is not None:
-                    overlay.reload()
+            if overlay is not None and not summary_applied and not detail_refreshed:
+                overlay.reload()
         except Exception:
             logger.exception("Quiz detail refresh failed after player close")
         finally:
@@ -7087,6 +7584,7 @@ class AppController:
         self._diag_breadcrumb("navigation", "succeeded", "user", screen="calendar")
         with self._data_lock:
             data_snapshot = list(self.all_data)
+        self._calendar_dirty = False
         self.view_manager.show_calendar(data_snapshot)
         self._sync_rail_active()
 
@@ -8396,88 +8894,96 @@ class AppController:
                 self._reconcile_class_schedule_notifications, schedule_snapshot
             )
         self._show_snackbar("Đã lưu cài đặt", ft.Icons.SAVE_ROUNDED, C.SAFE)
+    def _get_activity_state_bus(self) -> ActivityStateBus:
+        """Return (lazily creating) the unified ActivityStateBus bound to this controller."""
+        bus = getattr(self, "_activity_state_bus", None)
+        if isinstance(bus, ActivityStateBus):
+            return bus
+
+        def _get_all_data() -> list[dict]:
+            items = getattr(self, "all_data", None)
+            return items if isinstance(items, list) else []
+
+        def _set_all_data(items: list[dict]) -> None:
+            self.all_data = items
+
+        def _invalidate_detail(url: str) -> None:
+            orch = getattr(self, "orchestrator", None)
+            inv = getattr(orch, "invalidate_detail_cache", None)
+            if callable(inv):
+                inv(url)
+
+        def _persist_local(payload: list[dict]) -> None:
+            data_cache = getattr(self, "_data_cache", None)
+            save_local = getattr(data_cache, "save_local_activities", None)
+            if callable(save_local):
+                save_local(payload)
+
+        def _on_dashboard_updated(payload: list[dict], changed_ids: list[str]) -> None:
+            update_footer = getattr(self, "_update_footer", None)
+            if callable(update_footer):
+                update_footer()
+            self._reconcile_activity_schedules_for_snapshot(
+                payload, changed_activity_ids=changed_ids
+            )
+
+        def _mark_calendar_dirty() -> None:
+            self._calendar_dirty = True
+
+        def _on_grades_invalidated(source: str, course_id: int) -> None:
+            cv = getattr(self, "courses_view", None)
+            refresh_fn = getattr(cv, "refresh_active_course_grades_if_open", None)
+            if callable(refresh_fn):
+                refresh_fn(source, course_id)
+
+        bus = ActivityStateBus(
+            get_account_epoch=lambda: int(getattr(self, "_account_epoch", 0)),
+            get_all_data=_get_all_data,
+            set_all_data=_set_all_data,
+            data_lock=getattr(self, "_data_lock", None),
+            get_pending_updates=lambda: getattr(self, "_pending_updates", None),
+            invalidate_detail_cache=_invalidate_detail,
+            persist_local_activities=_persist_local,
+            on_dashboard_updated=_on_dashboard_updated,
+            get_calendar_view=lambda: getattr(self, "calendar_view", None),
+            on_calendar_dirty=_mark_calendar_dirty,
+            get_course_catalog_service=lambda: getattr(
+                self, "_course_catalog_service", None
+            ),
+            get_courses_view=lambda: getattr(self, "courses_view", None),
+            on_grades_invalidated=_on_grades_invalidated,
+            schedule_async=getattr(self, "_safe_run_task", None),
+        )
+        self._activity_state_bus = bus
+        return bus
+
     def _on_activity_status_changed(
         self,
         url: str,
         new_status: str,
         expected_account_epoch: int | None = None,
+        *,
+        site_identity: str = "",
+        cmid: int = 0,
+        course_id: int | None = None,
+        details_patch: dict | None = None,
     ):
-        """Callback từ DetailView khi trạng thái nộp bài được cập nhật hoặc thay đổi."""
-        current_epoch = getattr(self, "_account_epoch", 0)
-        if (
-            expected_account_epoch is not None
-            and expected_account_epoch != current_epoch
-        ):
-            logger.info(
-                "Discarding stale activity status update for %s (epoch %s != %s)",
-                url,
-                expected_account_epoch,
-                current_epoch,
-            )
-            return
-        new_status = normalize_submission_status(new_status)
-        updated = False
-        changed_ids: list[str] = []
-        import time
-        with self._data_lock:
-            # Ghi nhận thay đổi thủ công của người dùng kèm timestamp
-            self._pending_updates[url] = (time.time(), new_status)
-            
-            new_data = []
-            for item in self.all_data:
-                if item.get("url") == url:
-                    if item.get("submission_status") != new_status:
-                        new_item = dict(item)
-                        new_item["submission_status"] = new_status
-                        
-                        details = dict(new_item.get("details", {}))
-                        status_data = dict(details.get("status_data", {}))
-                        status_data["Trạng thái nộp bài"] = new_status
-                        details["status_data"] = status_data
-                        new_item["details"] = details
-                        
-                        new_data.append(new_item)
-                        if item.get("id"):
-                            changed_ids.append(str(item["id"]))
-                        updated = True
-                    else:
-                        new_data.append(item)
-                else:
-                    new_data.append(item)
-            
-            if updated:
-                self.all_data = new_data
-            data_copy = list(self.all_data)
-
-        if updated:
-            # 1. Invalidate cache chi tiết trong orchestrator để bắt buộc tải lại đầy đủ khi mở lại
-            try:
-                self.orchestrator.invalidate_detail_cache(url)
-            except Exception:
-                import logging as _fb_log
-                _fb_log.getLogger(__name__).debug("Ignored exception", exc_info=True)
-            
-            # 2. Lưu cache đĩa để không bị mất khi restart app (offload khỏi event loop)
-            data_cache = self._data_cache
-            if data_cache is not None:
-                async def _persist_local(cache=data_cache, payload=data_copy):
-                    try:
-                        await asyncio.to_thread(cache.save_local_activities, payload)
-                    except Exception:
-                        logger.debug("Ignored async local activity persist error", exc_info=True)
-
-                if self._safe_run_task(_persist_local) is None:
-                    try:
-                        data_cache.save_local_activities(data_copy)
-                    except Exception:
-                        logger.debug("Ignored sync local activity persist error", exc_info=True)
-            self._update_footer()
-
-            # A successful/manual submission must cancel every remaining local
-            # deadline reminder immediately instead of waiting for the next sync.
-            self._reconcile_activity_schedules_for_snapshot(
-                data_copy, changed_activity_ids=changed_ids
-            )
+        """Callback từ DetailView / PaneAssignmentView khi trạng thái nộp bài thay đổi."""
+        current_epoch = int(getattr(self, "_account_epoch", 0))
+        effective_epoch = (
+            current_epoch
+            if expected_account_epoch is None
+            else int(expected_account_epoch)
+        )
+        self._get_activity_state_bus().publish_activity_changed(
+            site_identity=site_identity,
+            cmid=cmid,
+            course_id=course_id,
+            url=url,
+            status=new_status,
+            details_patch=details_patch,
+            account_epoch=effective_epoch,
+        )
 
     def _reconcile_activity_schedules_for_snapshot(
         self,
@@ -8543,97 +9049,39 @@ class AppController:
         *,
         details_patch: dict | None = None,
         expected_epoch: int | None = None,
+        site_identity: str = "",
+        cmid: int = 0,
+        course_id: int | None = None,
+        invalidate_detail: bool = False,
+        record_pending: bool = False,
     ) -> bool:
-        """Apply freshly discovered completed status to all_data, DataCache, and schedules."""
+        """Apply freshly discovered canonical status across Dashboard, Calendar, Courses, and alarms."""
         canonical = normalize_submission_status(new_status)
-        if canonical not in COMPLETED_SUBMISSION_STATUSES:
+        if canonical == "unknown":
             return False
-        if (
-            expected_epoch is not None
-            and expected_epoch != getattr(self, "_account_epoch", 0)
-        ):
+        current_epoch = int(getattr(self, "_account_epoch", 0))
+        effective_epoch = (
+            current_epoch if expected_epoch is None else int(expected_epoch)
+        )
+        if effective_epoch != current_epoch:
             return False
         data_lock = getattr(self, "_data_lock", None)
         current_items = getattr(self, "all_data", None)
         if data_lock is None or not isinstance(current_items, list):
             return False
 
-        import time as _time
-
-        updated = False
-        changed_ids: list[str] = []
-        with data_lock:
-            if (
-                expected_epoch is not None
-                and expected_epoch != getattr(self, "_account_epoch", 0)
-            ):
-                return False
-            pending = getattr(self, "_pending_updates", None)
-            if isinstance(pending, dict):
-                pending[url] = (_time.time(), canonical)
-
-            new_data = []
-            for item in self.all_data:
-                if item.get("url") == url:
-                    cur_norm = normalize_submission_status(
-                        item.get("submission_status")
-                    )
-                    if cur_norm != canonical:
-                        new_item = dict(item)
-                        new_item["submission_status"] = canonical
-                        merged_details = dict(new_item.get("details") or {})
-                        if isinstance(details_patch, dict):
-                            for k, v in details_patch.items():
-                                if k != "description_html":
-                                    merged_details[k] = v
-                        status_data = dict(merged_details.get("status_data") or {})
-                        status_data["Trạng thái nộp bài"] = canonical
-                        merged_details["status_data"] = status_data
-                        if new_item.get("type") == "quiz":
-                            merged_details["quiz_attempt_status"] = canonical
-                        new_item["details"] = merged_details
-                        new_data.append(new_item)
-                        if item.get("id"):
-                            changed_ids.append(str(item["id"]))
-                        updated = True
-                    else:
-                        new_data.append(item)
-                else:
-                    new_data.append(item)
-            if updated:
-                self.all_data = new_data
-            data_copy = list(self.all_data)
-
-        if not updated:
-            return False
-
-        update_footer = getattr(self, "_update_footer", None)
-        if callable(update_footer):
-            update_footer()
-
-        data_cache = getattr(self, "_data_cache", None)
-        if data_cache is not None and (
-            expected_epoch is None
-            or expected_epoch == getattr(self, "_account_epoch", 0)
-        ):
-            try:
-                await asyncio.to_thread(
-                    data_cache.save_local_activities, data_copy
-                )
-            except Exception:
-                logger.debug(
-                    "Ignored local activity persist error after status sync",
-                    exc_info=True,
-                )
-
-        if (
-            expected_epoch is None
-            or expected_epoch == getattr(self, "_account_epoch", 0)
-        ):
-            self._reconcile_activity_schedules_for_snapshot(
-                data_copy, changed_activity_ids=changed_ids
-            )
-        return True
+        bus = self._get_activity_state_bus()
+        return bus.publish_activity_changed(
+            site_identity=site_identity,
+            cmid=cmid,
+            course_id=course_id,
+            url=url,
+            status=canonical,
+            details_patch=details_patch,
+            account_epoch=effective_epoch,
+            invalidate_detail=invalidate_detail,
+            record_pending=record_pending,
+        )
 
     def _show_detail(self, data: dict):
         self._dismiss_desktop_filter_menu()
@@ -8661,22 +9109,74 @@ class AppController:
             if isinstance(full_data, dict):
                 resolved_status = extract_canonical_submission_status(full_data)
                 resolved_url = str(full_data.get("url") or data.get("url") or "")
-                if resolved_url and resolved_status in COMPLETED_SUBMISSION_STATUSES:
-                    await self._sync_resolved_activity_status_async(
-                        resolved_url,
-                        resolved_status,
-                        details_patch=full_data.get("details"),
-                        expected_epoch=start_account_epoch,
-                    )
+                if resolved_url and resolved_status != "unknown":
+                    current_known_status = None
+                    data_lock = getattr(self, "_data_lock", None)
+                    all_items = getattr(self, "all_data", None)
+                    if isinstance(all_items, list):
+                        if data_lock is not None:
+                            with data_lock:
+                                snapshot_items = list(all_items)
+                        else:
+                            snapshot_items = list(all_items)
+                        for item in snapshot_items:
+                            if str(item.get("url") or "").strip() == resolved_url.strip():
+                                current_known_status = normalize_submission_status(
+                                    item.get("submission_status")
+                                )
+                                break
+                    if (
+                        current_known_status is not None
+                        and resolved_status != current_known_status
+                    ):
+                        await self._sync_resolved_activity_status_async(
+                            resolved_url,
+                            resolved_status,
+                            details_patch=full_data.get("details"),
+                            expected_epoch=start_account_epoch,
+                            site_identity=str(
+                                full_data.get("site_identity")
+                                or data.get("site_identity")
+                                or ""
+                            ),
+                            cmid=int(full_data.get("cmid") or data.get("cmid") or 0),
+                            course_id=full_data.get("course_id") or data.get("course_id"),
+                            invalidate_detail=False,
+                            record_pending=False,
+                        )
             if not request_is_current():
                 return
             details_map = full_data.get("details") if isinstance(full_data, dict) else None
             if isinstance(details_map, dict):
                 desc_html = details_map.get("description_html", "")
                 if desc_html:
-                    from gui.core.utils import pre_cache_description_images
-                    cached_html = await asyncio.to_thread(
+                    from gui.core.utils import (
+                        html_to_markdown,
                         pre_cache_description_images,
+                    )
+
+                    image_clients: dict = {}
+                    orch_ref = getattr(self, "orchestrator", None)
+                    for attr in ("client", "thnn_client"):
+                        cli = getattr(orch_ref, attr, None)
+                        cli_origin = str(getattr(cli, "moodle_site_origin", "") or "")
+                        if cli is not None and cli_origin:
+                            image_clients[cli_origin] = cli
+
+                    def _prepare_detail_desc(raw_html: str) -> tuple[str, str]:
+                        if image_clients:
+                            try:
+                                cached = pre_cache_description_images(
+                                    raw_html, clients_by_origin=image_clients
+                                )
+                            except TypeError:
+                                cached = pre_cache_description_images(raw_html)
+                        else:
+                            cached = pre_cache_description_images(raw_html)
+                        return cached, html_to_markdown(cached)
+
+                    cached_html, desc_md = await asyncio.to_thread(
+                        _prepare_detail_desc,
                         desc_html,
                     )
                     if not request_is_current():
@@ -8686,6 +9186,7 @@ class AppController:
                     full_data = dict(full_data)
                     full_data["details"] = dict(details_map)
                     full_data["details"]["description_html"] = cached_html
+                    full_data["details"]["description_markdown"] = desc_md
             if not request_is_current():
                 return
             self.view_manager.show_detail_data(full_data)

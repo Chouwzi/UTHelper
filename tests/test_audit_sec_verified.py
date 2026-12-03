@@ -497,10 +497,15 @@ def test_sec08_remove_assignment_submission_respects_quiz_lease_and_isolates_coo
     finally:
         lease.release()
 
-    # 2. When no quiz lease is active, remove_assignment_submission succeeds using an isolated
-    #    CookieJar without polluting client._cookie_jar.
+    # 2. When no quiz lease is active, remove_assignment_submission authenticates once on
+    #    the client's shared session and subsequent removals reuse that warm session with
+    #    0 extra /login/index.php calls (never kicking active sessions under limitconcurrentlogins=1).
     assert client.remove_assignment_submission(123, expected_user_id=42) is True
-    assert client.get_session_cookies(ensure_login=False) == []
+    assert len(client.get_session_cookies(ensure_login=False)) == 1
+    login_calls_after_first = sum(1 for u in opened_urls if "/login/index.php" in u)
+    assert client.remove_assignment_submission(123, expected_user_id=42) is True
+    login_calls_after_second = sum(1 for u in opened_urls if "/login/index.php" in u)
+    assert login_calls_after_second == login_calls_after_first
 
 
 def test_sec10a_get_user_id_never_reuses_ownerless_cached_id_for_new_account(

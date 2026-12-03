@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import re
 import threading
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
@@ -64,6 +65,18 @@ class _QuizForm:
     submit_controls: list[tuple[str, str, str]] = field(repr=False)
     labels: list[str]
     text: str = field(repr=False)
+    checkbox_fields: dict[str, str] = field(default_factory=dict, repr=False)
+    checkbox_labels: dict[str, str] = field(default_factory=dict)
+    unsupported_inputs: tuple[str, ...] = ()
+
+    @property
+    def requires_checkboxes(self) -> tuple[str, ...]:
+        return tuple(self.checkbox_fields.keys())
+
+
+_ALLOWED_PREFLIGHT_INPUT_TYPES = frozenset(
+    {"hidden", "password", "checkbox", "submit", "button", "reset", "image"}
+)
 
 
 class _OverviewParser(HTMLParser):
@@ -79,17 +92,22 @@ class _OverviewParser(HTMLParser):
         self._button_text: list[str] = []
         self._button_name = ""
         self._button_value = ""
+        self._label_depth = 0
+        self._label_for = ""
+        self._label_text: list[str] = []
+        self._label_checkbox_name = ""
         self._div_start_button_stack: list[bool] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = {name.casefold(): value or "" for name, value in attrs}
         classes = set(attributes.get("class", "").casefold().split())
+        tag_low = tag.casefold()
         if "quizsecuremoderequired" in classes:
             self.secure_window = True
-        if tag.casefold() == "div":
+        if tag_low == "div":
             self._div_start_button_stack.append("quizstartbuttondiv" in classes)
 
-        if tag.casefold() == "form":
+        if tag_low == "form":
             self._current = {
                 "method": attributes.get("method", "get").casefold(),
                 "action": attributes.get("action", ""),
@@ -97,23 +115,45 @@ class _OverviewParser(HTMLParser):
                 "is_start_button": any(self._div_start_button_stack),
                 "hidden": {},
                 "password": None,
+                "checkboxes": {},
+                "checkbox_labels": {},
+                "input_ids": {},
+                "labels_by_for": {},
+                "unsupported_inputs": [],
                 "submits": [],
                 "labels": [],
                 "text": [],
             }
-        elif tag.casefold() == "input" and self._current is not None:
+        elif tag_low == "label" and self._current is not None:
+            self._label_depth = 1
+            self._label_for = attributes.get("for", "").strip()
+            self._label_text = []
+            self._label_checkbox_name = ""
+        elif tag_low == "input" and self._current is not None:
             name = attributes.get("name", "")
             input_type = attributes.get("type", "text").casefold()
             value = attributes.get("value", "")
+            input_id = attributes.get("id", "").strip()
+            if input_id and name:
+                self._current["input_ids"][input_id] = name
             if name and input_type == "hidden":
                 self._current["hidden"][name] = value
             elif name and input_type == "password":
                 self._current["password"] = name
+            elif name and input_type == "checkbox":
+                self._current["checkboxes"][name] = value or "1"
+                if self._label_depth:
+                    self._label_checkbox_name = name
+            elif input_type not in _ALLOWED_PREFLIGHT_INPUT_TYPES:
+                self._current["unsupported_inputs"].append(name or input_type)
             if input_type in {"submit", "button"} and value.strip():
                 self._current["labels"].append(value.strip())
             if name and input_type in {"submit", "button"}:
                 self._current["submits"].append((name, value, value.strip()))
-        elif tag.casefold() == "button" and self._current is not None:
+        elif tag_low in {"select", "textarea"} and self._current is not None:
+            field_name = attributes.get("name", "") or tag_low
+            self._current["unsupported_inputs"].append(field_name)
+        elif tag_low == "button" and self._current is not None:
             self._button_depth = 1
             self._button_text = []
             self._button_name = attributes.get("name", "")
@@ -124,7 +164,19 @@ class _OverviewParser(HTMLParser):
         self.handle_endtag(tag)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.casefold() == "button" and self._button_depth:
+        tag_low = tag.casefold()
+        if tag_low == "label" and self._label_depth:
+            label_str = " ".join(" ".join(self._label_text).split())
+            if label_str and self._current is not None:
+                if self._label_checkbox_name:
+                    self._current["checkbox_labels"][self._label_checkbox_name] = label_str
+                if self._label_for:
+                    self._current["labels_by_for"][self._label_for] = label_str
+            self._label_depth = 0
+            self._label_for = ""
+            self._label_text = []
+            self._label_checkbox_name = ""
+        if tag_low == "button" and self._button_depth:
             label = " ".join(" ".join(self._button_text).split())
             if label and self._current is not None:
                 self._current["labels"].append(label)
@@ -134,8 +186,13 @@ class _OverviewParser(HTMLParser):
                     )
             self._button_depth = 0
             self._button_text = []
-        if tag.casefold() == "form" and self._current is not None:
+        if tag_low == "form" and self._current is not None:
             current = self._current
+            cb_labels = dict(current["checkbox_labels"])
+            for input_id, label_str in current["labels_by_for"].items():
+                cb_name = current["input_ids"].get(input_id, "")
+                if cb_name and cb_name in current["checkboxes"] and cb_name not in cb_labels:
+                    cb_labels[cb_name] = label_str
             self.forms.append(
                 _QuizForm(
                     method=current["method"],
@@ -147,10 +204,13 @@ class _OverviewParser(HTMLParser):
                     submit_controls=list(current["submits"]),
                     labels=list(current["labels"]),
                     text=" ".join(" ".join(current["text"]).split()),
+                    checkbox_fields=dict(current["checkboxes"]),
+                    checkbox_labels=cb_labels,
+                    unsupported_inputs=tuple(current["unsupported_inputs"]),
                 )
             )
             self._current = None
-        if tag.casefold() == "div" and self._div_start_button_stack:
+        if tag_low == "div" and self._div_start_button_stack:
             self._div_start_button_stack.pop()
 
     def handle_data(self, data: str) -> None:
@@ -161,6 +221,8 @@ class _OverviewParser(HTMLParser):
             self._current["text"].append(data)
         if self._button_depth:
             self._button_text.append(data)
+        if self._label_depth:
+            self._label_text.append(data)
 
 
 def _normalized(value: str) -> str:
@@ -191,6 +253,7 @@ def _label_mode(labels: list[str]) -> str | None:
         "continue your attempt",
         "continue the last attempt",
         "resume attempt",
+        "tiếp tục lần làm bài",
         "tiếp tục",
         "làm tiếp",
     )
@@ -202,6 +265,8 @@ def _label_mode(labels: list[str]) -> str | None:
         "try another attempt",
         "bắt đầu",
         "làm bài",
+        "thực hiện bài trắc nghiệm",
+        "làm lại bài trắc nghiệm",
         "thực hiện bài",
         "thực hiện đề thi",
         "thực hiện lại đề thi",
@@ -226,6 +291,7 @@ def _page_reason(text: str) -> str:
         "no attempts remaining",
         "maximum number of attempts reached",
         "max attempts reached",
+        "không cho phép nhiều lần thử",
         "không còn lần kiểm tra nào",
         "không còn lượt làm bài",
         "đã hết số lần",
@@ -238,6 +304,9 @@ def _page_reason(text: str) -> str:
         "quiz is not currently available",
         "quiz is not open",
         "the quiz is closed",
+        "bài trắc nghiệm kết thúc",
+        "bài trắc nghiệm đã đóng",
+        "bài trắc nghiệm chưa mở",
         "đã đóng",
         "đã kết thúc",
         "chưa mở",
@@ -320,6 +389,17 @@ def _inspect_page(
     payload = _form_payload(selected_form) if selected_form is not None else None
     if (
         selected_form is not None
+        and selected_form.unsupported_inputs
+    ):
+        return (
+            "unavailable",
+            parser.secure_window or target.secure_window,
+            "unsupported_action",
+            None,
+            False,
+        )
+    if (
+        selected_form is not None
         and mode is not None
         and payload is not None
         and payload.get("cmid") == str(target.course_module_id)
@@ -375,6 +455,7 @@ def _wrong_password(text: str) -> bool:
             "password is incorrect",
             "the password entered was incorrect",
             "sai mật khẩu",
+            "mật khẩu chưa đúng",
             "mật khẩu không đúng",
             "mật khẩu không chính xác",
             "mật khẩu không hợp lệ",
@@ -382,6 +463,96 @@ def _wrong_password(text: str) -> bool:
             "mật khẩu đã nhập không chính xác",
         )
     )
+
+
+class _PreflightErrorParser(HTMLParser):
+    """Extract `.invalid-feedback`, `.error`, and `.alert-danger` inside `#mod_quiz_preflight_form`."""
+
+    _ERROR_CLASSES = frozenset(
+        {"invalid-feedback", "error", "form-control-feedback", "alert-danger"}
+    )
+    _VOID_TAGS = frozenset(
+        {
+            "area",
+            "base",
+            "br",
+            "col",
+            "embed",
+            "hr",
+            "img",
+            "input",
+            "link",
+            "meta",
+            "param",
+            "source",
+            "track",
+            "wbr",
+        }
+    )
+
+    def __init__(self, html: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.errors: list[str] = []
+        self._in_preflight = False
+        self._error_depth = 0
+        self._buf: list[str] = []
+        self.feed(html or "")
+        self._flush_error()
+
+    def _flush_error(self) -> None:
+        if self._buf:
+            msg = " ".join(" ".join(self._buf).split())
+            if msg:
+                self.errors.append(msg)
+            self._buf = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_low = tag.casefold()
+        attributes = {name.casefold(): value or "" for name, value in attrs}
+        if tag_low == "form" and attributes.get("id", "") == "mod_quiz_preflight_form":
+            self._in_preflight = True
+            return
+        if not self._in_preflight or tag_low in self._VOID_TAGS:
+            return
+        classes = set(attributes.get("class", "").casefold().split())
+        elem_id = attributes.get("id", "").casefold()
+        if self._error_depth > 0:
+            self._error_depth += 1
+        elif (classes & self._ERROR_CLASSES) or elem_id.startswith("id_error_"):
+            self._error_depth = 1
+            self._buf = []
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # Void/self-closing tags inside the form or error block must never skew depth.
+        tag_low = tag.casefold()
+        if tag_low in self._VOID_TAGS:
+            return
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self._in_preflight:
+            return
+        tag_low = tag.casefold()
+        if tag_low in self._VOID_TAGS:
+            return
+        if tag_low == "form":
+            self._flush_error()
+            self._error_depth = 0
+            self._in_preflight = False
+            return
+        if self._error_depth > 0:
+            self._error_depth -= 1
+            if self._error_depth == 0:
+                self._flush_error()
+
+    def handle_data(self, data: str) -> None:
+        if self._error_depth > 0 and data.strip():
+            self._buf.append(data)
+
+
+def _extract_preflight_errors(html: str) -> list[str]:
+    return _PreflightErrorParser(html).errors
 
 
 @dataclass
@@ -400,6 +571,10 @@ class QuizPreparedEntry:
     _password_field: str | None = field(repr=False)
     _lease: QuizSessionLease = field(repr=False)
     _operation_lease: QuizSessionLease = field(repr=False)
+    requires_checkboxes: tuple[str, ...] = ()
+    checkbox_labels: dict[str, str] = field(default_factory=dict)
+    _checkbox_values: dict[str, str] = field(default_factory=dict, repr=False)
+    last_preflight_error: str = field(default="", init=False)
     _result: QuizEntryResult | None = field(default=None, init=False, repr=False)
     _busy: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _uncertain: bool = field(default=False, init=False, repr=False)
@@ -436,16 +611,23 @@ class QuizPreparedEntry:
             self._form_route = None
             self._form_fields.clear()
             self._password_field = None
+            self.requires_checkboxes = ()
+            self.checkbox_labels.clear()
+            self._checkbox_values.clear()
         else:
             self._form_route = _form_route(self._site, form.action)
             payload = _form_payload(form)
             self._form_fields = payload or {}
             self._password_field = form.password_field
+            self.requires_checkboxes = form.requires_checkboxes
+            self.checkbox_labels = dict(form.checkbox_labels)
+            self._checkbox_values = dict(form.checkbox_fields)
 
     def enter(
         self,
         password: str | None = None,
         confirmed: bool = False,
+        checkboxes: Mapping[str, bool] | Iterable[str] | None = None,
     ) -> QuizEntryResult:
         """Submit the discovered start form once and resolve its attempt URL.
 
@@ -472,33 +654,56 @@ class QuizPreparedEntry:
                 raise QuizEntryError("confirmation_required")
             if self.password_required and (not isinstance(password, str) or not password):
                 raise QuizEntryError("password_required")
+            if self.requires_checkboxes:
+                checked_names: set[str] = set()
+                if isinstance(checkboxes, Mapping):
+                    checked_names = {
+                        str(k) for k, val in checkboxes.items() if bool(val)
+                    }
+                elif checkboxes is not None:
+                    checked_names = {str(k) for k in checkboxes if k}
+                if any(name not in checked_names for name in self.requires_checkboxes):
+                    raise QuizEntryError("checkbox_required")
 
             self._check_session()
             fields = dict(self._form_fields)
             if self.password_required and self._password_field:
                 fields[self._password_field] = password or ""
+            for cb_name in self.requires_checkboxes:
+                fields[cb_name] = self._checkbox_values.get(cb_name, "1")
             try:
                 final_url, html = self._client._open_html(self._form_route, data=fields)
             except Exception:
                 self._uncertain = True
                 raise QuizEntryError("entry_outcome_uncertain") from None
 
+            preflight_errors = _extract_preflight_errors(html)
+            preflight_error_text = " ".join(preflight_errors).strip()
             page_text = " ".join(_OverviewParserText(html).text)
-            if self.password_required and _wrong_password(page_text):
+            if self.password_required and (
+                _wrong_password(preflight_error_text) or _wrong_password(page_text)
+            ):
+                self.last_preflight_error = preflight_error_text
                 raise QuizEntryError("wrong_password")
             if not _attempt_destination(final_url, self._site):
                 # A same-site page can describe SEB enforcement, a closed
-                # quiz, or a concurrently changed attempt state. Do not guess
-                # and do not resubmit until a new overview GET reconciles it.
+                # quiz, preflight validation errors, or a concurrently changed
+                # attempt state. Do not guess and do not resubmit until a new
+                # overview GET reconciles it.
                 self._uncertain = True
+                self.last_preflight_error = preflight_error_text
                 if (
                     "safe exam browser" in page_text.casefold()
                     or "quizaccess_seb" in html.casefold()
                 ):
                     raise QuizEntryError("requires_safe_exam_browser")
-                reason = _page_reason(page_text)
+                reason = _page_reason(preflight_error_text or page_text)
+                if reason == "quiz_unavailable":
+                    reason = _page_reason(page_text)
                 if reason != "quiz_unavailable":
                     raise QuizEntryError(reason)
+                if preflight_errors:
+                    raise QuizEntryError("preflight_validation_failed")
                 raise QuizEntryError("entry_not_opened")
 
             # Moodle has accepted this POST and resolved it to an attempt.
@@ -532,6 +737,7 @@ class QuizPreparedEntry:
             self._form_fields.clear()
             self._form_route = None
             self._password_field = None
+            self._checkbox_values.clear()
             if self._result is not None:
                 self._result.clear()
             client = self._client
@@ -643,6 +849,9 @@ def prepare_quiz_entry(
         form_route = _form_route(site, form.action) if form is not None else None
         form_fields = _form_payload(form) if form is not None else {}
         password_field = form.password_field if form is not None else None
+        requires_checkboxes = form.requires_checkboxes if form is not None else ()
+        checkbox_labels = dict(form.checkbox_labels) if form is not None else {}
+        checkbox_values = dict(form.checkbox_fields) if form is not None else {}
 
         # Fail before any attempt POST if the authenticated session cookie cannot
         # be handed to the WebView after Moodle resolves the entry.
@@ -676,6 +885,9 @@ def prepare_quiz_entry(
             _password_field=password_field,
             _lease=lease,
             _operation_lease=operation_lease,
+            requires_checkboxes=requires_checkboxes,
+            checkbox_labels=checkbox_labels,
+            _checkbox_values=checkbox_values,
         )
     except Exception:
         client._cookie_jar.clear()

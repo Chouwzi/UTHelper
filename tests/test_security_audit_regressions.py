@@ -128,7 +128,7 @@ def test_parse_trusted_moodle_pluginfile_url_rejects_bypass_vectors():
         "https://courses.ut.edu.vn/pluginfile.php/123/mod_assign/intro/fig.png",
         origin,
     ) == (
-        "/webservice/pluginfile.php/123/mod_assign/intro/fig.png",
+        "/pluginfile.php/123/mod_assign/intro/fig.png",
         "/pluginfile.php/123/mod_assign/intro/fig.png",
     )
 
@@ -179,13 +179,15 @@ def test_pre_cache_description_images_never_sends_token_to_off_origin_or_leaks_o
         assert received_paths == []
         assert len(seen_requests) == 1
         assert seen_requests[0].startswith(
-            "https://courses.ut.edu.vn/webservice/pluginfile.php/42/"
+            "https://courses.ut.edu.vn/pluginfile.php/42/"
         )
-        # Fallback rewrite MUST NOT embed the WS token in HTML
+        # Never embed the WS token or /webservice/ in request or fallback HTML
+        assert "SUPER-SECRET-WS-TOKEN" not in seen_requests[0]
+        assert "token=" not in seen_requests[0]
         assert "SUPER-SECRET-WS-TOKEN" not in rewritten
         assert "token=" not in rewritten
         assert (
-            "https://courses.ut.edu.vn/webservice/pluginfile.php/42/mod_assign/intro/pic.png"
+            "https://courses.ut.edu.vn/pluginfile.php/42/mod_assign/intro/pic.png"
             in rewritten
         )
     finally:
