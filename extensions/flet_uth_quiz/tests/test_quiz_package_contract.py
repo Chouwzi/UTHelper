@@ -311,3 +311,39 @@ def test_flutter_extension_registers_native_widget_and_privacy_boundaries():
     assert "window.location" not in widget
     assert "evaluateJavascript" not in widget
     assert "onConsoleMessage" not in widget
+
+
+def test_quiz_player_remembers_reader_zoom_across_pages():
+    """A student who zoomed into a question must keep that zoom on "Trang tiếp".
+
+    Android/iOS reset the native page scale on every document navigation, so the
+    player has to record the reader's chosen scale and re-apply it after each
+    page load. The preference must stay a bare number.
+    """
+    from pathlib import Path
+
+    flutter = Path(__file__).resolve().parents[1] / "flutter" / "flet_uth_quiz"
+    widget = (flutter / "lib/src/quiz_player_control.dart").read_text(
+        encoding="utf-8"
+    )
+    memory = (flutter / "lib/src/quiz_zoom_memory.dart").read_text(encoding="utf-8")
+
+    # Recorded on pinch, applied after every commit.
+    assert "onZoomScaleChanged" in widget
+    assert "getZoomScale()" in widget
+    assert "zoomBy(zoomFactor: factor)" in widget
+    assert "_zoomMemory.beginDocument()" in widget
+    assert "_restoreRememberedZoom(" in widget
+    assert "onLoadStop" in widget
+
+    # Only the platforms that actually reset zoom may run the restore path.
+    assert "TargetPlatform.android" in memory
+    assert "TargetPlatform.iOS" in memory
+    assert "supportsQuizZoomMemory" in memory
+
+    # The persisted preference is one number, never quiz content.
+    assert "'page_zoom'" in memory
+    assert "QuizZoomStore" in widget
+    # Zoom must be applied natively, never by injecting JS into the quiz page.
+    for forbidden in ("localStorage", "evaluateJavascript", "callAsyncJavaScript"):
+        assert forbidden not in widget

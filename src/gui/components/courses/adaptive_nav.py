@@ -1,4 +1,4 @@
-"""Adaptive 5-destination navigation rail (>= 600px) and bottom bar (< 600px)."""
+"""Adaptive navigation rail (>= 600px) and bottom bar (< 600px)."""
 
 from __future__ import annotations
 
@@ -146,6 +146,8 @@ class AdaptiveNavShell:
 
     def set_active(self, key: str) -> None:
         """Synchronize the selected destination across both rail and bottom bar."""
+        if key == "roadmap":
+            key = "grades"
         if key not in _KEY_TO_INDEX:
             return
         idx = _KEY_TO_INDEX[key]

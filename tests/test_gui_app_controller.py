@@ -2491,7 +2491,7 @@ def test_prefetch_details_preserves_pending_submission_and_guards_account_epoch(
     assert controller.all_data[0]["submission_status"] == "graded"
 
 
-def test_handle_logout_clears_all_account_state_and_never_uses_none_namespace(monkeypatch):
+def test_handle_logout_clears_all_account_state_and_never_uses_none_namespace(monkeypatch, tmp_path):
     import gui.app_controller as app_controller_module
     from config import settings
 
@@ -2545,6 +2545,16 @@ def test_handle_logout_clears_all_account_state_and_never_uses_none_namespace(mo
     )
     controller._academic_grade_service = SimpleNamespace(
         clear_session=lambda: events.append("academic_clear")
+    )
+    from core.learning_roadmap.service import LearningRoadmapService
+
+    roadmap_cache = tmp_path / "roadmap_account_a.json"
+    roadmap_cache.write_text('{"private": "previous account"}', encoding="utf-8")
+    controller._roadmap_service = LearningRoadmapService(roadmap_cache)
+    controller._roadmap_service_account_key = "account_a"
+    controller.roadmap_view = SimpleNamespace(
+        reset=lambda: events.append("roadmap_reset"),
+        set_plan_owner=lambda owner: events.append(("plan_owner", owner)),
     )
     controller._portal_client = SimpleNamespace(clear_token=lambda: events.append("portal_clear"))
     controller._portal_week_client = SimpleNamespace(clear_token=lambda: events.append("portal_week_clear"))
@@ -2600,6 +2610,11 @@ def test_handle_logout_clears_all_account_state_and_never_uses_none_namespace(mo
     assert "gm_reset" in events
     assert "notif_clear" in events
     assert "academic_clear" in events
+    assert not roadmap_cache.exists()
+    assert controller._roadmap_service is None
+    assert controller._roadmap_service_account_key is None
+    assert "roadmap_reset" in events
+    assert ("plan_owner", "") in events
     assert "quiz_force_close" in events
     assert any(fn is quiz_clear for fn, _, _ in scheduled)
     assert any(fn is controller._android_background.logout for fn, _, _ in scheduled)

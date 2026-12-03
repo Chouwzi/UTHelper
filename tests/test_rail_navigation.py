@@ -135,7 +135,8 @@ def test_navigate_destination_prompts_unsaved_settings_before_switching_tabs(
         asyncio.run(controller._navigate_destination("calendar"))
         controller._show_calendar.assert_not_awaited()
         assert view.visible is True
-        # Rail/bottom-bar highlight is snapped back to "settings" (index 4).
+        # Rail/bottom-bar highlight is snapped back to "settings" (index 4:
+        # home, courses, calendar, grades, settings).
         assert controller._nav_shell.rail.selected_index == 4
         assert controller._nav_shell.bar.selected_index == 4
         assert len(dialogs) == 1

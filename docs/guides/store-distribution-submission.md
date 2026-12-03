@@ -157,7 +157,7 @@ UTHelper is an independent student study companion for Ho Chi Minh City Universi
    - Tab 1 ("Tổng quan"): Upcoming assignments, quizzes, attendance, detail sheets, and today's class schedule.
    - Tab 2 ("Môn học"): Enrolled courses, weekly sections, quiz review breakdown, and built-in offline PDF / Markdown / ZIP lecture viewers.
    - Tab 3 ("Lịch"): Monthly assignment calendar and interactive weekly class timetable with session details and course syllabi.
-   - Tab 4 ("Bảng điểm"): Multi-semester transcript, 6-axis Academic Radar chart, credit progress, and target GPA planner.
+   - Tab 4 ("Bảng điểm"): Multi-semester transcript, 6-axis Academic Radar chart, credit progress, and target GPA planner. Open "Lộ trình học tập" within this tab for curriculum coverage and saved study plans.
    - Tab 5 ("Cài đặt"): Theme presets, notification preferences, privacy controls, and account switching.
 4. Note: File submission mutations and live external `*.ut.edu.vn` LMS WebView/Quiz launches are intentionally read-only in Demo Mode and display a clear informational notice so reviewers and automated crawlers never modify live university records. No 2FA, VPN, or geographic IP allowlisting is required.
 ```
