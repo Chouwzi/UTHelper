@@ -23,10 +23,18 @@ def _sanitize_activities(activities: List[Dict[str, Any]]) -> List[Dict[str, Any
         "_overdue",
         "urgency",
     }
-    return [
-        {key: value for key, value in dict(activity).items() if key not in volatile}
-        for activity in activities
-    ]
+    sanitized: List[Dict[str, Any]] = []
+    for activity in activities:
+        clean = {
+            key: value for key, value in dict(activity).items() if key not in volatile
+        }
+        details = clean.get("details")
+        if isinstance(details, dict) and "prefetched_snapshot" in details:
+            clean["details"] = {
+                k: v for k, v in details.items() if k != "prefetched_snapshot"
+            }
+        sanitized.append(clean)
+    return sanitized
 
 
 @dataclass(frozen=True)

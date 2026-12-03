@@ -545,10 +545,13 @@ def parse_activity_detail_html(
                 name = urllib.parse.unquote(
                     urllib.parse.urlsplit(norm_url).path.rsplit("/", 1)[-1]
                 )
+            resolved_name = name or "attachment"
             details["intro_attachments"].append(
                 {
-                    "name": name or "attachment",
+                    "name": resolved_name,
+                    "filename": resolved_name,
                     "url": norm_url,
+                    "fileurl": norm_url,
                     "filepath": "/",
                     "size": 0,
                 }
@@ -572,10 +575,13 @@ def parse_activity_detail_html(
             name = urllib.parse.unquote(
                 urllib.parse.urlsplit(norm_url).path.rsplit("/", 1)[-1]
             )
+        resolved_name = name or "attachment"
         details["intro_attachments"].append(
             {
-                "name": name or "attachment",
+                "name": resolved_name,
+                "filename": resolved_name,
                 "url": norm_url,
+                "fileurl": norm_url,
                 "filepath": "/",
                 "size": 0,
             }

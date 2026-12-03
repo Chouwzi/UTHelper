@@ -17,36 +17,66 @@ def build_submitted_files_ui(view, *, show_file_actions: bool = True):
 
     # Duyệt qua từng file đã nộp để dựng dòng giao diện tương ứng
     for i, f in enumerate(view._submitted_files):
-        size_b = f.get('size', 0)
-        size_kb = size_b / 1024
-        size_str = f"{size_kb:.1f} KB" if size_kb < 1024 else f"{size_kb/1024:.1f} MB"
+        raw_size = f.get("size", 0) or 0
+        if raw_size <= 0:
+            size_str = "—"
+        else:
+            size_kb = raw_size / 1024
+            size_str = (
+                f"{size_kb:.1f} KB" if size_kb < 1024 else f"{size_kb / 1024:.1f} MB"
+            )
 
         # Định dạng thời gian
-        tmod = f.get('timemodified', 0)
-        tcreated = f.get('timecreated', 0)
-        mod_str = datetime.fromtimestamp(tmod).strftime('%d/%m/%Y %H:%M') if tmod else '-'
-        created_str = datetime.fromtimestamp(tcreated).strftime('%d/%m/%Y %H:%M') if tcreated else '-'
+        tmod = f.get("timemodified", 0) or 0
+        tcreated = f.get("timecreated", 0) or 0
+        mod_str = datetime.fromtimestamp(tmod).strftime("%d/%m/%Y %H:%M") if tmod > 0 else "—"
 
         # Cột chứa các thông tin metadata bổ trợ của file
-        meta_col = ft.Column(controls=[
+        meta_rows = [
             ft.Row([
                 ft.Text("Lần sửa đổi cuối", size=10, color=C.TEXT_SECONDARY, width=120),
                 ft.Text(mod_str, size=10, color=C.TEXT_PRIMARY),
             ], spacing=4),
-            ft.Row([
-                ft.Text("Ngày tạo", size=10, color=C.TEXT_SECONDARY, width=120),
-                ft.Text(created_str, size=10, color=C.TEXT_PRIMARY),
-            ], spacing=4),
+        ]
+        if tcreated > 0:
+            created_str = datetime.fromtimestamp(tcreated).strftime("%d/%m/%Y %H:%M")
+            meta_rows.append(
+                ft.Row([
+                    ft.Text("Ngày tạo", size=10, color=C.TEXT_SECONDARY, width=120),
+                    ft.Text(created_str, size=10, color=C.TEXT_PRIMARY),
+                ], spacing=4)
+            )
+        meta_rows.append(
             ft.Row([
                 ft.Text("Kích thước", size=10, color=C.TEXT_SECONDARY, width=120),
                 ft.Text(size_str, size=10, color=C.TEXT_PRIMARY),
-            ], spacing=4),
-        ], spacing=2)
+            ], spacing=4)
+        )
+        meta_col = ft.Column(controls=meta_rows, spacing=2)
+
+        download_controls = []
+        if f.get("url"):
+            dl_handler = getattr(view, "_on_download_submitted_file", None)
+            download_controls.append(
+                ft.IconButton(
+                    ft.Icons.DOWNLOAD_ROUNDED,
+                    icon_size=14,
+                    icon_color=C.ACCENT,
+                    tooltip="Xem / Tải xuống",
+                    on_click=(
+                        (lambda _e, idx=i, fn=dl_handler: fn(idx))
+                        if callable(dl_handler)
+                        else None
+                    ),
+                    style=ft.ButtonStyle(padding=ft.Padding.all(4)),
+                )
+            )
 
         # Hộp kiểm checkbox phục vụ chế độ chọn xóa nhiều file (mặc định ẩn)
-        action_controls = []
+        leading_controls = []
+        trailing_actions = list(download_controls)
         if show_file_actions:
-            action_controls = [
+            leading_controls = [
                 ft.Checkbox(
                     value=False,
                     on_change=lambda e, idx=i: view._on_file_checkbox_changed(
@@ -55,33 +85,39 @@ def build_submitted_files_ui(view, *, show_file_actions: bool = True):
                     active_color=C.CRITICAL,
                     visible=False,
                 ),
-                ft.IconButton(
-                    ft.Icons.EDIT_ROUNDED, icon_size=14,
-                    icon_color=C.ACCENT,
-                    tooltip="Chỉnh sửa",
-                    on_click=lambda _, idx=i: view._show_file_edit_dialog(idx),
-                    style=ft.ButtonStyle(padding=ft.Padding.all(4)),
-                ),
-                ft.IconButton(
-                    ft.Icons.DELETE_OUTLINE_ROUNDED, icon_size=14,
-                    icon_color=C.CRITICAL,
-                    tooltip="Xóa file này",
-                    on_click=lambda _, idx=i: view._confirm_single_delete(idx),
-                    style=ft.ButtonStyle(padding=ft.Padding.all(4)),
-                ),
             ]
+            trailing_actions.extend(
+                [
+                    ft.IconButton(
+                        ft.Icons.EDIT_ROUNDED,
+                        icon_size=14,
+                        icon_color=C.ACCENT,
+                        tooltip="Chỉnh sửa",
+                        on_click=lambda _, idx=i: view._show_file_edit_dialog(idx),
+                        style=ft.ButtonStyle(padding=ft.Padding.all(4)),
+                    ),
+                    ft.IconButton(
+                        ft.Icons.DELETE_OUTLINE_ROUNDED,
+                        icon_size=14,
+                        icon_color=C.CRITICAL,
+                        tooltip="Xóa file này",
+                        on_click=lambda _, idx=i: view._confirm_single_delete(idx),
+                        style=ft.ButtonStyle(padding=ft.Padding.all(4)),
+                    ),
+                ]
+            )
 
         row = ft.Container(
             content=ft.Column(controls=[
                 ft.Row(
                     controls=[
-                        *action_controls[:1],
+                        *leading_controls,
                         ft.Icon(ft.Icons.DESCRIPTION_ROUNDED, size=16, color=C.SAFE),
                         ft.Text(f.get('name', ''), size=12, color=C.TEXT_PRIMARY,
                                 expand=True, max_lines=1,
                                 overflow=ft.TextOverflow.ELLIPSIS,
                                 weight=ft.FontWeight.W_500),
-                        *action_controls[1:],
+                        *trailing_actions,
                     ],
                     spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),

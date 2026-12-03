@@ -1,6 +1,8 @@
 import os
+from pathlib import Path
 import re
 import sys
+import threading
 from collections.abc import Mapping
 from typing import Any, Optional
 from urllib.parse import parse_qsl, urlsplit
@@ -43,12 +45,15 @@ from core.submission_models import (
     SubmissionSnapshot,
     normalize_filepath,
 )
+from core.moodle.ports import UploadProgressEvent
 from core.moodle_sites import moodle_site_from_origin, moodle_site_from_url
 from core.activity_status import normalize_submission_status
 from core.url_validation import validate_https_url
 from core.use_cases.submission_workflow import (
     FinalizeSubmissionIntent,
+    MutationOutcome,
     SelectedSubmissionFile,
+    SubmissionErrorCode,
     SubmissionMutationResult,
     SubmissionTarget,
 )
@@ -195,6 +200,9 @@ class DetailView(ft.Container):
         self._submission_fingerprint = ""
         self._submission_policy: SubmissionUiPolicy | None = None
         self._pending_file_mutation: tuple[MutationOperation, bool] | None = None
+        self._pending_statement_action: tuple[Any, ...] | None = None
+        self._pending_finalize_confirm: tuple[MutationOperation, bool] | None = None
+        self._upload_cancel_event: threading.Event | None = None
         self._view_generation = 0
         self._snapshot_load_generation = 0
         self._account_generation = 0
@@ -274,6 +282,15 @@ class DetailView(ft.Container):
         self._editing_file_index = -1
         self._pending_delete_indices = []
         self._pending_file_mutation = None
+        self._pending_statement_action = None
+        self._pending_finalize_confirm = None
+        cancel_ev = getattr(self, "_upload_cancel_event", None)
+        if cancel_ev is not None:
+            try:
+                cancel_ev.set()
+            except Exception:
+                pass
+        self._upload_cancel_event = None
         self._submission_snapshot = None
         self._submission_fingerprint = ""
         self._submission_policy = None
@@ -283,6 +300,8 @@ class DetailView(ft.Container):
             "_file_edit_dialog",
             "_delete_confirm_dialog",
             "_replace_confirm_dialog",
+            "_statement_confirm_dialog",
+            "_finalize_confirm_dialog",
         ):
             dlg = getattr(self, dlg_attr, None)
             if dlg is not None:
@@ -296,13 +315,18 @@ class DetailView(ft.Container):
             "_submitted_files_col",
             "_submitted_area",
             "_submission_area",
+            "_draft_warning_banner",
+            "_timelimit_remaining_banner",
+            "_timelimit_webview_btn",
             "_upload_progress",
+            "_upload_cancel_btn",
             "_upload_status",
             "_upload_mode_row",
             "_submission_statement",
             "_submission_policy_text",
             "_pick_btn",
             "_submit_btn",
+            "_save_draft_btn",
             "_finalize_btn",
             "_batch_delete_btn",
             "_multiselect_btn",
@@ -512,18 +536,22 @@ class DetailView(ft.Container):
 
     @staticmethod
     def _client_matches_native_submission_site(client, url: str) -> bool:
-        """Require a bound client before using its native Moodle credentials."""
+        """Require a bound client with web-session access before native Moodle submission."""
         assignment_site = moodle_site_from_url(url)
         client_origin = getattr(client, "moodle_site_origin", None)
         if client_origin is None:
             # Test adapters that do not represent a real client remain usable;
             # SubmissionWorkflow itself still fails closed before any mutation.
             return True
-        return bool(
-            assignment_site is not None
-            and moodle_site_from_origin(client_origin) == assignment_site
-            and getattr(client, "has_site_credentials", True)
-        )
+        if assignment_site is None or moodle_site_from_origin(client_origin) != assignment_site:
+            return False
+        can_web = getattr(client, "can_access_web_session", None)
+        if callable(can_web):
+            try:
+                return bool(can_web())
+            except Exception:
+                return False
+        return bool(getattr(client, "has_site_credentials", True))
 
     @staticmethod
     def _submitted_file_dicts(files: tuple[RemoteFile, ...]) -> list[dict]:
@@ -564,8 +592,167 @@ class DetailView(ft.Container):
         self._content_col   = ft.Column(spacing=12)
 
         self._file_list_col = ft.Column(spacing=4, visible=False)
-        self._upload_progress = ft.ProgressBar(color=C.SAFE, bgcolor=C.BORDER, visible=False)
+        self._upload_progress = ft.ProgressBar(
+            color=C.SAFE, bgcolor=C.BORDER, visible=False, expand=True
+        )
+        self._upload_cancel_btn = ft.OutlinedButton(
+            "Hủy",
+            icon=ft.Icons.CLOSE_ROUNDED,
+            on_click=self._on_cancel_upload,
+            visible=False,
+            disabled=False,
+            style=ft.ButtonStyle(
+                color=C.CRITICAL,
+                padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+            ),
+        )
+        self._upload_progress_row = ft.Row(
+            controls=[self._upload_progress, self._upload_cancel_btn],
+            spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
         self._upload_status = ft.Text("", size=12, color=C.TEXT_SECONDARY, visible=False)
+        self._draft_warning_banner = ft.Container(
+            content=ft.Row(
+                controls=[
+                    ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, size=16, color=C.WARNING),
+                    ft.Text(
+                        "Bài đang ở trạng thái BẢN NHÁP — Giảng viên chưa thể chấm cho đến khi bạn bấm 'Nộp chính thức để chấm điểm'.",
+                        size=11,
+                        color=C.WARNING,
+                        weight=ft.FontWeight.W_500,
+                        expand=True,
+                    ),
+                ],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            bgcolor=C.BG,
+            border=ft.Border.all(1, C.WARNING),
+            border_radius=6,
+            padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+            visible=False,
+        )
+        self._timelimit_remaining_text = ft.Text(
+            "", size=12, color=C.WARNING, weight=ft.FontWeight.W_600, expand=True
+        )
+        self._timelimit_remaining_banner = ft.Container(
+            content=ft.Row(
+                controls=[
+                    ft.Icon(ft.Icons.TIMER_OUTLINED, size=16, color=C.WARNING),
+                    self._timelimit_remaining_text,
+                ],
+                spacing=6,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            bgcolor=C.BG,
+            border=ft.Border.all(1, C.WARNING),
+            border_radius=6,
+            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+            visible=False,
+        )
+        self._timelimit_webview_btn = ft.Container(
+            content=ft.Row(
+                controls=[
+                    ft.Icon(ft.Icons.TIMER_ROUNDED, size=16, color=C.ON_ACCENT),
+                    ft.Text(
+                        "Mở trên WebView để bắt đầu tính giờ",
+                        size=13,
+                        color=C.ON_ACCENT,
+                        weight=ft.FontWeight.W_600,
+                    ),
+                ],
+                spacing=6,
+                alignment=ft.MainAxisAlignment.CENTER,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            bgcolor=C.ACCENT,
+            padding=ft.Padding.symmetric(vertical=12, horizontal=16),
+            border_radius=8,
+            on_click=self._open_in_app,
+            ink=True,
+            visible=False,
+        )
+        self._statement_confirm_text = ft.Text("", size=13, color=C.TEXT_PRIMARY)
+        self._statement_confirm_checkbox = ft.Checkbox(
+            label="Tôi đồng ý với cam kết nộp bài trên Moodle.",
+            value=False,
+            active_color=C.ACCENT,
+        )
+        self._statement_confirm_error = ft.Text(
+            "", size=11, color=C.CRITICAL, visible=False
+        )
+        self._statement_confirm_dialog = ft.AlertDialog(
+            modal=True,
+            semantics_label="Cam kết nộp bài",
+            title=ft.Text(
+                "Xác nhận cam kết nộp bài",
+                size=16,
+                weight=ft.FontWeight.BOLD,
+                color=C.ACCENT,
+                semantics_label="Xác nhận cam kết nộp bài",
+            ),
+            bgcolor=C.SURFACE,
+            content=ft.Container(
+                width=360,
+                content=ft.Column(
+                    controls=[
+                        self._statement_confirm_text,
+                        self._statement_confirm_checkbox,
+                        self._statement_confirm_error,
+                    ],
+                    spacing=10,
+                    tight=True,
+                ),
+            ),
+            actions=[
+                ft.TextButton(
+                    "Hủy",
+                    on_click=self._close_statement_modal,
+                    style=ft.ButtonStyle(color=C.TEXT_SECONDARY),
+                ),
+                ft.Button(
+                    "Xác nhận & Nộp",
+                    icon=ft.Icons.CHECK_CIRCLE_ROUNDED,
+                    on_click=self._confirm_statement_modal,
+                    bgcolor=C.SAFE,
+                    color=C.ON_SAFE,
+                ),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        self._finalize_confirm_dialog = ft.AlertDialog(
+            modal=True,
+            semantics_label="Xác nhận nộp chính thức",
+            title=ft.Text(
+                "Xác nhận nộp chính thức",
+                size=16,
+                weight=ft.FontWeight.BOLD,
+                color=C.WARNING,
+                semantics_label="Xác nhận nộp chính thức",
+            ),
+            bgcolor=C.SURFACE,
+            content=ft.Text(
+                "Sau khi nộp chính thức để chấm điểm, bạn có thể không chỉnh sửa được bài nộp nữa. Bạn có chắc chắn muốn tiếp tục?",
+                size=13,
+                color=C.TEXT_PRIMARY,
+            ),
+            actions=[
+                ft.TextButton(
+                    "Hủy",
+                    on_click=self._close_finalize_confirm,
+                    style=ft.ButtonStyle(color=C.TEXT_SECONDARY),
+                ),
+                ft.Button(
+                    "Nộp chính thức",
+                    icon=ft.Icons.SEND_ROUNDED,
+                    on_click=self._confirm_finalize_upload,
+                    bgcolor=C.SAFE,
+                    color=C.ON_SAFE,
+                ),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
         self._submission_status_value = ft.Text(
             "", size=12, color=C.TEXT_PRIMARY, expand=True
         )
@@ -788,11 +975,35 @@ class DetailView(ft.Container):
             expand=True,
         )
 
+        self._save_draft_btn = ft.Container(
+            content=ft.Row(
+                controls=[
+                    ft.Icon(ft.Icons.SAVE_OUTLINED, size=16, color=C.WARNING),
+                    ft.Text(
+                        "Chỉ lưu bản nháp",
+                        size=13,
+                        color=C.WARNING,
+                        weight=ft.FontWeight.W_600,
+                    ),
+                ],
+                spacing=6,
+                alignment=ft.MainAxisAlignment.CENTER,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            bgcolor=C.SURFACE,
+            border=ft.Border.all(1, C.WARNING),
+            padding=ft.Padding.symmetric(vertical=12, horizontal=14),
+            border_radius=8,
+            on_click=self._on_save_draft_only,
+            ink=True,
+            visible=False,
+        )
+
         self._finalize_btn = ft.Container(
             content=ft.Row(
                 controls=[
                     ft.Icon(ft.Icons.SEND_ROUNDED, size=16, color=C.ON_SAFE),
-                    ft.Text("Nộp bài", size=13, color=C.ON_SAFE,
+                    ft.Text("Nộp chính thức để chấm điểm", size=13, color=C.ON_SAFE,
                             weight=ft.FontWeight.W_600),
                 ],
                 spacing=6,
@@ -848,10 +1059,10 @@ class DetailView(ft.Container):
             ink=True,
             expand=True,
         )
-        self._upload_mode_warning_icon = ft.Icon(ft.Icons.INFO_OUTLINE_ROUNDED, size=12, color=C.WARNING)
+        self._upload_mode_warning_icon = ft.Icon(ft.Icons.INFO_OUTLINE_ROUNDED, size=12, color=C.ACCENT)
         self._upload_mode_warning_text = ft.Text(
-            "Sẽ tải lại file cũ trước khi nộp. Có thể lâu nếu file nặng.",
-            size=10, color=C.WARNING, italic=True, expand=True,
+            "Chỉ tải lên file mới; file đã nộp trước đó được giữ nguyên trên Moodle.",
+            size=10, color=C.TEXT_SECONDARY, italic=True, expand=True,
         )
         self._upload_mode_warning = ft.Container(
             content=ft.Row([
@@ -876,6 +1087,7 @@ class DetailView(ft.Container):
             controls=[
                 self._pick_btn,
                 self._submit_btn,
+                self._save_draft_btn,
                 self._finalize_btn,
             ],
             spacing=8,
@@ -889,11 +1101,14 @@ class DetailView(ft.Container):
                     ft.Text("Chọn file để nộp:", size=13, color=C.TEXT_SECONDARY,
                             weight=ft.FontWeight.W_500),
                 ], spacing=6),
+                self._draft_warning_banner,
+                self._timelimit_remaining_banner,
                 self._file_list_col,
                 self._upload_mode_row,
                 self._submission_policy_text,
+                self._timelimit_webview_btn,
                 self._submission_statement,
-                self._upload_progress,
+                self._upload_progress_row,
                 self._upload_status,
                 self._submission_actions_row,
             ], spacing=10),
@@ -1482,7 +1697,13 @@ class DetailView(ft.Container):
         self._upload_status.visible = False
         self._is_uploading = False
         self._pending_file_mutation = None
+        self._pending_statement_action = None
+        self._pending_finalize_confirm = None
         self._replace_confirm_dialog.open = False
+        if getattr(self, "_statement_confirm_dialog", None) is not None:
+            self._statement_confirm_dialog.open = False
+        if getattr(self, "_finalize_confirm_dialog", None) is not None:
+            self._finalize_confirm_dialog.open = False
         self._upload_mode_row.visible = False
         self._submitted_files.clear()
         self._submission_snapshot = None
@@ -1495,6 +1716,12 @@ class DetailView(ft.Container):
         self._pick_btn.visible = False
         self._submit_btn.visible = False
         self._finalize_btn.visible = False
+        self._save_draft_btn.visible = False
+        self._draft_warning_banner.visible = False
+        self._timelimit_remaining_banner.visible = False
+        self._timelimit_webview_btn.visible = False
+        self._upload_cancel_btn.visible = False
+        self._upload_cancel_btn.disabled = False
         self._submitted_files_col.controls.clear()
         self._submitted_area.visible = False
 
@@ -1535,17 +1762,8 @@ class DetailView(ft.Container):
 
         submission_context_reason = ""
 
-        # Load submitted files in background (for assignments)
-        if is_assignment and data.get("site_identity") == "thnn":
-            submission_context_reason = (
-                "Tính năng xem file và nộp bài THNN chưa được hỗ trợ trong ứng dụng. "
-                + (
-                    "Vui lòng mở trang gốc trong ứng dụng."
-                    if self._embedded_in_pane
-                    else "Bạn có thể mở bằng trình duyệt ngoài bằng nút ở góc trên."
-                )
-            )
-        elif is_assignment:
+        # Load submitted files in background (for assignments on BOTH Courses & THNN)
+        if is_assignment:
             url = data.get("url", "")
             raw_course_id = data.get("course_id")
             course_context_valid, course_id = self._course_context(raw_course_id)
@@ -1588,19 +1806,26 @@ class DetailView(ft.Container):
                         self._effective_expected_account_epoch(),
                     )
                 ):
-                    prefetched = quiz_details.get("raw_submission_status")
-                    load_generation, view_generation = (
-                        self._reserve_submission_snapshot_load()
-                    )
-                    self._page.run_task(
-                        self._async_load_submitted_files,
-                        client,
-                        url,
-                        course_id,
-                        prefetched,
-                        load_generation,
-                        view_generation,
-                    )
+                    prefetched_snapshot = quiz_details.get("prefetched_snapshot")
+                    if isinstance(prefetched_snapshot, SubmissionSnapshot):
+                        self._apply_submission_snapshot(
+                            prefetched_snapshot,
+                            expected_account_epoch=self._effective_expected_account_epoch(),
+                        )
+                    else:
+                        prefetched = quiz_details.get("raw_submission_status")
+                        load_generation, view_generation = (
+                            self._reserve_submission_snapshot_load()
+                        )
+                        self._page.run_task(
+                            self._async_load_submitted_files,
+                            client,
+                            url,
+                            course_id,
+                            prefetched,
+                            load_generation,
+                            view_generation,
+                        )
                 elif client:
                     submission_context_reason = (
                         "Moodle cho trang bài tập này chưa được cấu hình. "
@@ -2474,7 +2699,9 @@ class DetailView(ft.Container):
             files = await ft.FilePicker().pick_files(
                 dialog_title="Chọn file nộp bài",
                 allow_multiple=True,
-                with_data=True,  # đọc bytes luôn cho mobile compatibility
+                with_data=bool(
+                    platform_utils.IS_MOBILE or getattr(self._page, "web", False)
+                ),
             )
             if files:
                 # Append mode: thêm vào danh sách hiện tại
@@ -2592,9 +2819,10 @@ class DetailView(ft.Container):
             self._mode_overwrite_btn.content.controls[1].color = C.TEXT_SECONDARY
             self._mode_overwrite_btn.content.controls[1].weight = ft.FontWeight.W_500
             self._upload_mode_warning_icon.name = ft.Icons.INFO_OUTLINE_ROUNDED
+            self._upload_mode_warning_icon.color = C.ACCENT
+            self._upload_mode_warning_text.color = C.TEXT_SECONDARY
             self._upload_mode_warning_text.value = (
-                "Sẽ tải lại file cũ trước khi nộp. "
-                "Có thể lâu nếu file nặng."
+                "Chỉ tải lên file mới; file đã nộp trước đó được giữ nguyên trên Moodle."
             )
         self._page.update()
 
@@ -2729,22 +2957,40 @@ class DetailView(ft.Container):
                 )
                 if changed and hasattr(self, "_update_file_preview"):
                     self._update_file_preview()
-        color = C.SAFE if result.ok else C.CRITICAL
+        if result.ok and result.outcome is MutationOutcome.DRAFT_SAVED:
+            color = C.WARNING
+        elif result.ok:
+            color = C.SAFE
+        else:
+            color = C.CRITICAL
         self._show_upload_status(mutation_message(result), color)
 
     def _reconcile_selected_files(self, snapshot: SubmissionSnapshot) -> bool:
         """Drop pending picker entries already verified in a partial result."""
-        verified = Counter(
-            (normalize_filepath(item.filepath), item.name, item.size)
-            for item in snapshot.remote_files
-        )
+        use_exact_size = bool(getattr(snapshot, "has_exact_file_sizes", True))
+        if use_exact_size:
+            verified = Counter(
+                (normalize_filepath(item.filepath), item.name, item.size)
+                for item in snapshot.remote_files
+            )
+        else:
+            verified = Counter(
+                (normalize_filepath(item.filepath), item.name)
+                for item in snapshot.remote_files
+            )
         pending = []
         for item in self._selected_files:
-            identity = (
-                normalize_filepath(getattr(item, "filepath", "/") or "/"),
-                getattr(item, "name", "file"),
-                int(getattr(item, "size", 0) or 0),
-            )
+            if use_exact_size:
+                identity: tuple[Any, ...] = (
+                    normalize_filepath(getattr(item, "filepath", "/") or "/"),
+                    getattr(item, "name", "file"),
+                    int(getattr(item, "size", 0) or 0),
+                )
+            else:
+                identity = (
+                    normalize_filepath(getattr(item, "filepath", "/") or "/"),
+                    getattr(item, "name", "file"),
+                )
             if verified[identity]:
                 verified[identity] -= 1
             else:
@@ -2768,16 +3014,28 @@ class DetailView(ft.Container):
         return tuple(selected)
 
     def _selected_submission_files(self) -> tuple[SelectedSubmissionFile, ...]:
-        """Capture picker-owned bytes before leaving the current view turn."""
+        """Capture picker payloads without reading disk-backed desktop files into RAM."""
         payloads = []
         for item in self._selected_files:
             content = getattr(item, "bytes", None)
+            raw_path = getattr(item, "path", None)
+            filepath = getattr(item, "filepath", "/") or "/"
+            name = getattr(item, "name", "file")
             if isinstance(content, bytes):
                 payloads.append(
                     SelectedSubmissionFile(
-                        name=getattr(item, "name", "file"),
+                        name=name,
                         bytes=content,
-                        filepath=getattr(item, "filepath", "/") or "/",
+                        filepath=filepath,
+                    )
+                )
+            elif raw_path:
+                payloads.append(
+                    SelectedSubmissionFile(
+                        name=name,
+                        bytes=b"",
+                        filepath=filepath,
+                        source_path=Path(str(raw_path)),
                     )
                 )
         return tuple(payloads)
@@ -2791,9 +3049,13 @@ class DetailView(ft.Container):
         rename_identity: FileIdentity | None = None,
         new_name: str = "",
         new_filepath: str = "/",
+        accept_statement_override: bool | None = None,
     ) -> FileMutationIntent:
-        statement_value = getattr(self._submission_statement, "value", False)
-        accepted = statement_value if isinstance(statement_value, bool) else False
+        if accept_statement_override is not None:
+            accepted = bool(accept_statement_override)
+        else:
+            statement_value = getattr(self._submission_statement, "value", False)
+            accepted = statement_value if isinstance(statement_value, bool) else False
         return FileMutationIntent(
             operation=operation,
             selected_files=DetailView._selected_file_models(self),
@@ -2810,13 +3072,16 @@ class DetailView(ft.Container):
         policy = self._submission_policy
         if policy is None:
             return
+        snapshot = self._submission_snapshot
         busy = self._is_uploading
         has_selected = bool(self._selected_files)
         has_any_files = has_selected or bool(self._submitted_files)
         has_submission_content = has_any_files or bool(
-            self._submission_snapshot
-            and self._submission_snapshot.online_text.strip()
+            snapshot and snapshot.online_text.strip()
         )
+        timelimit_gated = bool(snapshot and getattr(snapshot, "has_timelimit_gate", False))
+        time_rem = str(getattr(snapshot, "time_remaining_text", "") or "").strip() if snapshot else ""
+
         self._file_list_col.disabled = busy
         self._upload_mode_row.disabled = busy
         self._upload_mode_row.visible = (
@@ -2825,17 +3090,56 @@ class DetailView(ft.Container):
             and policy.show_picker
             and not busy
         )
-        self._submission_area.visible = policy.show_picker or bool(policy.edit_reason)
+
+        draft_banner = getattr(self, "_draft_warning_banner", None)
+        if draft_banner is not None:
+            draft_banner.visible = bool(
+                snapshot and snapshot.submission_drafts and snapshot.raw_status == "draft"
+            )
+        tr_banner = getattr(self, "_timelimit_remaining_banner", None)
+        tr_txt = getattr(self, "_timelimit_remaining_text", None)
+        if tr_banner is not None and tr_txt is not None:
+            if not timelimit_gated and time_rem:
+                tr_txt.value = f"Thời gian còn lại: {time_rem}"
+                tr_banner.visible = True
+            else:
+                tr_banner.visible = False
+        tl_btn = getattr(self, "_timelimit_webview_btn", None)
+        if tl_btn is not None:
+            tl_btn.visible = timelimit_gated and not busy
+
+        self._submission_area.visible = (
+            policy.show_picker
+            or policy.show_finalize
+            or bool(policy.edit_reason)
+            or bool(draft_banner and draft_banner.visible)
+        )
         self._pick_btn.visible = policy.show_picker and not busy
-        self._submit_btn.visible = (
-            has_selected
-            and not busy
-            and (policy.show_save_submission or policy.show_save_draft)
-        )
-        self._submit_btn.content.controls[1].value = policy.primary_action_label
-        self._finalize_btn.visible = (
-            has_submission_content and policy.show_finalize and not busy
-        )
+
+        save_draft_btn = getattr(self, "_save_draft_btn", None)
+        if policy.show_save_draft and policy.show_finalize and has_selected:
+            self._submit_btn.visible = not busy
+            self._submit_btn.content.controls[1].value = "Tải lên & Nộp chính thức"
+            if save_draft_btn is not None:
+                save_draft_btn.visible = not busy
+            # Hide standalone finalize button when local files are pending upload
+            self._finalize_btn.visible = False
+        else:
+            if save_draft_btn is not None:
+                save_draft_btn.visible = False
+            self._submit_btn.visible = (
+                has_selected
+                and not busy
+                and (policy.show_save_submission or policy.show_save_draft)
+            )
+            self._submit_btn.content.controls[1].value = policy.primary_action_label
+            self._finalize_btn.visible = (
+                (not has_selected)
+                and has_submission_content
+                and policy.show_finalize
+                and not busy
+            )
+
         self._submission_statement.visible = (
             has_submission_content and policy.show_statement and not busy
         )
@@ -2847,12 +3151,176 @@ class DetailView(ft.Container):
         self._build_submitted_files_ui()
 
     async def _on_submit(self, e=None):
+        if self._is_uploading:
+            return
+        operation = (
+            MutationOperation.REPLACE
+            if self._upload_mode_overwrite
+            else MutationOperation.ADD
+        )
+        policy = self._submission_policy
+        if policy and policy.show_save_draft and policy.show_finalize:
+            self._pending_finalize_confirm = (operation, True)
+            dlg = getattr(self, "_finalize_confirm_dialog", None)
+            if dlg is not None:
+                if dlg not in self._page.overlay:
+                    self._page.overlay.append(dlg)
+                dlg.open = True
+                self._page.update()
+                return
+            await self._request_file_mutation(operation, finalize=True)
+            return
+        await self._request_file_mutation(operation, finalize=False)
+
+    async def _on_save_draft_only(self, e=None):
+        if self._is_uploading:
+            return
         operation = (
             MutationOperation.REPLACE
             if self._upload_mode_overwrite
             else MutationOperation.ADD
         )
         await self._request_file_mutation(operation, finalize=False)
+
+    def _close_finalize_confirm(self, e=None):
+        self._pending_finalize_confirm = None
+        dlg = getattr(self, "_finalize_confirm_dialog", None)
+        if dlg is not None:
+            dlg.open = False
+        if getattr(self, "_page", None) is not None:
+            self._page.update()
+
+    async def _confirm_finalize_upload(self, e=None):
+        pending = self._pending_finalize_confirm
+        self._pending_finalize_confirm = None
+        dlg = getattr(self, "_finalize_confirm_dialog", None)
+        if dlg is not None:
+            dlg.open = False
+        if getattr(self, "_page", None) is not None:
+            self._page.update()
+        if pending is not None:
+            await self._request_file_mutation(pending[0], finalize=pending[1])
+
+    def _on_cancel_upload(self, e=None):
+        cancel_ev = getattr(self, "_upload_cancel_event", None)
+        if cancel_ev is not None:
+            cancel_ev.set()
+        btn = getattr(self, "_upload_cancel_btn", None)
+        if btn is not None:
+            btn.disabled = True
+        self._show_upload_status("Đang hủy tải tệp lên Moodle...", C.WARNING)
+        if getattr(self, "_page", None) is not None:
+            self._page.update()
+
+    def _handle_upload_progress(self, event: UploadProgressEvent) -> None:
+        total = max(1, int(event.total_bytes))
+        sent = max(0, min(int(event.sent_bytes), total))
+        ratio = sent / total
+        pct = int(round(ratio * 100))
+        mb_s = max(0.0, float(event.speed_bps)) / (1024.0 * 1024.0)
+        self._upload_progress.visible = True
+        self._upload_progress.value = ratio
+        btn = getattr(self, "_upload_cancel_btn", None)
+        if btn is not None:
+            btn.visible = True
+            btn.disabled = bool(
+                self._upload_cancel_event is not None
+                and self._upload_cancel_event.is_set()
+            )
+        self._show_upload_status(
+            f"Đang tải tệp {event.file_index}/{event.total_files} · {pct}% ({mb_s:.1f} MB/s)...",
+            C.TEXT_SECONDARY,
+        )
+        page = getattr(self, "_page", None)
+        if page is not None:
+            try:
+                page.update()
+            except Exception:
+                pass
+
+    def _handle_upload_committing(self) -> None:
+        self._upload_progress.visible = True
+        self._upload_progress.value = None
+        btn = getattr(self, "_upload_cancel_btn", None)
+        if btn is not None:
+            btn.disabled = True
+        self._show_upload_status(
+            "Đang xác nhận & lưu bài trên Moodle...", C.TEXT_SECONDARY
+        )
+        page = getattr(self, "_page", None)
+        if page is not None:
+            try:
+                page.update()
+            except Exception:
+                pass
+
+    def _show_statement_consent_modal(
+        self,
+        statement_text: str,
+        pending_action: tuple[Any, ...],
+    ) -> None:
+        self._pending_statement_action = pending_action
+        txt = (statement_text or "").strip() or (
+            "Tôi xác nhận bài nộp này là sản phẩm của riêng mình."
+        )
+        self._statement_confirm_text.value = txt
+        self._statement_confirm_checkbox.value = False
+        self._statement_confirm_error.value = ""
+        self._statement_confirm_error.visible = False
+        dlg = self._statement_confirm_dialog
+        if dlg not in self._page.overlay:
+            self._page.overlay.append(dlg)
+        dlg.open = True
+        self._page.update()
+
+    def _close_statement_modal(self, e=None) -> None:
+        self._pending_statement_action = None
+        dlg = getattr(self, "_statement_confirm_dialog", None)
+        if dlg is not None:
+            dlg.open = False
+        if getattr(self, "_page", None) is not None:
+            self._page.update()
+
+    async def _confirm_statement_modal(self, e=None) -> None:
+        if getattr(self._statement_confirm_checkbox, "value", False) is not True:
+            self._statement_confirm_error.value = (
+                "Vui lòng đánh dấu đồng ý với cam kết trước khi tiếp tục."
+            )
+            self._statement_confirm_error.visible = True
+            self._page.update()
+            return
+        pending = self._pending_statement_action
+        self._pending_statement_action = None
+        self._statement_confirm_dialog.open = False
+        self._page.update()
+        if not pending:
+            return
+        kind = pending[0]
+        if kind == "finalize":
+            expected_fp = str(pending[1] or "")
+            await self._execute_finalize_submission(
+                accept_statement_override=True,
+                expected_fingerprint_override=expected_fp,
+            )
+        elif kind == "mutate":
+            (
+                _kind,
+                operation,
+                finalize,
+                remove_identities,
+                rename_identity,
+                new_name,
+                new_filepath,
+            ) = pending
+            await self._execute_file_mutation(
+                operation,
+                finalize,
+                remove_identities=remove_identities,
+                rename_identity=rename_identity,
+                new_name=new_name,
+                new_filepath=new_filepath,
+                accept_statement_override=True,
+            )
 
     async def _on_finalize(self, e=None):
         await self._request_finalize_submission()
@@ -2981,6 +3449,7 @@ class DetailView(ft.Container):
         rename_identity: FileIdentity | None = None,
         new_name: str = "",
         new_filepath: str = "/",
+        accept_statement_override: bool | None = None,
     ):
         client = self._get_client() if self._get_client else None
         data = self._current_data
@@ -3007,6 +3476,7 @@ class DetailView(ft.Container):
             rename_identity=rename_identity,
             new_name=new_name,
             new_filepath=new_filepath,
+            accept_statement_override=accept_statement_override,
         )
         selected_files = DetailView._selected_submission_files(self)
         telemetry_action = DetailView._submission_telemetry_action(operation)
@@ -3016,12 +3486,55 @@ class DetailView(ft.Container):
             telemetry_file_count = max(1, len(remove_identities))
         else:
             telemetry_file_count = 1
+        cancel_event = threading.Event()
+        self._upload_cancel_event = cancel_event
         self._is_uploading = True
         self._upload_progress.visible = True
         self._upload_progress.value = None
+        cancel_btn = getattr(self, "_upload_cancel_btn", None)
+        if cancel_btn is not None:
+            cancel_btn.visible = operation in (
+                MutationOperation.ADD,
+                MutationOperation.REPLACE,
+            )
+            cancel_btn.disabled = False
         self._show_upload_status("Đang đồng bộ với Moodle...", C.TEXT_SECONDARY)
         self._render_submission_policy()
         self._page.update()
+        loop = asyncio.get_running_loop()
+
+        def _marshaled_progress(ev: UploadProgressEvent) -> None:
+            def _apply() -> None:
+                if (
+                    not self._is_account_context_current(account_generation, expected_epoch)
+                    or not self._is_current_mutation_context(
+                        generation, target_url, target_course_id
+                    )
+                ):
+                    return
+                self._handle_upload_progress(ev)
+
+            try:
+                loop.call_soon_threadsafe(_apply)
+            except RuntimeError:
+                pass
+
+        def _marshaled_committing() -> None:
+            def _apply() -> None:
+                if (
+                    not self._is_account_context_current(account_generation, expected_epoch)
+                    or not self._is_current_mutation_context(
+                        generation, target_url, target_course_id
+                    )
+                ):
+                    return
+                self._handle_upload_committing()
+
+            try:
+                loop.call_soon_threadsafe(_apply)
+            except RuntimeError:
+                pass
+
         try:
             result = await asyncio.to_thread(
                 self._do_mutate_files_sync,
@@ -3030,6 +3543,9 @@ class DetailView(ft.Container):
                 target_course_id,
                 intent,
                 selected_files,
+                cancel_event,
+                _marshaled_progress,
+                _marshaled_committing,
             )
             if not self._is_account_context_current(
                 account_generation, expected_epoch
@@ -3046,6 +3562,16 @@ class DetailView(ft.Container):
             if self._is_current_mutation_context(
                 generation, target_url, target_course_id
             ):
+                is_statement_required = (
+                    not result.ok
+                    and result.issue is not None
+                    and result.issue.code is SubmissionErrorCode.STATEMENT_NOT_ACCEPTED
+                )
+                if is_statement_required and result.partial:
+                    # Two-phase drafts=1 consent: draft already saved! Clear _selected_files immediately.
+                    self._selected_files.clear()
+                    self._file_list_col.controls.clear()
+                    self._file_list_col.visible = False
                 self._apply_mutation_result(
                     result, expected_account_epoch=expected_epoch
                 )
@@ -3054,6 +3580,30 @@ class DetailView(ft.Container):
                     self._file_list_col.controls.clear()
                     self._file_list_col.visible = False
                     self._upload_progress.value = 1.0
+                elif is_statement_required:
+                    stmt_text = getattr(result.issue, "statement_text", "") or ""
+                    if result.partial:
+                        saved_fp = (
+                            result.snapshot.fingerprint
+                            if result.snapshot is not None
+                            else self._submission_fingerprint
+                        )
+                        self._show_statement_consent_modal(
+                            stmt_text, ("finalize", saved_fp)
+                        )
+                    else:
+                        self._show_statement_consent_modal(
+                            stmt_text,
+                            (
+                                "mutate",
+                                operation,
+                                finalize,
+                                remove_identities,
+                                rename_identity,
+                                new_name,
+                                new_filepath,
+                            ),
+                        )
             elif result.snapshot is not None:
                 DetailView._notify_submission_status(
                     self,
@@ -3082,6 +3632,8 @@ class DetailView(ft.Container):
                         "Không thể đồng bộ bài nộp với Moodle.", C.CRITICAL
                     )
         finally:
+            if getattr(self, "_upload_cancel_event", None) is cancel_event:
+                self._upload_cancel_event = None
             if getattr(
                 self, "_account_generation", 0
             ) == account_generation and self._is_current_mutation_context(
@@ -3089,13 +3641,22 @@ class DetailView(ft.Container):
             ):
                 self._is_uploading = False
                 self._upload_progress.visible = False
+                cancel_btn = getattr(self, "_upload_cancel_btn", None)
+                if cancel_btn is not None:
+                    cancel_btn.visible = False
+                    cancel_btn.disabled = False
                 if self._is_account_context_current(
                     account_generation, expected_epoch
                 ):
                     self._render_submission_policy()
                     self._page.update()
 
-    async def _execute_finalize_submission(self):
+    async def _execute_finalize_submission(
+        self,
+        *,
+        accept_statement_override: bool | None = None,
+        expected_fingerprint_override: str | None = None,
+    ):
         client = self._get_client() if self._get_client else None
         data = self._current_data
         url = data.get("url", "")
@@ -3121,18 +3682,48 @@ class DetailView(ft.Container):
         telemetry_file_count = max(
             1, len(getattr(self, "_submitted_files", ()) or ())
         )
+        accepted = (
+            bool(accept_statement_override)
+            if accept_statement_override is not None
+            else (getattr(self._submission_statement, "value", False) is True)
+        )
+        expected_fp = (
+            expected_fingerprint_override
+            if expected_fingerprint_override is not None
+            else self._submission_fingerprint
+        )
         finalize_intent = FinalizeSubmissionIntent(
-            accept_statement=(
-                getattr(self._submission_statement, "value", False) is True
-            ),
-            expected_fingerprint=self._submission_fingerprint,
+            accept_statement=accepted,
+            expected_fingerprint=expected_fp,
         )
         self._is_uploading = True
         self._upload_progress.visible = True
         self._upload_progress.value = None
-        self._show_upload_status("Đang đồng bộ với Moodle...", C.TEXT_SECONDARY)
+        cancel_btn = getattr(self, "_upload_cancel_btn", None)
+        if cancel_btn is not None:
+            cancel_btn.visible = False
+            cancel_btn.disabled = True
+        self._show_upload_status("Đang xác nhận & lưu bài trên Moodle...", C.TEXT_SECONDARY)
         self._render_submission_policy()
         self._page.update()
+        loop = asyncio.get_running_loop()
+
+        def _marshaled_committing() -> None:
+            def _apply() -> None:
+                if (
+                    not self._is_account_context_current(account_generation, expected_epoch)
+                    or not self._is_current_mutation_context(
+                        generation, target_url, target_course_id
+                    )
+                ):
+                    return
+                self._handle_upload_committing()
+
+            try:
+                loop.call_soon_threadsafe(_apply)
+            except RuntimeError:
+                pass
+
         try:
             result = await asyncio.to_thread(
                 self._do_finalize_submission_sync,
@@ -3140,6 +3731,7 @@ class DetailView(ft.Container):
                 target_url,
                 target_course_id,
                 finalize_intent,
+                _marshaled_committing,
             )
             if not self._is_account_context_current(
                 account_generation, expected_epoch
@@ -3159,6 +3751,19 @@ class DetailView(ft.Container):
                 )
                 if result.ok:
                     self._upload_progress.value = 1.0
+                elif (
+                    result.issue is not None
+                    and result.issue.code is SubmissionErrorCode.STATEMENT_NOT_ACCEPTED
+                ):
+                    stmt_text = getattr(result.issue, "statement_text", "") or ""
+                    saved_fp = (
+                        result.snapshot.fingerprint
+                        if result.snapshot is not None
+                        else self._submission_fingerprint
+                    )
+                    self._show_statement_consent_modal(
+                        stmt_text, ("finalize", saved_fp)
+                    )
             elif result.snapshot is not None:
                 DetailView._notify_submission_status(
                     self,
@@ -3223,12 +3828,33 @@ class DetailView(ft.Container):
         course_id: int | None,
         intent: FileMutationIntent,
         selected_files: tuple[SelectedSubmissionFile, ...] = (),
+        cancel_event: threading.Event | None = None,
+        on_progress: Any = None,
+        on_committing: Any = None,
     ) -> SubmissionMutationResult:
-        return self._submission_workflow(client).mutate_files(
-            self._submission_target(url, course_id),
-            intent,
-            selected_files=selected_files,
-        )
+        wf = self._submission_workflow(client)
+        mutate_fn = wf.mutate_files
+        kwargs: dict[str, Any] = {"selected_files": selected_files}
+        try:
+            params = inspect.signature(mutate_fn).parameters
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if has_var_kw or "on_progress" in params:
+                kwargs["on_progress"] = (
+                    on_progress if callable(on_progress) else self._handle_upload_progress
+                )
+            if has_var_kw or "cancel_event" in params:
+                kwargs["cancel_event"] = cancel_event
+            if has_var_kw or "on_committing" in params:
+                kwargs["on_committing"] = (
+                    on_committing
+                    if callable(on_committing)
+                    else self._handle_upload_committing
+                )
+        except (TypeError, ValueError):
+            pass
+        return mutate_fn(self._submission_target(url, course_id), intent, **kwargs)
 
     def _do_finalize_submission_sync(
         self,
@@ -3236,10 +3862,112 @@ class DetailView(ft.Container):
         url: str,
         course_id: int | None,
         intent: FinalizeSubmissionIntent,
+        on_committing: Any = None,
     ) -> SubmissionMutationResult:
-        return self._submission_workflow(client).finalize_submission(
-            self._submission_target(url, course_id), intent
-        )
+        wf = self._submission_workflow(client)
+        fin_fn = wf.finalize_submission
+        kwargs: dict[str, Any] = {}
+        try:
+            params = inspect.signature(fin_fn).parameters
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if has_var_kw or "on_committing" in params:
+                kwargs["on_committing"] = (
+                    on_committing
+                    if callable(on_committing)
+                    else self._handle_upload_committing
+                )
+        except (TypeError, ValueError):
+            pass
+        return fin_fn(self._submission_target(url, course_id), intent, **kwargs)
+
+    @staticmethod
+    def _save_download_unique_sync(safe_name: str, data: bytes) -> Path:
+        """Create Downloads dir and write ``data`` to a unique non-clobbering filename."""
+        downloads_dir = Path.home() / "Downloads"
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        base_path = Path(safe_name)
+        stem = base_path.stem or "submission_file"
+        suffix = base_path.suffix
+        open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        for counter in range(1000):
+            candidate_name = safe_name if counter == 0 else f"{stem} ({counter}){suffix}"
+            candidate = downloads_dir / candidate_name
+            try:
+                fd = os.open(os.fspath(candidate), open_flags, 0o600)
+            except FileExistsError:
+                continue
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+            except BaseException:
+                try:
+                    candidate.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            return candidate
+        raise FileExistsError(f"Could not allocate unique download filename for {safe_name}")
+
+    def _on_download_submitted_file(self, index: int) -> None:
+        """Download a submitted file via cookie session off the UI thread."""
+        if index < 0 or index >= len(self._submitted_files):
+            return
+        file_entry = self._submitted_files[index]
+        url = str(file_entry.get("url") or "").strip()
+        name = str(file_entry.get("name") or "file").strip() or "file"
+        if not url:
+            return
+        client = self._get_client() if self._get_client else None
+        if client is None or not callable(getattr(client, "download_session_file", None)):
+            self._open_url_in_app(url, name)
+            return
+        self._page.run_task(self._async_download_submitted_file, client, url, name)
+
+    async def _async_download_submitted_file(self, client: Any, url: str, name: str) -> None:
+        generation = self._view_generation
+        account_generation = getattr(self, "_account_generation", 0)
+        expected_epoch = self._effective_expected_account_epoch()
+        target_url = self._current_url
+
+        self._show_upload_status(f"Đang tải xuống {name}...", C.TEXT_SECONDARY)
+        self._page.update()
+        try:
+            data = await asyncio.to_thread(client.download_session_file, url)
+        except Exception:
+            data = None
+        if (
+            not self._is_account_context_current(account_generation, expected_epoch)
+            or self._view_generation != generation
+            or self._current_url != target_url
+        ):
+            return
+        if not data:
+            self._show_upload_status(f"Không thể tải tệp {name}.", C.CRITICAL)
+            self._page.update()
+            return
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name).strip(" .") or "submission_file"
+        try:
+            dest = await asyncio.to_thread(
+                DetailView._save_download_unique_sync, safe_name, data
+            )
+            if (
+                not self._is_account_context_current(account_generation, expected_epoch)
+                or self._view_generation != generation
+                or self._current_url != target_url
+            ):
+                return
+            self._show_upload_status(f"Đã tải xuống: {dest.name}", C.SAFE)
+        except Exception:
+            if (
+                not self._is_account_context_current(account_generation, expected_epoch)
+                or self._view_generation != generation
+                or self._current_url != target_url
+            ):
+                return
+            self._show_upload_status(f"Đã đọc tệp {safe_name} ({len(data)} bytes).", C.SAFE)
+        self._page.update()
 
     def _show_upload_status(self, text: str, color: str):
         """Hiện thông báo trạng thái upload."""
@@ -3649,6 +4377,24 @@ class DetailView(ft.Container):
         )
         self._replace_confirm_dialog.actions[1].bgcolor = C.WARNING
         self._replace_confirm_dialog.actions[1].color = C.ON_WARNING
+
+        # Draft warning, timelimit CTA, and statement/finalize modals
+        if getattr(self, "_draft_warning_banner", None) is not None:
+            self._draft_warning_banner.bgcolor = C.BG
+            self._draft_warning_banner.border = ft.Border.all(1, C.WARNING)
+        if getattr(self, "_timelimit_remaining_banner", None) is not None:
+            self._timelimit_remaining_banner.bgcolor = C.BG
+            self._timelimit_remaining_banner.border = ft.Border.all(1, C.WARNING)
+        if getattr(self, "_timelimit_webview_btn", None) is not None:
+            self._timelimit_webview_btn.bgcolor = C.ACCENT
+        if getattr(self, "_save_draft_btn", None) is not None:
+            self._save_draft_btn.bgcolor = C.SURFACE
+            self._save_draft_btn.border = ft.Border.all(1, C.WARNING)
+        if getattr(self, "_statement_confirm_dialog", None) is not None:
+            self._statement_confirm_dialog.bgcolor = C.SURFACE
+            self._statement_confirm_text.color = C.TEXT_PRIMARY
+        if getattr(self, "_finalize_confirm_dialog", None) is not None:
+            self._finalize_confirm_dialog.bgcolor = C.SURFACE
 
         # Text Fields & Dropdowns (Edit metadata dialog)
         _edit_fields = [

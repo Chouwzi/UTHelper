@@ -1789,7 +1789,7 @@ class DataOrchestrator:
                     self._set_cached_detail(url, html_quiz_result, cache_generation)
                     return html_quiz_result
             else:
-                # On-demand HTML view.php detail parsing for Non-WS mode and THNN
+                # On-demand HTML view.php detail parsing (including assign prefetched_snapshot in 1 GET)
                 can_web_fn = getattr(target_client, "can_access_web_session", None)
                 if callable(can_web_fn) and bool(can_web_fn()):
                     html_result = self._fetch_detail_via_html(activity_data, target_client)
@@ -1797,7 +1797,7 @@ class DataOrchestrator:
                         self._set_cached_detail(url, html_result, cache_generation)
                         return html_result
 
-            logger.debug("Không lấy được chi tiết cho %s.", url)
+            logger.debug("WS/Web API không lấy được chi tiết cho %s.", url)
             return activity_data
         finally:
             if owned_inflight is not None:
@@ -1811,7 +1811,7 @@ class DataOrchestrator:
         activity_data: Dict[str, Any],
         target_client: Any,
     ) -> Optional[Dict[str, Any]]:
-        """On-demand HTML detail hydration from ``/mod/<mod>/view.php``."""
+        """On-demand HTML detail hydration from ``/mod/<mod>/view.php`` (1 GET)."""
         url = str(activity_data.get("url") or "").strip()
         if not url or not callable(getattr(target_client, "open_session_url", None)):
             return None
@@ -1862,11 +1862,65 @@ class DataOrchestrator:
         if parsed.get("time_limit"):
             details["time_limit"] = parsed["time_limit"]
 
-        result["details"] = details
         parsed_status = normalize_submission_status(parsed.get("submission_status"))
+        if modulename in {"assign", "assignment"}:
+            cmid = self._extract_cmid_from_activity(activity_data)
+            if cmid:
+                from core.moodle.submission_web_gateway import parse_assign_view_details
+
+                assign_parsed = parse_assign_view_details(
+                    html_text, final_url or url, int(cmid)
+                )
+                if assign_parsed.get("description_html") and not details.get("description_html"):
+                    details["description_html"] = assign_parsed["description_html"]
+                if assign_parsed.get("intro_attachments") and not details.get("intro_attachments"):
+                    details["intro_attachments"] = assign_parsed["intro_attachments"]
+                if assign_parsed.get("status_data"):
+                    existing_status_data = details.get("status_data")
+                    merged_status = (
+                        dict(existing_status_data)
+                        if isinstance(existing_status_data, dict)
+                        else {}
+                    )
+                    merged_status.update(assign_parsed["status_data"])
+                    details["status_data"] = merged_status
+                if assign_parsed.get("time_remaining_text"):
+                    details["time_remaining_text"] = assign_parsed["time_remaining_text"]
+                details["prefetched_snapshot"] = assign_parsed["prefetched_snapshot"]
+                assign_status = normalize_submission_status(
+                    assign_parsed.get("submission_status")
+                )
+                if assign_status != "unknown":
+                    parsed_status = assign_status
+
+        result["details"] = details
         if parsed_status != "unknown":
             result["submission_status"] = parsed_status
         return result
+
+    def _fetch_detail_via_web(self, activity_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Fetch assignment detail + prefetched SubmissionSnapshot in ONE GET view.php."""
+        url = str(activity_data.get("url") or "").strip()
+        if not url:
+            return None
+        if self._detail_module_name(activity_data) != "assign":
+            return None
+        is_thnn = self._is_thnn_activity(activity_data)
+        site_client = (
+            getattr(self, "thnn_client", None)
+            if is_thnn
+            else getattr(self, "client", None)
+        )
+        if site_client is None or not callable(getattr(site_client, "open_session_url", None)):
+            return None
+        can_access = getattr(site_client, "can_access_web_session", None)
+        if callable(can_access):
+            try:
+                if not can_access():
+                    return None
+            except Exception:
+                return None
+        return self._fetch_detail_via_html(activity_data, site_client)
     
     def _fetch_detail_via_ws(self, activity_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Lấy chi tiết bài tập qua WS API - không cần session, không kick browser."""

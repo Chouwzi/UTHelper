@@ -35,6 +35,7 @@ _ERROR_MESSAGES = {
     SubmissionErrorCode.LOCAL_FILE_READ_FAILED: "Không thể đọc an toàn file đã chọn.",
     SubmissionErrorCode.DRAFT_ALLOCATION_FAILED: "Moodle không thể tạo vùng lưu tạm.",
     SubmissionErrorCode.UPLOAD_FAILED: "Không thể tải một file lên Moodle.",
+    SubmissionErrorCode.UPLOAD_CANCELLED: "Đã hủy tải tệp lên Moodle.",
     SubmissionErrorCode.SAVE_REJECTED: "Moodle từ chối lưu bài nộp.",
     SubmissionErrorCode.REMOVE_REJECTED: (
         "Moodle từ chối xóa toàn bộ bài nộp. Hãy đăng nhập lại và thử lại."
@@ -91,10 +92,12 @@ class SubmissionUiPolicy:
     @classmethod
     def from_snapshot(cls, snapshot: SubmissionSnapshot) -> SubmissionUiPolicy:
         editable = snapshot.is_editable
+        timelimit_gated = bool(getattr(snapshot, "has_timelimit_gate", False))
         file_editable = (
             editable
             and snapshot.file_submission_enabled
             and not snapshot.team_submission
+            and not timelimit_gated
         )
         reason = ""
         if snapshot.locked:
@@ -105,6 +108,11 @@ class SubmissionUiPolicy:
             reason = "Moodle hiện không cho phép nộp bài này."
         elif not snapshot.can_edit:
             reason = "Bạn không có quyền chỉnh sửa bài nộp này trên Moodle."
+        elif timelimit_gated:
+            reason = (
+                "Bài tập có giới hạn thời gian làm bài — "
+                "Mở trên WebView để bắt đầu tính giờ"
+            )
         elif snapshot.team_submission:
             reason = (
                 "Bài nộp nhóm chỉ được chỉnh sửa trong trình duyệt để bảo vệ "
@@ -117,6 +125,7 @@ class SubmissionUiPolicy:
         show_finalize = (
             editable
             and not snapshot.team_submission
+            and not timelimit_gated
             and snapshot.submission_drafts
             and snapshot.can_submit
         )

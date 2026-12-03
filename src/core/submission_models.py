@@ -95,6 +95,11 @@ class SubmissionSnapshot:
     due_date: int = 0
     cutoff_date: int = 0
     allows_submissions_from_date: int = 0
+    has_exact_file_sizes: bool = True
+    view_revision: str = ""
+    has_timelimit_gate: bool = False
+    time_remaining_text: str = ""
+    can_remove: bool = False
 
     @property
     def is_editable(self) -> bool:
@@ -144,6 +149,10 @@ class SubmissionSnapshot:
                 for f in self.remote_files
             ),
         }
+        if self.submission_modified_time == 0 and self.view_revision:
+            payload["view_revision"] = self.view_revision
+        if self.has_timelimit_gate:
+            payload["has_timelimit_gate"] = True
         return sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
 
 
