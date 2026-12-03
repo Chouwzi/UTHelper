@@ -1391,6 +1391,36 @@ def test_detail_view_notify_submission_status_forwards_site_cmid_course_id_for_u
         "thnn", 201, 601, True
     )
 
+    # Cross-card isolation: after navigating to card B, background completion for card A
+    # must NEVER inherit card B's site_identity/course_id/cmid.
+    captured_bg: list[tuple] = []
+
+    def _capture_cb(
+        url,
+        status,
+        expected_account_epoch=None,
+        *,
+        site_identity="",
+        cmid=0,
+        course_id=None,
+    ):
+        captured_bg.append((url, status, expected_account_epoch, site_identity, cmid, course_id))
+
+    dv._on_status_changed = _capture_cb
+    dv._current_url = "https://courses.ut.edu.vn/mod/assign/view.php?id=999"
+    dv._current_data = {
+        "url": "https://courses.ut.edu.vn/mod/assign/view.php?id=999",
+        "site_identity": "courses",
+        "cmid": 999,
+        "course_id": 999,
+    }
+    dv._notify_submission_status(snap, thnn_url, expected_account_epoch=2, course_id=201)
+    dv._notify_submission_status(snap, thnn_url, expected_account_epoch=2)
+    assert captured_bg == [
+        (thnn_url, "Đã nộp", 2, "", 0, 201),
+        (thnn_url, "Đã nộp", 2, "", 0, None),
+    ]
+
     # Backward compat: 2-arg callback still works without TypeError
     legacy_calls: list[tuple[str, str]] = []
     dv._on_status_changed = lambda u, s: legacy_calls.append((u, s))

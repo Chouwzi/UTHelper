@@ -2317,9 +2317,11 @@ class DetailView(ft.Container):
         target_url: str,
         *,
         expected_account_epoch: int | None = None,
+        course_id: int | None = None,
     ):
         status = DetailView._map_submission_status(snapshot.raw_status)
-        if target_url == self._current_url:
+        same_target = target_url == self._current_url
+        if same_target:
             self._last_server_status = status
             self._current_data["submission_status"] = status
         if status and self._on_status_changed and target_url:
@@ -2328,22 +2330,28 @@ class DetailView(ft.Container):
                 if expected_account_epoch is not None
                 else DetailView._effective_expected_account_epoch(self)
             )
-            cur_data = self._current_data if isinstance(self._current_data, Mapping) else {}
+            # Only read _current_data when target_url still matches the displayed card;
+            # background completions after navigating away must never inherit the new card's metadata.
+            cur_data = (
+                self._current_data
+                if (same_target and isinstance(self._current_data, Mapping))
+                else {}
+            )
             site_identity = str(cur_data.get("site_identity") or "").strip()
             raw_cmid = getattr(snapshot, "cmid", None) or cur_data.get("cmid")
             try:
                 cmid = int(raw_cmid) if raw_cmid is not None and not isinstance(raw_cmid, bool) else 0
             except (TypeError, ValueError):
                 cmid = 0
-            raw_cid = cur_data.get("course_id")
+            raw_cid = course_id if course_id is not None else cur_data.get("course_id")
             try:
-                course_id = (
+                resolved_course_id = (
                     int(raw_cid)
                     if raw_cid is not None and not isinstance(raw_cid, bool) and int(raw_cid) > 0
                     else None
                 )
             except (TypeError, ValueError):
-                course_id = None
+                resolved_course_id = None
 
             call_kwargs: dict[str, Any] = {}
             try:
@@ -2359,8 +2367,8 @@ class DetailView(ft.Container):
                     call_kwargs["site_identity"] = site_identity
                 if cmid > 0 and (has_var_kw or "cmid" in params):
                     call_kwargs["cmid"] = cmid
-                if course_id is not None and (has_var_kw or "course_id" in params):
-                    call_kwargs["course_id"] = course_id
+                if resolved_course_id is not None and (has_var_kw or "course_id" in params):
+                    call_kwargs["course_id"] = resolved_course_id
             except (TypeError, ValueError):
                 call_kwargs = {}
 
@@ -2721,6 +2729,7 @@ class DetailView(ft.Container):
                     result.snapshot,
                     target_url,
                     expected_account_epoch=expected_epoch,
+                    course_id=target_course_id,
                 )
         except Exception as exc:
             logger.error("Submission mutation failed unexpectedly")
@@ -2825,6 +2834,7 @@ class DetailView(ft.Container):
                     result.snapshot,
                     target_url,
                     expected_account_epoch=expected_epoch,
+                    course_id=target_course_id,
                 )
         except Exception as exc:
             logger.error("Submission finalization failed unexpectedly")
