@@ -1681,10 +1681,24 @@ class QuizPlayerView(ft.Container):
         self._session_cleaner = cleaner
         return cleaner
 
-    async def clear_persisted_sessions(self) -> bool:
-        """Purge stored Windows WebView2 profiles or mobile cookies/storage."""
-        if self.visible or self._player is not None:
+    async def clear_persisted_sessions(self, *, force: bool = False) -> bool:
+        """Purge stored Windows WebView2 profiles or mobile cookies/storage.
+
+        When ``force=True`` (logout / account-switch wipe), tears down any active
+        quiz player first and forces disposal of cached WebView2 environments and
+        shared mobile ``CookieManager`` storage deterministically.
+        """
+        if not force and (self.visible or self._player is not None):
             return False
+        if force and (self.visible or self._player is not None):
+            for close_attr in ("force_close", "close"):
+                close_fn = getattr(self, close_attr, None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                    break
         cleaner = self._session_cleaner
         if cleaner is None:
             cleaner = self._ensure_session_cleaner()
@@ -1695,6 +1709,11 @@ class QuizPlayerView(ft.Container):
         if not callable(clear_method):
             return False
         try:
+            if force:
+                try:
+                    return bool(await clear_method(force=True))
+                except TypeError:
+                    return bool(await clear_method())
             return bool(await clear_method())
         except Exception:
             return False

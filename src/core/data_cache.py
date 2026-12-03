@@ -74,6 +74,12 @@ class DataCache:
             self._cache_path = cache_dir / f"activities_cache_{digest}.json"
         else:
             self._cache_path = self._legacy_cache_path
+        self._last_saved_at: Optional[str] = None
+
+    @property
+    def last_saved_at(self) -> Optional[str]:
+        """ISO timestamp committed by the most recent successful ``save_server_snapshot``."""
+        return self._last_saved_at
 
     def _read_payload(self) -> dict:
         from core.safe_file_io import SafeFileIO
@@ -146,9 +152,14 @@ class DataCache:
             logger.warning("Không thể đọc data cache: %s", exc)
             return ActivitySnapshot()
 
-    def _write(self, activities: List[Dict[str, Any]], *, server_sync: bool) -> bool:
+    def _write(
+        self,
+        activities: List[Dict[str, Any]],
+        *,
+        server_sync: bool,
+    ) -> tuple[bool, Optional[str]]:
         if self._is_logged_out:
-            return False
+            return False, None
         from core.safe_file_io import SafeFileIO
 
         now = _utc_now_iso()
@@ -175,21 +186,38 @@ class DataCache:
             }
 
         try:
-            written = SafeFileIO.write_json_atomic(self._cache_path, build_payload)
+            written = bool(SafeFileIO.write_json_atomic(self._cache_path, build_payload))
             if written:
+                if server_sync:
+                    self._last_saved_at = now
                 logger.debug("Lưu cache %d activities", len(activities))
-            return bool(written)
+                return True, now
+            return False, None
         except Exception as exc:
             logger.warning("Không thể lưu data cache: %s", exc)
-            return False
+            return False, None
 
-    def save_server_snapshot(self, activities: List[Dict[str, Any]]) -> bool:
-        """Commit an authoritative successful Moodle fetch."""
-        return self._write(activities, server_sync=True)
+    def save_server_snapshot(
+        self,
+        activities: List[Dict[str, Any]],
+        *,
+        return_saved_at: bool = False,
+    ) -> bool | Optional[str]:
+        """Commit an authoritative successful Moodle fetch.
+
+        When ``return_saved_at=True``, returns the committed ISO timestamp string
+        directly on success (or ``None`` on failure) so callers avoid a second
+        JSON disk read just to extract ``last_successful_sync_at``.
+        """
+        ok, saved_at = self._write(activities, server_sync=True)
+        if return_saved_at:
+            return saved_at if ok else None
+        return ok
 
     def save_local_activities(self, activities: List[Dict[str, Any]]) -> bool:
         """Persist a local mutation without making the server cursor fresher."""
-        return self._write(activities, server_sync=False)
+        ok, _ = self._write(activities, server_sync=False)
+        return ok
 
     def record_failed_attempt(self, error: str) -> bool:
         """Record diagnostics while preserving the last good activity snapshot."""

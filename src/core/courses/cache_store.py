@@ -329,8 +329,59 @@ class CourseCacheStore:
         payload = SafeFileIO.read_json_safe(target, dict)
         return dict(payload) if isinstance(payload, dict) else {}
 
+    def peek_cached_catalog(self) -> Optional[CatalogCacheSnapshot]:
+        """Return the RAM-cached catalog snapshot with zero disk I/O or stat syscalls."""
+        with self._state_lock:
+            mem = self._mem_catalog
+            if mem is not None and mem[0] == self._catalog_path:
+                return mem[2]
+            return None
+
+    def peek_cached_course_detail(
+        self, source: CourseSource, course_id: int
+    ) -> Optional[CourseDetailSnapshot]:
+        """Return the RAM-cached course detail snapshot with zero disk I/O or stat syscalls."""
+        valid_source = _validate_source(source)
+        valid_id = _validate_course_id(course_id)
+        with self._state_lock:
+            detail_path = (
+                self._dir / f"course_tree_{valid_source}_{valid_id}_{self._digest}.json"
+            )
+            cached_mem = self._mem_details.get(detail_path)
+            if cached_mem is not None and detail_path.name.endswith(f"_{self._digest}.json"):
+                self._mem_details.move_to_end(detail_path)
+                return cached_mem[1]
+            return None
+
+    def _snapshot_from_catalog_payload(
+        self, payload: dict[str, Any]
+    ) -> CatalogCacheSnapshot:
+        raw_specs = payload.get("portal_course_specs")
+        portal_specs = [
+            {
+                "maHocPhan": str(item.get("maHocPhan") or ""),
+                "tenMonHoc": str(item.get("tenMonHoc") or ""),
+                "soTinChi": max(0, _safe_int(item.get("soTinChi"), 0)),
+            }
+            for item in (raw_specs if isinstance(raw_specs, list) else ())
+            if isinstance(item, dict)
+        ]
+        return CatalogCacheSnapshot(
+            courses=_parse_dict_items(payload.get("courses"), _summary_from_dict),
+            pinned_keys=_string_list(payload.get("pinned_keys")),
+            unseen_keys=_string_list(payload.get("unseen_keys")),
+            recent_items=_parse_dict_items(payload.get("recent_items"), _recent_from_dict),
+            catalog_synced_at=_safe_int(payload.get("catalog_synced_at"), 0),
+            current_term_label=str(payload.get("current_term_label") or ""),
+            portal_course_specs=portal_specs,
+        )
+
     def _write_catalog_payload(
-        self, payload: dict[str, Any], catalog_path: Optional[Path] = None
+        self,
+        payload: dict[str, Any],
+        catalog_path: Optional[Path] = None,
+        *,
+        expected_generation: Optional[int] = None,
     ) -> bool:
         target = catalog_path if catalog_path is not None else self._catalog_path
         payload["version"] = self.SCHEMA_VERSION
@@ -340,6 +391,14 @@ class CourseCacheStore:
         if not SafeFileIO.write_json_atomic(target, payload):
             logger.warning("Failed to persist courses catalog cache: %s", target)
             return False
+        post_sig = self._stat_sig(target)
+        if post_sig is not None:
+            snap = self._snapshot_from_catalog_payload(payload)
+            with self._state_lock:
+                if self._catalog_path == target and (
+                    expected_generation is None or self._generation == expected_generation
+                ):
+                    self._mem_catalog = (target, post_sig, snap)
         return True
 
     def load_catalog(self) -> CatalogCacheSnapshot:
@@ -369,25 +428,7 @@ class CourseCacheStore:
                         self._mem_catalog = None
                 return CatalogCacheSnapshot()
 
-            raw_specs = payload.get("portal_course_specs")
-            portal_specs = [
-                {
-                    "maHocPhan": str(item.get("maHocPhan") or ""),
-                    "tenMonHoc": str(item.get("tenMonHoc") or ""),
-                    "soTinChi": max(0, _safe_int(item.get("soTinChi"), 0)),
-                }
-                for item in (raw_specs if isinstance(raw_specs, list) else ())
-                if isinstance(item, dict)
-            ]
-            snap = CatalogCacheSnapshot(
-                courses=_parse_dict_items(payload.get("courses"), _summary_from_dict),
-                pinned_keys=_string_list(payload.get("pinned_keys")),
-                unseen_keys=_string_list(payload.get("unseen_keys")),
-                recent_items=_parse_dict_items(payload.get("recent_items"), _recent_from_dict),
-                catalog_synced_at=_safe_int(payload.get("catalog_synced_at"), 0),
-                current_term_label=str(payload.get("current_term_label") or ""),
-                portal_course_specs=portal_specs,
-            )
+            snap = self._snapshot_from_catalog_payload(payload)
             post_sig = self._stat_sig(catalog_path)
             if post_sig is not None:
                 with self._state_lock:
@@ -428,7 +469,9 @@ class CourseCacheStore:
                     existing["current_term_label"] = str(current_term_label)
                 if portal_course_specs is not None:
                     existing["portal_course_specs"] = list(portal_course_specs)
-                return self._write_catalog_payload(existing, catalog_path)
+                return self._write_catalog_payload(
+                    existing, catalog_path, expected_generation=expected_generation
+                )
 
     def _update_catalog_string_list(
         self,

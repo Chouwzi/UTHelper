@@ -240,8 +240,8 @@ def get_card_countdown(data: dict) -> tuple:
                     cd_text = f"Còn {mins_left} phút nộp muộn"
                 progress_val = min(remaining_s / (7 * 86400), 1.0)
             else:
-                cd_text = "Còn nộp muộn"
-                progress_val = 0.0
+                cd_text = "Cho phép nộp muộn"
+                progress_val = None
             return cd_text, False, C.WARNING, progress_val
 
         cd_text, _ = get_countdown(deadline_str, act_type)

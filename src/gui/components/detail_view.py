@@ -25,8 +25,10 @@ from gui.core.utils import (
     format_deadline,
     get_card_countdown,
     get_urgency_badge,
+    is_late_submission_active,
     is_uth_lms_url,
 )
+from gui.components.courses._shared import build_assignment_loading_skeleton
 from gui.components.detail.submitted_files_table import build_submitted_files_ui
 from gui.components.detail.submission_presenter import (
     SubmissionUiPolicy,
@@ -533,7 +535,7 @@ class DetailView(ft.Container):
         self._opentime_txt  = ft.Text("", size=13, color=C.TEXT_PRIMARY)
         self._cutoff_txt    = ft.Text("", size=13, color=C.WARNING)
         self._loading_bar   = ft.ProgressBar(color=C.ACCENT, bgcolor=C.BORDER,
-                                             visible=False)
+                                             bar_height=2, visible=False)
         self._error_banner = ft.Container(
             content=ft.Row(controls=[
                 ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, size=14, color=C.WARNING),
@@ -1150,6 +1152,105 @@ class DetailView(ft.Container):
             if btn is not None:
                 btn.visible = False
 
+    @staticmethod
+    def _format_elapsed_short(elapsed_seconds: float) -> str:
+        secs = max(60, int(elapsed_seconds))
+        days = secs // 86400
+        hours = (secs % 86400) // 3600
+        mins = (secs % 3600) // 60
+        if days >= 1:
+            return f"{days} ngày" if hours == 0 else f"{days} ngày {hours} giờ"
+        if hours >= 1:
+            return f"{hours} giờ" if mins == 0 else f"{hours} giờ {mins} phút"
+        return f"{max(1, mins)} phút"
+
+    @staticmethod
+    def _is_late_allowed_without_cutoff(data: Mapping[str, Any]) -> tuple[bool, str]:
+        from datetime import datetime as _dt
+        from core.time_utils import parse_datetime
+
+        deadline_str = str(data.get("deadline") or "")
+        if not deadline_str:
+            return False, ""
+        cutoff_dt = DetailView._parse_cutoff_datetime(
+            data.get("cutoff_date") or data.get("cutoffdate")
+        )
+        if cutoff_dt is not None:
+            return False, ""
+        now = _dt.now()
+        if not is_late_submission_active(dict(data), now):
+            return False, ""
+        deadline_dt = parse_datetime(deadline_str)
+        if deadline_dt is None:
+            return False, ""
+        elapsed = (now - deadline_dt).total_seconds()
+        if elapsed <= 0:
+            return False, ""
+        return True, DetailView._format_elapsed_short(elapsed)
+
+    def _apply_deadline_and_cutoff(self, data: Mapping[str, Any]) -> bool:
+        """Render deadline, countdown/late-status row, and cutoff row consistently."""
+        deadline_str = str(data.get("deadline") or "")
+        cd_text, _overdue, cd_color, _ = get_card_countdown(dict(data))
+        is_late_open, elapsed_short = DetailView._is_late_allowed_without_cutoff(data)
+
+        if is_late_open:
+            target_label = "Trạng thái hạn"
+            target_cd_text = f"Quá hạn {elapsed_short} · Vẫn cho nộp muộn"
+            target_cd_color = C.WARNING
+        else:
+            target_label = "Còn lại"
+            if deadline_str:
+                target_cd_text = cd_text or "Không xác định"
+                target_cd_color = cd_color if cd_text else C.TEXT_SECONDARY
+            else:
+                target_cd_text = cd_text or "Không giới hạn thời gian"
+                target_cd_color = cd_color if cd_text else C.TEXT_SECONDARY
+
+        changed = False
+        countdown_label = getattr(self, "_countdown_label", None)
+        if countdown_label is not None and countdown_label.value != target_label:
+            countdown_label.value = target_label
+            changed = True
+        if self._countdown_txt.value != target_cd_text:
+            self._countdown_txt.value = target_cd_text
+            changed = True
+        if self._countdown_txt.color != target_cd_color:
+            self._countdown_txt.color = target_cd_color
+            changed = True
+
+        deadline_ctrl = getattr(self, "_deadline_txt", None)
+        if deadline_ctrl is not None:
+            deadline_ctrl.value = (
+                (format_deadline(deadline_str) or "Không giới hạn")
+                if deadline_str
+                else "Không giới hạn"
+            )
+
+        cutoff_row = getattr(self, "_cutoff_row", None)
+        cutoff_txt = getattr(self, "_cutoff_txt", None)
+        if cutoff_row is not None and cutoff_txt is not None:
+            cutoff_dt = DetailView._parse_cutoff_datetime(
+                data.get("cutoff_date") or data.get("cutoffdate")
+            )
+            if is_late_open:
+                cutoff_txt.value = "Đang mở (Moodle không hiển thị giờ đóng)"
+                cutoff_row.visible = True
+            elif cutoff_dt is not None:
+                cutoff_txt.value = format_deadline(cutoff_dt.isoformat())
+                deadline_dt = None
+                if deadline_str:
+                    from core.time_utils import parse_datetime
+
+                    deadline_dt = parse_datetime(deadline_str)
+                cutoff_row.visible = bool(
+                    deadline_dt and abs((cutoff_dt - deadline_dt).total_seconds()) > 60
+                )
+            else:
+                cutoff_row.visible = False
+
+        return changed
+
     def show_loading(self, data: dict):
         if getattr(self, "_embedded_in_pane", False):
             if not DetailView._is_account_context_current(
@@ -1163,28 +1264,55 @@ class DetailView(ft.Container):
         # Navigation has already changed targets, so invalidate background
         # submission work and hide controls belonging to the previous item.
         self._view_generation += 1
+        prev_url = getattr(self, "_current_url", "")
+        next_url = str(data.get("url") or "")
+        details = data.get("details")
+        if not isinstance(details, Mapping):
+            details = {}
+        has_cached_details = bool(
+            details.get("description_html")
+            or details.get("description_markdown")
+            or details.get("status_data")
+            or details.get("quiz_info")
+            or details.get("attendance_records")
+        )
+        preserve_swr = bool(
+            next_url
+            and next_url == prev_url
+            and has_cached_details
+            and bool(self._content_col.controls)
+        )
+
         self._error_banner.visible = False
-        self._submission_area.visible = False
-        self._submitted_area.visible = False
-        self._open_btn.visible = False
-        DetailView._set_header_open_visible(self, False)
-        quiz_open_btn = getattr(self, "_quiz_open_btn", None)
-        if quiz_open_btn is not None:
-            quiz_open_btn.visible = False
-            quiz_open_btn.disabled = False
-        quiz_runtime_notice = getattr(self, "_quiz_runtime_notice", None)
-        if quiz_runtime_notice is not None:
-            quiz_runtime_notice.visible = False
-        quiz_auth_btn = getattr(self, "_quiz_auth_btn", None)
-        if quiz_auth_btn is not None:
-            quiz_auth_btn.visible = False
-        if hasattr(self, "_quiz_launch_target"):
-            self._quiz_launch_target = None
+        if not preserve_swr:
+            self._submission_area.visible = False
+            self._submitted_area.visible = False
+            self._open_btn.visible = False
+            DetailView._set_header_open_visible(self, False)
+            quiz_open_btn = getattr(self, "_quiz_open_btn", None)
+            if quiz_open_btn is not None:
+                quiz_open_btn.visible = False
+                quiz_open_btn.disabled = False
+            quiz_runtime_notice = getattr(self, "_quiz_runtime_notice", None)
+            if quiz_runtime_notice is not None:
+                quiz_runtime_notice.visible = False
+            quiz_auth_btn = getattr(self, "_quiz_auth_btn", None)
+            if quiz_auth_btn is not None:
+                quiz_auth_btn.visible = False
+            if hasattr(self, "_quiz_launch_target"):
+                self._quiz_launch_target = None
         self._title_text.value  = data.get("title", "Đang tải...")
         self._course_text.value = clean_course_name(data.get("course", ""))
-        self._current_url       = data.get("url", "")
+        self._current_url       = next_url
         self._current_data      = data
-        self._content_col.controls.clear()
+        if not preserve_swr:
+            self._content_col.controls.clear()
+            if not getattr(self, "_embedded_in_pane", False):
+                self._content_col.controls.append(
+                    build_assignment_loading_skeleton(
+                        title=str(data.get("title") or ""),
+                    )
+                )
         self._loading_bar.visible = True
 
         badge_text, badge_color = get_urgency_badge(data.get("urgency", "safe"))
@@ -1197,41 +1325,14 @@ class DetailView(ft.Container):
         self._badge_ctrl.border_radius = 6
         self._badge_ctrl.visible = True
 
-        deadline_str = str(data.get("deadline") or "")
-        cd_text, overdue, cd_color, _ = get_card_countdown(data)
-        if deadline_str:
-            self._countdown_txt.value = cd_text or "Không xác định"
-            self._countdown_txt.color = cd_color if cd_text else C.TEXT_SECONDARY
-            self._deadline_txt.value = format_deadline(deadline_str) or "Không giới hạn"
-        else:
-            self._countdown_txt.value = cd_text or "Không giới hạn thời gian"
-            self._countdown_txt.color = cd_color if cd_text else C.TEXT_SECONDARY
-            self._deadline_txt.value = "Không giới hạn"
+        self._apply_deadline_and_cutoff(data)
 
-        details = data.get("details")
-        if not isinstance(details, Mapping):
-            details = {}
         open_time_str = DetailView._coerce_open_time_str(details.get("open_time"))
         if open_time_str:
             self._opentime_txt.value = format_deadline(open_time_str)
             self._opentime_row.visible = True
         else:
             self._opentime_row.visible = False
-
-        # Cutoff date display
-        cutoff_dt = DetailView._parse_cutoff_datetime(data.get("cutoff_date"))
-        if cutoff_dt is not None:
-            self._cutoff_txt.value = format_deadline(cutoff_dt.isoformat())
-            deadline_dt = None
-            if deadline_str:
-                from core.time_utils import parse_datetime
-
-                deadline_dt = parse_datetime(deadline_str)
-            self._cutoff_row.visible = bool(
-                deadline_dt and abs((cutoff_dt - deadline_dt).total_seconds()) > 60
-            )
-        else:
-            self._cutoff_row.visible = False
 
         self.visible = True
         # Hàm gọi chịu trách nhiệm page.update() tránh việc gọi thừa
@@ -1242,14 +1343,7 @@ class DetailView(ft.Container):
         deadline_str = data.get("deadline", "")
         if not deadline_str:
             return False
-        countdown, overdue, color, _ = get_card_countdown(data)
-        changed = (
-            self._countdown_txt.value != countdown
-            or self._countdown_txt.color != color
-        )
-        self._countdown_txt.value = countdown
-        self._countdown_txt.color = color
-        return changed
+        return DetailView._apply_deadline_and_cutoff(self, data)
 
     def update_detail(self, data: dict):
         if getattr(self, "_embedded_in_pane", False):
@@ -1299,16 +1393,7 @@ class DetailView(ft.Container):
         self._badge_ctrl.border_radius = 6
         self._badge_ctrl.visible = True
 
-        deadline_str = str(data.get("deadline") or "")
-        cd_text, _, cd_color, _ = get_card_countdown(data)
-        if deadline_str:
-            self._deadline_txt.value = format_deadline(deadline_str) or "Không giới hạn"
-            self._countdown_txt.value = cd_text or "Không xác định"
-            self._countdown_txt.color = cd_color if cd_text else C.TEXT_SECONDARY
-        else:
-            self._deadline_txt.value = "Không giới hạn"
-            self._countdown_txt.value = cd_text or "Không giới hạn thời gian"
-            self._countdown_txt.color = cd_color if cd_text else C.TEXT_SECONDARY
+        self._apply_deadline_and_cutoff(data)
 
         # UX-8: Dynamic CTA based on submission status and type
         sub_status = data.get("submission_status", "unknown")
@@ -1551,21 +1636,8 @@ class DetailView(ft.Container):
             self._opentime_txt.value = "Không giới hạn"
         self._opentime_row.visible = True
 
-        # Cutoff date display in detail panel
-        cutoff_dt = DetailView._parse_cutoff_datetime(data.get("cutoff_date"))
-        deadline_str_raw = str(data.get("deadline") or "")
-        if cutoff_dt is not None:
-            self._cutoff_txt.value = format_deadline(cutoff_dt.isoformat())
-            deadline_dt = None
-            if deadline_str_raw:
-                from core.time_utils import parse_datetime
-
-                deadline_dt = parse_datetime(deadline_str_raw)
-            self._cutoff_row.visible = bool(
-                deadline_dt and abs((cutoff_dt - deadline_dt).total_seconds()) > 60
-            )
-        else:
-            self._cutoff_row.visible = False
+        # Cutoff date display in detail panel (already handled by _apply_deadline_and_cutoff)
+        self._apply_deadline_and_cutoff(data)
 
         # Trích xuất thông tin Tên môn học
         full_name = str(details.get("course_full_name") or "")
@@ -1745,10 +1817,16 @@ class DetailView(ft.Container):
                 self._content_col.controls.append(self._section("Điểm danh", att_rows))
 
         # Mô tả
+        precomputed_md = details.get("description_markdown")
         desc_html = details.get("description_html", "")
-        if desc_html:
+        if isinstance(precomputed_md, str):
+            desc_md = precomputed_md
+        elif desc_html:
             from gui.core.utils import html_to_markdown
             desc_md = html_to_markdown(desc_html)
+        else:
+            desc_md = ""
+        if desc_md:
             self._content_col.controls.append(self._section("Mô tả", [
                 ft.Container(
                     content=ft.Markdown(

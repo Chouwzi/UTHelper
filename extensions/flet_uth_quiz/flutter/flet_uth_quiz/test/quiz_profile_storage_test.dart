@@ -511,4 +511,54 @@ void main() {
     await Future.wait([cleanupBFuture, disposeInactiveFuture]);
     expect(events, ['deleteAllCookies_B', 'dispose:env#1']);
   });
+
+  test('disposeInactive with force: true disposes active mounts and clears activeProfilePaths for logout wipe', () async {
+    final root = await Directory.systemTemp.createTemp('uth_quiz_env_force_');
+    addTearDown(() async {
+      if (await root.exists()) {
+        await root.delete(recursive: true);
+      }
+    });
+
+    final activePaths = <String>{};
+    final cache = QuizWindowsEnvironmentCache<String>(
+      maxCachedEnvironments: 2,
+      activeProfilePaths: activePaths,
+    );
+    final disposed = <String>[];
+    final key = 'f' * 64;
+
+    final mounted = await cache.acquire(
+      key,
+      root,
+      createEnvironment: (_) async => 'env#mounted',
+      disposeEnvironment: (env) async => disposed.add(env),
+      markActiveMount: true,
+    );
+    expect(cache.activeMountCountFor(key), 1);
+    expect(activePaths, contains(normalizeProfilePath(mounted.profileDirectory.path)));
+
+    // Without force, active mount is preserved.
+    await cache.disposeInactive(
+      disposeEnvironment: (env) async => disposed.add(env),
+    );
+    expect(disposed, isEmpty);
+    expect(cache.containsKey(key), isTrue);
+
+    // With force: true (Red-Team #13 logout wipe), active mount is disposed and path released.
+    await cache.disposeInactive(
+      disposeEnvironment: (env) async => disposed.add(env),
+      force: true,
+    );
+    expect(disposed, ['env#mounted']);
+    expect(cache.isEmpty, isTrue);
+    expect(activePaths, isEmpty);
+
+    await sweepQuizProfileDirectories(
+      root,
+      activePaths: activePaths,
+      retryDelays: const [Duration(milliseconds: 1)],
+    );
+    expect(await mounted.profileDirectory.exists(), isFalse);
+  });
 }
