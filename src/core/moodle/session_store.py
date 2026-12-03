@@ -52,7 +52,7 @@ def _site_key_for_origin(origin: object) -> str:
     norm = normalize_origin(origin)
     if not norm:
         return ""
-    return _ORIGIN_TO_SITE_KEY.get(norm, norm)
+    return _ORIGIN_TO_SITE_KEY.get(norm, "")
 
 
 def _normalize_same_site(raw: object) -> str | None:

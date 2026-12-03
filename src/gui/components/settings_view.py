@@ -1817,16 +1817,22 @@ class SettingsView(ft.Container):
                         await cb_res
                 else:
                     prev_user = str(getattr(settings, "UTH_USERNAME", "") or "").strip()
+                    client_obj = getattr(self._orchestrator, "client", None)
                     settings.UTH_USERNAME = user
                     settings.UTH_PASSWORD = pwd
                     if is_demo_account(user):
                         settings.MOODLE_WS_TOKEN = ""
                         settings.MOODLE_WS_TOKEN_ORIGIN = ""
                         settings.MOODLE_WS_TOKEN_USERNAME = ""
+                        settings.MOODLE_SESSION = ""
+                        if prev_user.casefold() != user.strip().casefold() and callable(
+                            getattr(client_obj, "clear_session", None)
+                        ):
+                            client_obj.clear_session()
                     elif supports_persist:
                         client_origin = str(
                             getattr(
-                                getattr(self._orchestrator, "client", None),
+                                client_obj,
                                 "moodle_site_origin",
                                 "",
                             )
@@ -1841,15 +1847,19 @@ class SettingsView(ft.Container):
                             raw_owner.strip() if isinstance(raw_owner, str) else ""
                         )
                         clean_user = user.strip()
+                        account_changed = prev_user.casefold() != clean_user.casefold()
+                        if account_changed:
+                            settings.MOODLE_SESSION = ""
+                            if callable(getattr(client_obj, "clear_session", None)):
+                                client_obj.clear_session()
                         if (
-                            prev_user.casefold() != clean_user.casefold()
+                            account_changed
                             or not token_owner
                             or token_owner.casefold() != clean_user.casefold()
                         ):
                             settings.MOODLE_WS_TOKEN = ""
                             settings.MOODLE_WS_TOKEN_ORIGIN = ""
                             settings.MOODLE_WS_TOKEN_USERNAME = ""
-                    client_obj = getattr(self._orchestrator, "client", None)
                     can_web_session = bool(
                         callable(getattr(client_obj, "can_access_web_session", None))
                         and client_obj.can_access_web_session()

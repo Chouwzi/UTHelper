@@ -1086,3 +1086,281 @@ def test_settings_view_session_auth_persisted_flag_and_connection_test_redacts_s
     assert "Web Session" in output
     assert "42" in output
     assert "SUPER_SECRET_SESSKEY" not in output
+
+
+# ---------------------------------------------------------------------------
+# 7. Stage 1 Red-Team Regression Guards (#74 Findings #1-#4)
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_wrong_password_never_bypasses_auth_or_overwrites_stored_password(
+    monkeypatch,
+):
+    """Finding #1: client.login(active_user, 'WRONG_PW', force=False, persist=True)
+    must verify against Moodle, return False, and never overwrite settings.UTH_PASSWORD.
+    """
+    monkeypatch.setattr(settings, "UTH_USERNAME", "student_active")
+    monkeypatch.setattr(settings, "UTH_PASSWORD", "correct-pw")
+    monkeypatch.setattr(settings, "UTH_CREDENTIALS_ORIGIN", "https://courses.ut.edu.vn")
+
+    save_calls: list[bool] = []
+    monkeypatch.setattr(config, "save_settings", lambda: save_calls.append(True) or True)
+
+    gate = WsCapabilityGate(
+        default_disabled_origins=frozenset({"https://courses.ut.edu.vn"})
+    )
+    client = MoodleClient("https://courses.ut.edu.vn", ws_gate=gate)
+    client._sesskey = "alreadyActiveSk1"
+    client._session_owner = "student_active"
+    client._cookie_jar.set_cookie(_make_cookie("MoodleSession", "active_sess_cookie"))
+
+    login_posts: list[dict[str, str]] = []
+
+    def _reject_wrong_pw(path: str, *, data=None, timeout: float = 20):
+        del timeout
+        if path == "/login/index.php" and data is None:
+            return (
+                "https://courses.ut.edu.vn/login/index.php",
+                '<form><input name="logintoken" value="lt_auth"/></form>',
+            )
+        if path == "/login/index.php" and data is not None:
+            login_posts.append(dict(data))
+            if data.get("password") == "correct-pw":
+                return (
+                    "https://courses.ut.edu.vn/my/",
+                    '"sesskey":"verifiedSk2"',
+                )
+            return (
+                "https://courses.ut.edu.vn/login/index.php",
+                "<form>Invalid login</form>",
+            )
+        raise AssertionError(path)
+
+    monkeypatch.setattr(client, "_open_html", _reject_wrong_pw)
+
+    ok = client.login("student_active", "WRONG_PW", force=False, persist=True)
+    assert ok is False
+    assert len(login_posts) == 1
+    assert login_posts[0]["password"] == "WRONG_PW"
+    assert settings.UTH_PASSWORD == "correct-pw"
+    assert save_calls == []
+
+    # Direct login_session(active_user, 'WRONG_PW', force=False) also cannot short-circuit
+    client._sesskey = "alreadyActiveSk1"
+    client._session_owner = "student_active"
+    client._cookie_jar.set_cookie(_make_cookie("MoodleSession", "active_sess_cookie"))
+    assert client.login_session("student_active", "WRONG_PW", force=False) is False
+    assert len(login_posts) == 2
+
+
+def test_account_switch_clears_stale_moodle_session_before_save_settings(monkeypatch):
+    """Finding #2: switching user_A -> user_B must clear settings.MOODLE_SESSION
+    before save_settings() runs in both MoodleClient.login() and SettingsView._handle_test_login().
+    """
+    import gui.components.settings_view as settings_view_module
+    from gui.components.settings_view import SettingsView
+
+    # Part A: MoodleClient.login(persist=True) switching user_A -> user_B
+    monkeypatch.setattr(settings, "UTH_USERNAME", "user_A")
+    monkeypatch.setattr(settings, "UTH_PASSWORD", "pw_A")
+    monkeypatch.setattr(settings, "MOODLE_SESSION", '{"v":1,"o":"user_a","s":{"courses":{"v":"staleA"}}}')
+
+    session_at_save: list[str] = []
+    monkeypatch.setattr(
+        config,
+        "save_settings",
+        lambda: session_at_save.append(settings.MOODLE_SESSION) or True,
+    )
+
+    gate = WsCapabilityGate(
+        default_disabled_origins=frozenset({"https://courses.ut.edu.vn"})
+    )
+    client = MoodleClient("https://courses.ut.edu.vn", ws_gate=gate)
+
+    def _login_user_b(path: str, *, data=None, timeout: float = 20):
+        del timeout
+        tls_opener = getattr(client._get_open_session_meta_local(), "html_opener", None)
+        if path == "/login/index.php" and data is None:
+            return (
+                "https://courses.ut.edu.vn/login/index.php",
+                '<form><input name="logintoken" value="ltB"/></form>',
+            )
+        if path == "/login/index.php" and data is not None:
+            for h in getattr(tls_opener, "handlers", ()):
+                jar = getattr(h, "cookiejar", None)
+                if jar is not None:
+                    jar.set_cookie(_make_cookie("MoodleSession", "fresh_B_cookie"))
+            return (
+                "https://courses.ut.edu.vn/my/",
+                '<div data-user-id="88">"sesskey":"skUserB88"</div>',
+            )
+        raise AssertionError(path)
+
+    monkeypatch.setattr(client, "_open_html", _login_user_b)
+    assert client.login("user_B", "pw_B", force=True, persist=True) is True
+    assert session_at_save == [""]
+    assert settings.UTH_USERNAME == "user_B"
+
+    # Part B: SettingsView._handle_test_login() fallback switching user_A -> user_B
+    monkeypatch.setattr(settings, "UTH_USERNAME", "user_A")
+    monkeypatch.setattr(settings, "UTH_PASSWORD", "pw_A")
+    monkeypatch.setattr(settings, "MOODLE_SESSION", '{"v":1,"o":"user_a","s":{"courses":{"v":"staleA"}}}')
+    view_session_at_save: list[str] = []
+    monkeypatch.setattr(
+        settings_view_module,
+        "save_settings",
+        lambda: view_session_at_save.append(settings.MOODLE_SESSION) or True,
+    )
+    clear_session_mock = Mock()
+    fake_client = SimpleNamespace(
+        moodle_site_origin="https://courses.ut.edu.vn",
+        can_access_web_session=lambda: True,
+        clear_session=clear_session_mock,
+        login=lambda username=None, password=None, force=False, persist=True: True,
+    )
+    view = SettingsView.__new__(SettingsView)
+    view._orchestrator = SimpleNamespace(
+        client=fake_client,
+        is_logged_in=False,
+        get_cached_details_snapshot=lambda: {},
+    )
+    view._username_field = SimpleNamespace(value="user_B", disabled=False)
+    view._password_field = SimpleNamespace(value="pw_B", disabled=False)
+    view._test_login_btn = SimpleNamespace(disabled=False, text="", icon=None)
+    view._test_loading_bar = SimpleNamespace(visible=False)
+    view._test_login_status = SimpleNamespace(value="", color=None)
+    view._baseline_snapshot = None
+    view._demo_account_banner = SimpleNamespace(visible=False)
+    view._safe_update = lambda *_a, **_k: None
+
+    asyncio.run(view._handle_test_login(None))
+    assert view_session_at_save == [""]
+    clear_session_mock.assert_called_once_with()
+
+
+def test_remove_assignment_submission_returns_false_on_expired_or_confirm_post_redirect(
+    monkeypatch,
+):
+    """Finding #3: remove_assignment_submission must not return True if Moodle redirects
+    the confirm POST to /login/index.php or leaves action=removesubmissionconfirm.
+    """
+    monkeypatch.setattr(settings, "UTH_USERNAME", "student_rm")
+    monkeypatch.setattr(settings, "UTH_PASSWORD", "pw-rm")
+    monkeypatch.setattr(settings, "UTH_CREDENTIALS_ORIGIN", "https://courses.ut.edu.vn")
+
+    client = MoodleClient(COURSES_MOODLE_SITE.origin)
+    client._sesskey = "rmSk12345"
+    client._session_owner = "student_rm"
+    client._cookie_jar.set_cookie(_make_cookie("MoodleSession", "rm_cookie"))
+
+    confirm_html = (
+        '<form method="post" action="/mod/assign/view.php">'
+        '<input name="id" value="55">'
+        '<input name="action" value="removesubmission">'
+        '<input name="userid" value="42">'
+        '<input name="sesskey" value="rmSk12345">'
+        "</form>"
+    )
+    post_outcome = {"url": f"{COURSES_MOODLE_SITE.origin}/login/index.php", "html": "<form/>"}
+
+    def _fake_open_html(path: str, *, data=None, timeout: float = 20):
+        del timeout
+        if data is None and "removesubmissionconfirm" in path:
+            return (f"{COURSES_MOODLE_SITE.origin}{path}", confirm_html)
+        return (post_outcome["url"], post_outcome["html"])
+
+    monkeypatch.setattr(client, "_open_html", _fake_open_html)
+
+    # POST redirected to /login/index.php -> False
+    assert client.remove_assignment_submission(55, expected_user_id=42) is False
+
+    # POST stayed on removesubmissionconfirm -> False
+    post_outcome["url"] = (
+        f"{COURSES_MOODLE_SITE.origin}/mod/assign/view.php?id=55&action=removesubmissionconfirm"
+    )
+    assert client.remove_assignment_submission(55, expected_user_id=42) is False
+
+
+def test_optimistic_hydration_cold_call_ajax_api_foreign_origin_and_extended_scrubbing(
+    monkeypatch, caplog
+):
+    """Finding #4: cold call_ajax_api hydrates at 0 login RTT; session_store rejects foreign
+    origins; _scrub_url_secrets redacts MoodleSession and %3d-encoded tokens + debug logs.
+    """
+    from core.client import _scrub_url_secrets
+
+    # 4b: foreign origin rejected by MoodleSessionStore
+    backing = {"blob": ""}
+    store = MoodleSessionStore(
+        lambda: backing["blob"],
+        lambda mut, _u: backing.__setitem__("blob", mut(backing["blob"])) or True,
+    )
+    foreign_sess = PersistedSiteSession(
+        cookie_name="MoodleSession",
+        cookie_value="evil_val",
+        sesskey="evilSk",
+        saved_at=1764740000.0,
+    )
+    assert (
+        store.save_site_session("https://evil.example.com", "2251120001", foreign_sess)
+        is False
+    )
+    assert store.load_site_session("https://evil.example.com", "2251120001") is None
+    assert backing["blob"] == ""
+
+    # 4a: cold call_ajax_api hydrates from SessionStorePort with 0 login_session() calls
+    monkeypatch.setattr(settings, "UTH_USERNAME", "2251120088")
+    monkeypatch.setattr(settings, "UTH_PASSWORD", "pw-cold-ajax")
+    persisted = PersistedSiteSession(
+        cookie_name="MoodleSession",
+        cookie_value="cold_ajax_cookie_88",
+        sesskey="coldAjaxSk88",
+        user_id=88,
+        saved_at=time.time(),
+    )
+    assert (
+        store.save_site_session("https://courses.ut.edu.vn", "2251120088", persisted)
+        is True
+    )
+    client = MoodleClient("https://courses.ut.edu.vn", session_store=store)
+    monkeypatch.setattr(
+        client,
+        "login_session",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("Cold call_ajax_api must not login when persisted session exists")
+        ),
+    )
+    client._html_opener = SimpleNamespace(
+        open=lambda req, timeout=20: _FakeHttpResponse(
+            req.full_url,
+            json.dumps(
+                [
+                    {
+                        "index": 0,
+                        "error": True,
+                        "exception": {
+                            "errorcode": "requireloginerror",
+                            "message": "bad MoodleSession=leakCookie88 wantsurl=x%3Fsesskey%3DleakSk88%26ok%3D1",
+                        },
+                        "message": "token%3DleakTok88",
+                    }
+                ]
+            ).encode("utf-8"),
+        )
+    )
+
+    # 4c: debug log from call_ajax_api session error scrubs MoodleSession & %3D tokens
+    with caplog.at_level(logging.DEBUG, logger="core.client"):
+        resp = client.call_ajax_api("core_session_time_remaining")
+    assert isinstance(resp, dict) and resp.get("error") is True
+    assert "leakCookie88" not in caplog.text
+    assert "leakSk88" not in caplog.text
+    assert "leakTok88" not in caplog.text
+
+    scrubbed = _scrub_url_secrets(
+        "Cookie: MoodleSession=abc123; url=https://courses.ut.edu.vn/x?wantsurl=a%3Fsesskey%3DmySk99%26token%3DmyTok77"
+    )
+    assert "abc123" not in scrubbed
+    assert "mySk99" not in scrubbed
+    assert "myTok77" not in scrubbed
+    assert "%26" in scrubbed

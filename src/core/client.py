@@ -68,13 +68,13 @@ import sys as _sys
 logger = logging.getLogger(__name__)
 
 _SECRET_QUERY_PARAM_RE = re.compile(
-    r"(?i)\b(sesskey|wstoken|token|logintoken)=([^&\s'\"<>#]+)"
+    r"(?i)(?:^|(?<=[^a-z0-9_])|(?<=%3f)|(?<=%26)|(?<=%3b))(sesskey|wstoken|token|logintoken|moodlesession)(=|%3d)((?:(?!%26)[^&\s'\"<>#;])+)"
 )
 
 
 def _scrub_url_secrets(value: object) -> str:
-    """Redact sensitive Moodle query tokens (sesskey/token/wstoken/logintoken) from logs."""
-    return _SECRET_QUERY_PARAM_RE.sub(r"\1=<redacted>", str(value))
+    """Redact sensitive Moodle query/cookie tokens (sesskey/token/wstoken/logintoken/MoodleSession) from logs."""
+    return _SECRET_QUERY_PARAM_RE.sub(r"\1\2<redacted>", str(value))
 
 
 @dataclass
@@ -1401,6 +1401,32 @@ class MoodleClient:
                 self._cached_user_id_username = active_norm
             return True
 
+    def _maybe_hydrate_persisted_session(
+        self, *, require_sesskey: bool = True
+    ) -> bool:
+        """Attempt 0-RTT optimistic hydration from SessionStorePort once per account."""
+        if self._is_demo_mode() or getattr(self, "_session_store", None) is None:
+            return False
+        active_norm = self._clean_setting_str("UTH_USERNAME").casefold()
+        if not active_norm:
+            return False
+        should_hydrate = False
+        with self._get_lock("_session_lock", reentrant=True):
+            self._reset_session_if_account_changed()
+            already_ready = bool(
+                self._has_moodle_session_cookie()
+                and (self._sesskey if require_sesskey else True)
+            )
+            if (
+                not already_ready
+                and getattr(self, "_persisted_session_loaded_for", "") != active_norm
+            ):
+                self._persisted_session_loaded_for = active_norm
+                should_hydrate = True
+        if not should_hydrate:
+            return False
+        return self.hydrate_persisted_session()
+
     def clear_session(self) -> None:
         """Clear HTML cookies, sesskey, portal token, cached userid, and owning username.
 
@@ -1693,6 +1719,8 @@ class MoodleClient:
         if self._is_demo_mode() or not self.moodle_site_origin:
             return False
 
+        self._maybe_hydrate_persisted_session(require_sesskey=True)
+
         with self._get_lock("_session_lock", reentrant=True):
             self._reset_session_if_account_changed()
             entry_user = (
@@ -1858,6 +1886,8 @@ class MoodleClient:
 
         meta = self._get_open_session_meta_local()
         meta.last_cookie_export_error = ""
+        if ensure_login and not force_relogin:
+            self._maybe_hydrate_persisted_session(require_sesskey=False)
         action = "none"
         had_sesskey = False
         prev_shared_err = ""
@@ -2022,6 +2052,7 @@ class MoodleClient:
         path = self._resolve_same_origin_path(url)
         if self._is_demo_mode():
             raise RuntimeError("Demo mode is read-only")
+        self._maybe_hydrate_persisted_session(require_sesskey=True)
         with self._get_lock("_session_lock", reentrant=True):
             self._reset_session_if_account_changed()
             needs_login = not self._sesskey
@@ -2125,6 +2156,9 @@ class MoodleClient:
         }
         if body is not None and content_type:
             headers["Content-Type"] = content_type
+
+        if not path.startswith("/login/index.php"):
+            self._maybe_hydrate_persisted_session(require_sesskey=True)
 
         with self._get_lock("_session_lock", reentrant=True):
             self._reset_session_if_account_changed()
@@ -2265,6 +2299,7 @@ class MoodleClient:
                 raise RuntimeError("Moodle session login failed")
             resolved_url = urllib.parse.urljoin(f"{self.moodle_site_origin}/", path.lstrip("/"))
             return render_demo_session_html(resolved_url)
+        self._maybe_hydrate_persisted_session(require_sesskey=True)
         with self._get_lock("_session_lock", reentrant=True):
             self._reset_session_if_account_changed()
             needs_login = not self._sesskey
@@ -2560,12 +2595,18 @@ class MoodleClient:
                 self._record_session_login_error("")
                 return True
 
+        explicit_password_supplied = password is not None
+        stored_password = str(getattr(settings, "UTH_PASSWORD", "") or "")
         username = str(eff_user or "").strip()
         password = str(eff_pwd or "")
         norm_user = username.casefold()
+        must_verify_explicit = bool(
+            explicit_password_supplied
+            and (password != stored_password or norm_user != active_norm)
+        )
 
         def _is_session_already_fresh_for_stale() -> bool:
-            if stale_generation is None or quiz_lease is not None:
+            if must_verify_explicit or stale_generation is None or quiz_lease is not None:
                 return False
             cur_gen = int(getattr(self, "_session_generation", 0))
             if cur_gen <= stale_generation:
@@ -2578,6 +2619,7 @@ class MoodleClient:
 
         # SingleFlight fast-path: coalesce concurrent callers waiting on an in-flight login
         # or short-circuit if another thread already refreshed past ``stale_generation``.
+        # Never bypass verification when an explicit password differs from stored credentials.
         wait_flight: _InflightLogin | None = None
         with self._get_lock("_session_lock", reentrant=True):
             self._reset_session_if_account_changed(username)
@@ -2585,7 +2627,8 @@ class MoodleClient:
                 self._record_session_login_error("")
                 return True
             if (
-                not force
+                not must_verify_explicit
+                and not force
                 and stale_generation is None
                 and self._sesskey
                 and quiz_lease is None
@@ -2594,7 +2637,8 @@ class MoodleClient:
                 return True
             existing_flight = getattr(self, "_inflight_login", None)
             if (
-                existing_flight is not None
+                not must_verify_explicit
+                and existing_flight is not None
                 and quiz_lease is None
                 and existing_flight.user_norm == norm_user
                 and (existing_flight.require_sesskey or not require_sesskey)
@@ -2636,7 +2680,8 @@ class MoodleClient:
                     return True
 
                 if (
-                    not force
+                    not must_verify_explicit
+                    and not force
                     and stale_generation is None
                     and self._sesskey
                     and quiz_lease is None
@@ -2834,6 +2879,9 @@ class MoodleClient:
         no_auto_login = bool(getattr(meta, "ajax_no_auto_login", False))
         expected_gen = getattr(meta, "ajax_expected_gen", None)
 
+        if not no_auto_login and expected_gen is None:
+            self._maybe_hydrate_persisted_session(require_sesskey=True)
+
         with self._get_lock("_session_lock", reentrant=True):
             self._reset_session_if_account_changed()
             current_gen = int(getattr(self, "_session_generation", 0))
@@ -2923,8 +2971,8 @@ class MoodleClient:
                             logger.debug(
                                 "AJAX API session error (%s): %s - %s",
                                 function,
-                                resp.get("exception"),
-                                resp.get("message"),
+                                _scrub_url_secrets(resp.get("exception")),
+                                _scrub_url_secrets(resp.get("message")),
                             )
                             with self._get_lock("_session_lock", reentrant=True):
                                 if (
@@ -3042,22 +3090,10 @@ class MoodleClient:
                 for i in range(total_calls)
             ]
 
-        active_norm = self._clean_setting_str("UTH_USERNAME").casefold()
-        should_hydrate = False
-        with self._get_lock("_session_lock", reentrant=True):
-            self._reset_session_if_account_changed()
-            if (
-                not self._sesskey
-                and getattr(self, "_session_store", None) is not None
-                and active_norm
-                and getattr(self, "_persisted_session_loaded_for", "") != active_norm
-            ):
-                self._persisted_session_loaded_for = active_norm
-                should_hydrate = True
-        if should_hydrate:
-            self.hydrate_persisted_session()
+        self._maybe_hydrate_persisted_session(require_sesskey=True)
 
         with self._get_lock("_session_lock", reentrant=True):
+            self._reset_session_if_account_changed()
             needs_login = not self._sesskey
         if needs_login and not self.login_session():
             err_code = self._last_login_error or "login_failed"
@@ -3281,6 +3317,7 @@ class MoodleClient:
             )
         path = f"/grade/report/user/index.php?id={int(course_id)}"
         self.last_grade_report_error = ""
+        self._maybe_hydrate_persisted_session(require_sesskey=True)
         for attempt in range(2):
             with self._get_lock("_session_lock", reentrant=True):
                 self._reset_session_if_account_changed()
@@ -3899,7 +3936,7 @@ class MoodleClient:
         session_ok = self.login_session(
             username=clean_user,
             password=clean_pwd,
-            force=force,
+            force=bool(force or credentials_are_explicit),
             _persist_to_store=False,
         )
         if not session_ok:
@@ -3927,6 +3964,8 @@ class MoodleClient:
             if credentials_are_explicit:
                 settings.UTH_USERNAME = clean_user
                 settings.UTH_PASSWORD = clean_pwd
+            if start_active_norm != clean_norm:
+                settings.MOODLE_SESSION = ""
             settings.UTH_CREDENTIALS_ORIGIN = self.moodle_site_origin
             settings.MOODLE_WS_TOKEN = ""
             settings.MOODLE_WS_TOKEN_ORIGIN = ""
@@ -4038,7 +4077,10 @@ class MoodleClient:
             
             # Kiểm tra xem token hết hạn hoặc không hợp lệ
             if isinstance(result, dict) and result.get('errorcode') in ('invalidtoken', 'accessexception'):
-                logger.warning(f"WS token hết hạn hoặc không hợp lệ: {result.get('error', '')}")
+                logger.warning(
+                    "WS token hết hạn hoặc không hợp lệ: %s",
+                    _scrub_url_secrets(result.get('error', '')),
+                )
                 # Chỉ cho phép làm mới và gọi lại nếu phiên và tài khoản hiện hành không đổi
                 with self._get_lock("_session_lock", reentrant=True):
                     cur_gen = int(getattr(self, "_session_generation", 0))
@@ -4404,6 +4446,7 @@ class MoodleClient:
 
         target_url = url.strip()
         try:
+            self._maybe_hydrate_persisted_session(require_sesskey=True)
             with self._get_lock("_session_lock", reentrant=True):
                 self._reset_session_if_account_changed()
                 needs_login = not self._sesskey
@@ -4554,6 +4597,8 @@ class MoodleClient:
             self._record_session_login_error("quiz_session_active")
             return False
 
+        self._maybe_hydrate_persisted_session(require_sesskey=False)
+
         clean_norm = str(username).strip().casefold()
         with self._get_lock("_session_lock", reentrant=True):
             self._reset_session_if_account_changed(username)
@@ -4635,7 +4680,19 @@ class MoodleClient:
                     return False
             if before_commit is not None and not before_commit():
                 return False
-            self._open_html(action_url, data=remove_fields)
+            post_final_url, post_html = self._open_html(action_url, data=remove_fields)
+            if self._is_html_session_expired(post_final_url, post_html):
+                return False
+            parsed_post = urllib.parse.urlsplit(post_final_url)
+            if parsed_post.path != "/mod/assign/view.php":
+                return False
+            post_actions = [
+                val
+                for key, val in urllib.parse.parse_qsl(parsed_post.query)
+                if key == "action"
+            ]
+            if "removesubmissionconfirm" in post_actions:
+                return False
             return True
         except Exception as exc:
             logger.warning(
@@ -4665,7 +4722,7 @@ class MoodleClient:
             return True
         
         if isinstance(result, dict) and 'exception' in result:
-            logger.error("Xóa file lỗi: %s", result.get('message', ''))
+            logger.error("Xóa file lỗi: %s", _scrub_url_secrets(result.get('message', '')))
         return False
 
     def get_portal_token(self, username: str = None, password: str = None) -> str:
@@ -4705,7 +4762,10 @@ class MoodleClient:
                 logger.info("Lấy Portal JWT token thành công.")
                 return token
             elif data:
-                logger.warning(f"Portal login không thành công: {data.get('message')}")
+                logger.warning(
+                    "Portal login không thành công: %s",
+                    _scrub_url_secrets(data.get('message')),
+                )
         except Exception as e:
             logger.error("Lỗi khi lấy Portal token: %s", _scrub_url_secrets(e))
         return ""
