@@ -1342,14 +1342,33 @@ class DataOrchestrator:
                 cache_generation = self._detail_cache_generation
 
         try:
-            # WS API (stateless, không kick browser)
-            if settings.MOODLE_WS_TOKEN or (
-                is_demo_account(getattr(settings, "UTH_USERNAME", ""))
-                and bool(
-                    getattr(
-                        getattr(self, "client", None),
-                        "has_site_credentials",
-                        False,
+            # WS API (stateless, không kick browser) — chỉ dùng khi WS khả dụng
+            courses_cli = getattr(self, "client", None)
+            ws_gate = (
+                getattr(courses_cli, "ws_gate", None)
+                if courses_cli is not None
+                else None
+            )
+            courses_origin = (
+                str(getattr(courses_cli, "moodle_site_origin", "") or "")
+                if courses_cli is not None
+                else ""
+            )
+            ws_available = (
+                bool(ws_gate.is_ws_available(courses_origin))
+                if (ws_gate is not None and courses_origin)
+                else True
+            )
+            if ws_available and (
+                settings.MOODLE_WS_TOKEN
+                or (
+                    is_demo_account(getattr(settings, "UTH_USERNAME", ""))
+                    and bool(
+                        getattr(
+                            courses_cli,
+                            "has_site_credentials",
+                            False,
+                        )
                     )
                 )
             ):
@@ -1357,6 +1376,13 @@ class DataOrchestrator:
                 if ws_result:
                     self._set_cached_detail(url, ws_result, cache_generation)
                     return ws_result
+
+            # Dual-site Non-WS HTML quiz hydration (Moodle 4.3 courses & 4.5 thnn)
+            if self._is_quiz_activity(activity_data):
+                html_quiz_result = self._fetch_quiz_detail_via_html(activity_data)
+                if html_quiz_result:
+                    self._set_cached_detail(url, html_quiz_result, cache_generation)
+                    return html_quiz_result
 
             logger.debug("WS API không lấy được chi tiết cho %s.", url)
             return activity_data
@@ -1485,6 +1511,160 @@ class DataOrchestrator:
         return result
 
     @staticmethod
+    def _is_quiz_activity(activity_data: Dict[str, Any]) -> bool:
+        if str(activity_data.get("type") or "").strip().casefold() == "quiz":
+            return True
+        url = str(activity_data.get("url") or "")
+        return "/mod/quiz/view.php" in url.casefold()
+
+    def _fetch_quiz_detail_via_html(
+        self, activity_data: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Hydrate quiz details & review links from ``/mod/quiz/view.php`` on both 4.3 & 4.5."""
+        url = str(activity_data.get("url") or "").strip()
+        if not url:
+            return None
+
+        is_thnn = (
+            activity_data.get("site_identity") == "thnn"
+            or activity_data.get("source") == "thnn_sync"
+            or (urlsplit(url).hostname or "").casefold() == "thnn.ut.edu.vn"
+        )
+        client = getattr(self, "thnn_client" if is_thnn else "client", None)
+        if client is None:
+            return None
+        open_fn = getattr(client, "open_session_url", None)
+        if not callable(open_fn):
+            return None
+        can_access_fn = getattr(client, "can_access_web_session", None)
+        if callable(can_access_fn):
+            try:
+                if not can_access_fn():
+                    return None
+            except Exception:
+                return None
+
+        try:
+            final_url, html_text, redirected = open_fn(url)
+        except Exception as exc:
+            logger.debug("HTML quiz detail fetch error for %s: %s", url, exc)
+            return None
+        if redirected or not html_text:
+            return None
+
+        from core.moodle.quiz_overview_parser import parse_quiz_overview_html
+
+        overview = parse_quiz_overview_html(html_text, final_url or url)
+        result = dict(activity_data)
+        raw_details = result.get("details")
+        details: Dict[str, Any] = dict(raw_details) if isinstance(raw_details, dict) else {}
+
+        if overview.intro_html:
+            details["description_html"] = overview.intro_html
+        if overview.attempts_allowed_text:
+            details["attempts_allowed"] = overview.attempts_allowed_text
+        elif overview.max_attempts > 0:
+            details["attempts_allowed"] = str(overview.max_attempts)
+        if overview.time_limit_text:
+            details["time_limit"] = overview.time_limit_text
+        elif overview.time_limit_seconds > 0:
+            details["time_limit"] = f"{overview.time_limit_seconds // 60} phút"
+        if overview.time_open > 0 and not details.get("open_time"):
+            from datetime import datetime as _dt
+
+            try:
+                details["open_time"] = _dt.fromtimestamp(overview.time_open).isoformat()
+            except (OSError, OverflowError, ValueError):
+                if overview.time_open_text:
+                    details["open_time"] = overview.time_open_text
+        elif overview.time_open_text and not details.get("open_time"):
+            details["open_time"] = overview.time_open_text
+
+        quiz_info_lines = list(overview.quiz_info)
+        serialized_attempts: list[dict[str, Any]] = []
+        for att in overview.attempts:
+            score_display = att.grade_text or att.marks_text
+            if (
+                score_display
+                and att.max_grade is not None
+                and "/" not in score_display
+                and "out of" not in score_display.casefold()
+                and "trên" not in score_display.casefold()
+            ):
+                score_display = f"{score_display} / {att.max_grade:g}"
+            info_line = f"Lần {att.attempt_number}: {att.state_label or att.raw_state or att.state}"
+            if score_display:
+                info_line += f" - Điểm: {score_display}"
+            quiz_info_lines.append(info_line)
+            serialized_attempts.append(
+                {
+                    "attempt_number": att.attempt_number,
+                    "attempt_id": att.attempt_id,
+                    "cmid": att.cmid or overview.cmid,
+                    "state": att.state,
+                    "state_label": att.state_label,
+                    "score_text": score_display,
+                    "grade_value": att.grade_value,
+                    "time_submitted": att.time_submitted or att.completed_on,
+                    "review_url": att.review_url if att.review_permitted else "",
+                    "review_permitted": bool(att.review_permitted and att.review_url),
+                    "review_notice": att.review_notice,
+                }
+            )
+
+        if quiz_info_lines:
+            details["quiz_info"] = quiz_info_lines
+        details["quiz_attempts"] = serialized_attempts
+        details["quiz_has_unfinished_attempt"] = overview.has_unfinished_attempt
+        details["quiz_attempts_remaining"] = overview.attempts_remaining
+        if overview.prevent_messages:
+            details["quiz_prevent_messages"] = list(overview.prevent_messages)
+
+        latest_rev = overview.latest_reviewable_attempt
+        details["quiz_review_permitted"] = latest_rev is not None
+        details["quiz_review_url"] = latest_rev.review_url if latest_rev is not None else ""
+        details["quiz_review_attempt_id"] = (
+            latest_rev.attempt_id if latest_rev is not None else 0
+        )
+        details["quiz_review_attempt_number"] = (
+            latest_rev.attempt_number if latest_rev is not None else 0
+        )
+        details["quiz_review_state_label"] = (
+            latest_rev.state_label if latest_rev is not None else ""
+        )
+
+        quiz_security = dict(details.get("quiz_security") or {})
+        if overview.requires_seb:
+            rules = list(quiz_security.get("activerulenames") or [])
+            if "quizaccess_seb" not in rules:
+                rules.append("quizaccess_seb")
+            quiz_security["activerulenames"] = rules
+            quiz_security["browsersecurity"] = "safebrowser"
+        if overview.requires_password:
+            quiz_security["requires_password"] = True
+        if quiz_security:
+            details["quiz_security"] = quiz_security
+
+        status_data = dict(details.get("status_data") or {})
+        if overview.attempts:
+            last = overview.attempts[-1]
+            status_data["Trạng thái"] = last.state_label or last.raw_state or last.state
+            status_data["Số lần đã làm"] = str(len(overview.attempts))
+            if overview.final_grade_text:
+                status_data["Điểm"] = overview.final_grade_text
+            elif last.grade_text:
+                status_data["Điểm"] = last.grade_text
+        else:
+            status_data.setdefault("Trạng thái", "Chưa thực hiện")
+        details["status_data"] = status_data
+
+        canonical_status = overview.canonical_submission_status
+        details["quiz_attempt_status"] = canonical_status
+        result["submission_status"] = canonical_status
+        result["details"] = details
+        return result
+
+    @staticmethod
     def _extract_cmid_from_activity(activity_data: Dict[str, Any]) -> Optional[int]:
         raw_cmid = activity_data.get("cmid")
         if raw_cmid is not None and not isinstance(raw_cmid, bool):
@@ -1531,44 +1711,78 @@ class DataOrchestrator:
                 return None
             status = resolve_moodle_assign_submission_status(response)
         elif activity_type == "quiz":
-            quiz_id = activity_data.get("quiz_id")
-            if not quiz_id:
-                cmid = self._extract_cmid_from_activity(activity_data)
-                course_id = activity_data.get("course_id")
-                get_quizzes = getattr(
-                    self.moodle_service, "get_quizzes_by_courses", None
+            quiz_url = str(activity_data.get("url") or "")
+            is_thnn_quiz = (
+                activity_data.get("site_identity") == "thnn"
+                or activity_data.get("source") == "thnn_sync"
+                or (urlsplit(quiz_url).hostname or "").casefold() == "thnn.ut.edu.vn"
+            )
+            courses_cli = getattr(self, "client", None)
+            ws_gate = (
+                getattr(courses_cli, "ws_gate", None)
+                if courses_cli is not None
+                else None
+            )
+            courses_origin = (
+                str(getattr(courses_cli, "moodle_site_origin", "") or "")
+                if courses_cli is not None
+                else ""
+            )
+            ws_available = (
+                not is_thnn_quiz
+                and (
+                    bool(ws_gate.is_ws_available(courses_origin))
+                    if (ws_gate is not None and courses_origin)
+                    else True
                 )
-                if cmid and course_id and callable(get_quizzes):
-                    try:
-                        quizzes = get_quizzes([int(course_id)]) or []
-                        for q in quizzes:
-                            if isinstance(q, dict) and int(
-                                q.get("coursemodule") or 0
-                            ) == int(cmid):
-                                quiz_id = q.get("id")
-                                break
-                    except (TypeError, ValueError):
-                        quiz_id = None
-            if not quiz_id:
-                return None
-            attempts = self.moodle_service.get_quiz_attempts(int(quiz_id))
+            )
+            attempts = None
+            if ws_available:
+                quiz_id = activity_data.get("quiz_id")
+                if not quiz_id:
+                    cmid = self._extract_cmid_from_activity(activity_data)
+                    course_id = activity_data.get("course_id")
+                    get_quizzes = getattr(
+                        self.moodle_service, "get_quizzes_by_courses", None
+                    )
+                    if cmid and course_id and callable(get_quizzes):
+                        try:
+                            quizzes = get_quizzes([int(course_id)]) or []
+                            for q in quizzes:
+                                if isinstance(q, dict) and int(
+                                    q.get("coursemodule") or 0
+                                ) == int(cmid):
+                                    quiz_id = q.get("id")
+                                    break
+                        except (TypeError, ValueError):
+                            quiz_id = None
+                if quiz_id:
+                    attempts = self.moodle_service.get_quiz_attempts(int(quiz_id))
             if attempts is None:
-                return None
-            states = {
-                normalize_submission_status(attempt.get("state"))
-                for attempt in attempts
-                if isinstance(attempt, dict)
-            }
-            if "graded" in states:
-                status = "graded"
-            elif "submitted" in states:
-                status = "submitted"
-            elif "in_progress" in states:
-                status = "in_progress"
-            elif attempts:
-                status = next((value for value in states if value != "unknown"), "attempted")
+                html_quiz = self._fetch_quiz_detail_via_html(activity_data)
+                if html_quiz is None:
+                    return None
+                status = normalize_submission_status(
+                    html_quiz.get("submission_status")
+                )
             else:
-                status = "not_submitted"
+                states = {
+                    normalize_submission_status(attempt.get("state"))
+                    for attempt in attempts
+                    if isinstance(attempt, dict)
+                }
+                if "graded" in states:
+                    status = "graded"
+                elif "submitted" in states:
+                    status = "submitted"
+                elif "in_progress" in states:
+                    status = "in_progress"
+                elif attempts:
+                    status = next(
+                        (value for value in states if value != "unknown"), "attempted"
+                    )
+                else:
+                    status = "not_submitted"
         else:
             return None
 

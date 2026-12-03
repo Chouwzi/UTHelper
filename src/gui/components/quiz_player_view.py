@@ -117,6 +117,7 @@ class QuizPlayerView(ft.Container):
         self._entry_unavailable_callback = None
         self._entry_dialog = None
         self._entry_password_field = None
+        self._entry_checkboxes: dict[str, ft.Checkbox] = {}
         self._entry_prompt_error = None
         self._entry_actions: list[Any] = []
         self._entry_action_label = ""
@@ -390,6 +391,7 @@ class QuizPlayerView(ft.Container):
         )
         self._entry_dialog = None
         self._entry_password_field = None
+        self._entry_checkboxes: dict[str, ft.Checkbox] = {}
         self._entry_prompt_error = None
         self._entry_actions = []
         self._entry_action_label = ""
@@ -561,8 +563,13 @@ class QuizPlayerView(ft.Container):
                 )
                 return
 
-            if mode == "start" or bool(
-                getattr(prepared, "password_required", False)
+            required_checkboxes = tuple(
+                getattr(prepared, "requires_checkboxes", ()) or ()
+            )
+            if (
+                mode == "start"
+                or bool(getattr(prepared, "password_required", False))
+                or bool(required_checkboxes)
             ):
                 self._show_entry_prompt(prepared, mode)
                 return
@@ -587,6 +594,7 @@ class QuizPlayerView(ft.Container):
                     "quiz_unavailable",
                     "requires_safe_exam_browser",
                     "unsupported_action",
+                    "preflight_validation_failed",
                     "entry_in_progress",
                     "entry_not_opened",
                 }:
@@ -677,7 +685,13 @@ class QuizPlayerView(ft.Container):
         self._loading.visible = False
         self._status_panel.visible = False
         password_required = bool(getattr(prepared, "password_required", False))
+        required_checkboxes = tuple(
+            getattr(prepared, "requires_checkboxes", ()) or ()
+        )
+        raw_cb_labels = getattr(prepared, "checkbox_labels", None)
+        checkbox_labels = dict(raw_cb_labels) if isinstance(raw_cb_labels, Mapping) else {}
         password_field = None
+        entry_checkboxes: dict[str, ft.Checkbox] = {}
         prompt_error = ft.Text(
             "",
             size=12,
@@ -705,6 +719,20 @@ class QuizPlayerView(ft.Container):
                 on_change=self._on_entry_password_change,
             )
             content_controls.append(password_field)
+        for cb_name in required_checkboxes:
+            default_label = (
+                "Tôi xác nhận tự làm bài và tuân thủ quy chế kiểm tra."
+                if cb_name.casefold() == "honestycheck"
+                else f"Xác nhận ({cb_name})"
+            )
+            cb = ft.Checkbox(
+                label=checkbox_labels.get(cb_name) or default_label,
+                value=False,
+                active_color=C.ACCENT,
+                on_change=self._on_entry_password_change,
+            )
+            entry_checkboxes[cb_name] = cb
+            content_controls.append(cb)
         content_controls.append(prompt_error)
 
         cancel_button = ft.TextButton(
@@ -732,6 +760,7 @@ class QuizPlayerView(ft.Container):
         )
         self._entry_dialog = dialog
         self._entry_password_field = password_field
+        self._entry_checkboxes = entry_checkboxes
         self._entry_prompt_error = prompt_error
         self._entry_actions = [cancel_button, confirm_button]
         self._entry_prompt_open = True
@@ -760,6 +789,7 @@ class QuizPlayerView(ft.Container):
             self._entry_dialog.open = False
         if self._entry_password_field is not None:
             self._entry_password_field.value = ""
+        self._entry_checkboxes.clear()
         try:
             self._page.pop_dialog()
         except Exception:
@@ -772,11 +802,26 @@ class QuizPlayerView(ft.Container):
         password = None
         if self._entry_password_field is not None:
             password = self._entry_password_field.value or None
+        checkboxes = (
+            {name: bool(cb.value) for name, cb in self._entry_checkboxes.items()}
+            if self._entry_checkboxes
+            else None
+        )
+        if checkboxes and not all(checkboxes.values()):
+            if self._entry_prompt_error is not None:
+                self._entry_prompt_error.value = (
+                    "Vui lòng đánh dấu xác nhận trước khi bắt đầu."
+                )
+                self._entry_prompt_error.color = C.CRITICAL
+                self._entry_prompt_error.visible = True
+                self._safe_update()
+            return
         await self._enter_prepared_entry(
             self._generation,
             self._resolve_player_factory(),
             password=password,
             confirmed=self._entry_mode == "start",
+            checkboxes=checkboxes,
         )
 
     def _set_entry_prompt_busy(self, busy: bool):
@@ -788,6 +833,8 @@ class QuizPlayerView(ft.Container):
             )
         if self._entry_password_field is not None:
             self._entry_password_field.disabled = busy
+        for cb in self._entry_checkboxes.values():
+            cb.disabled = busy
         if self._entry_prompt_error is not None:
             if busy:
                 self._entry_prompt_error.value = "Đang mở bài kiểm tra..."
@@ -806,6 +853,7 @@ class QuizPlayerView(ft.Container):
         *,
         password: str | None,
         confirmed: bool,
+        checkboxes: dict[str, bool] | None = None,
     ):
         prepared = self._prepared_entry
         lease = self._lease
@@ -832,12 +880,14 @@ class QuizPlayerView(ft.Container):
             self._loading.visible = True
             self._status_panel.visible = True
         self._set_entry_prompt_busy(True)
+        enter_kwargs: dict[str, Any] = {
+            "password": password,
+            "confirmed": confirmed,
+        }
+        if checkboxes:
+            enter_kwargs["checkboxes"] = dict(checkboxes)
         enter_task = asyncio.create_task(
-            asyncio.to_thread(
-                prepared.enter,
-                password=password,
-                confirmed=confirmed,
-            )
+            asyncio.to_thread(prepared.enter, **enter_kwargs)
         )
         self._entry_operation_task = enter_task
         try:
@@ -961,14 +1011,17 @@ class QuizPlayerView(ft.Container):
             self._entry_entering = False
             if self._entry_password_field is not None:
                 self._entry_password_field.value = ""
-            if reason in {"wrong_password", "password_required"}:
+            if reason in {"wrong_password", "password_required", "checkbox_required"}:
                 self._attempt_may_be_open = self._entry_mode == "resume"
                 if self._entry_prompt_error is not None:
-                    self._entry_prompt_error.value = (
-                        "Mật khẩu không đúng. Thử lại."
-                        if reason == "wrong_password"
-                        else "Hãy nhập mật khẩu bài kiểm tra."
-                    )
+                    if reason == "wrong_password":
+                        self._entry_prompt_error.value = "Mật khẩu không đúng. Thử lại."
+                    elif reason == "checkbox_required":
+                        self._entry_prompt_error.value = (
+                            "Vui lòng đánh dấu xác nhận trước khi bắt đầu."
+                        )
+                    else:
+                        self._entry_prompt_error.value = "Hãy nhập mật khẩu bài kiểm tra."
                     self._entry_prompt_error.color = C.CRITICAL
                     self._entry_prompt_error.visible = True
                 self._set_entry_prompt_busy(False)
@@ -991,6 +1044,7 @@ class QuizPlayerView(ft.Container):
                 "quiz_unavailable",
                 "requires_safe_exam_browser",
                 "unsupported_action",
+                "preflight_validation_failed",
                 "entry_in_progress",
                 "entry_not_opened",
             }:
@@ -1039,6 +1093,7 @@ class QuizPlayerView(ft.Container):
             self._entry_dialog.open = False
         if self._entry_password_field is not None:
             self._entry_password_field.value = ""
+        self._entry_checkboxes.clear()
         try:
             self._page.pop_dialog()
         except Exception:
@@ -1063,6 +1118,7 @@ class QuizPlayerView(ft.Container):
         self._attempt_may_be_open = False
         if self._entry_password_field is not None:
             self._entry_password_field.value = ""
+        self._entry_checkboxes.clear()
         prepared = self._prepared_entry
         self._prepared_entry = None
         self._clear_pending_cookies()
