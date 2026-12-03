@@ -16,6 +16,7 @@ import urllib.request
 import urllib.error
 from dataclasses import dataclass
 from email.message import Message
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Optional
 from config import settings
 from core.demo_sandbox import (
@@ -49,6 +50,7 @@ from core.moodle.ports import (
     WsCapabilityPort,
 )
 from core.moodle.session_store import MoodleSessionStore
+from core.moodle.web_sync_adapter import normalize_pluginfile_url
 from core.moodle_sites import (
     COURSES_MOODLE_SITE,
     MoodleSite,
@@ -803,8 +805,60 @@ class MoodleClient:
         self._ws_token_lock = threading.Lock()
         self._throttle_lock = threading.Lock()
         self._open_session_meta_local = threading.local()
+        self._last_server_date_ts: Optional[int] = None
         self.last_grade_report_error = ""
         self.last_maintenance_notice: Optional[MaintenanceNotice] = None
+
+    @property
+    def last_server_date_ts(self) -> Optional[int]:
+        """Return most recent Unix timestamp parsed from Moodle HTTP ``Date`` header."""
+        val = getattr(self, "_last_server_date_ts", None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+        return None
+
+    def _record_server_date_from_headers(self, headers: Any) -> None:
+        if headers is None or not hasattr(headers, "get"):
+            return
+        raw_date = headers.get("Date") or headers.get("date")
+        if not raw_date:
+            return
+        try:
+            parsed = parsedate_to_datetime(str(raw_date).strip())
+            ts = int(parsed.timestamp())
+            if ts > 0:
+                self._last_server_date_ts = ts
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+
+    @staticmethod
+    def _extract_response_content_type(headers: Any) -> str:
+        if headers is None:
+            return ""
+        if hasattr(headers, "get"):
+            val = headers.get("Content-Type") or headers.get("content-type")
+            if val:
+                return str(val)
+        if hasattr(headers, "get_content_type"):
+            try:
+                return str(headers.get_content_type() or "")
+            except Exception:
+                return ""
+        return ""
+
+    @staticmethod
+    def _is_html_response_rejected_for_download(url: str, content_type: str) -> bool:
+        """Reject ``text/html`` responses when downloading non-HTML files (e.g. ``.pdf``/images)."""
+        mime = str(content_type or "").split(";", 1)[0].strip().casefold()
+        if mime not in {"text/html", "application/xhtml+xml"}:
+            return False
+        try:
+            path = urllib.parse.unquote(urllib.parse.urlsplit(str(url or "")).path).casefold()
+        except ValueError:
+            path = ""
+        if path.endswith((".html", ".htm", ".xhtml")):
+            return False
+        return True
 
     @property
     def ws_gate(self) -> WsCapabilityPort:
@@ -1646,6 +1700,7 @@ class MoodleClient:
                 if final_origin != origin:
                     raise ValueError("Moodle web response changed origin")
                 resp_headers = getattr(response, "headers", None)
+                self._record_server_date_from_headers(resp_headers)
                 resp_ct = (
                     str(resp_headers.get("Content-Type") or "")
                     if resp_headers is not None and hasattr(resp_headers, "get")
@@ -2189,6 +2244,7 @@ class MoodleClient:
                     resp_headers = getattr(response, "headers", None)
                     if resp_headers is None and hasattr(response, "info"):
                         resp_headers = response.info()
+                    self._record_server_date_from_headers(resp_headers)
                     attempt_has_set_cookie = bool(
                         getattr(_OPEN_SESSION_REDIRECT_STATE, "has_set_cookie", False)
                         or _headers_have_set_cookie(resp_headers)
@@ -2935,6 +2991,7 @@ class MoodleClient:
             with opener.open(request, timeout=req_timeout) as response:
                 status = int(getattr(response, "status", 200) or 200)
                 resp_headers = getattr(response, "headers", None)
+                self._record_server_date_from_headers(resp_headers)
                 resp_ct = (
                     str(resp_headers.get("Content-Type") or "")
                     if resp_headers is not None and hasattr(resp_headers, "get")
@@ -3165,6 +3222,7 @@ class MoodleClient:
                         break
                     status = int(getattr(response, "status", 200) or 200)
                     resp_headers = getattr(response, "headers", None)
+                    self._record_server_date_from_headers(resp_headers)
                     resp_ct = (
                         str(resp_headers.get("Content-Type") or "")
                         if resp_headers is not None and hasattr(resp_headers, "get")
@@ -4308,6 +4366,8 @@ class MoodleClient:
             return False
         payload = get_demo_file_bytes(url.strip())
         if payload is None:
+            payload = get_demo_file_bytes(normalize_pluginfile_url(url.strip()))
+        if payload is None:
             return False
         if max_bytes is not None and len(payload) > max_bytes:
             logger.warning("Demo download exceeded max_bytes (%d)", max_bytes)
@@ -4341,8 +4401,23 @@ class MoodleClient:
             logger.warning("Blocked off-origin or unsafe WS download URL")
             return False
 
+        if not self.ws_gate.is_ws_available(origin):
+            return self._download_session_stream(
+                url,
+                write_fn,
+                max_bytes=max_bytes,
+                progress_callback=progress_callback,
+            )
+
         token = self._get_ws_token()
         if not token:
+            if not self.ws_gate.is_ws_available(origin):
+                return self._download_session_stream(
+                    url,
+                    write_fn,
+                    max_bytes=max_bytes,
+                    progress_callback=progress_callback,
+                )
             return False
 
         parts = urllib.parse.urlsplit(url.strip())
@@ -4353,6 +4428,8 @@ class MoodleClient:
         )
 
         opener = urllib.request.build_opener(_SameMoodleOriginRedirectHandler(origin))
+        if hasattr(opener, "addheaders"):
+            opener.addheaders = [("User-Agent", _DEFAULT_UA)]
         request = urllib.request.Request(
             authed_url,
             headers={"User-Agent": _DEFAULT_UA, "Accept-Encoding": "gzip"},
@@ -4368,6 +4445,15 @@ class MoodleClient:
                     logger.error(
                         "Download failed (HTTP %d): %s",
                         status,
+                        _scrub_url_secrets(url),
+                    )
+                    return False
+                resp_headers = getattr(response, "headers", None)
+                self._record_server_date_from_headers(resp_headers)
+                resp_ct = self._extract_response_content_type(resp_headers)
+                if self._is_html_response_rejected_for_download(url, resp_ct):
+                    logger.warning(
+                        "Rejected text/html payload for binary download: %s",
                         _scrub_url_secrets(url),
                     )
                     return False
@@ -4399,7 +4485,7 @@ class MoodleClient:
         max_bytes: int = 100 * 1024 * 1024,
         progress_callback: Optional[Callable[[int, int], None]] = None,
     ) -> bool:
-        """Stream a Moodle WS-authenticated file directly into ``dest_stream``."""
+        """Stream a Moodle file directly into ``dest_stream``."""
         return self._download_ws_stream(
             url,
             dest_stream.write,
@@ -4414,7 +4500,7 @@ class MoodleClient:
         max_bytes: int = 100 * 1024 * 1024,
         progress_callback: Optional[Callable[[int, int], None]] = None,
     ) -> Optional[bytes]:
-        """Tải file từ Moodle server bằng WS token trên đúng origin tin cậy."""
+        """Tải file từ Moodle server trên đúng origin tin cậy."""
         buf = bytearray()
         ok = self._download_ws_stream(
             url,
@@ -4444,7 +4530,11 @@ class MoodleClient:
             logger.warning("Blocked off-origin or unsafe session download URL")
             return False
 
-        target_url = url.strip()
+        target_url = normalize_pluginfile_url(url.strip())
+        if not target_url or not _is_same_moodle_origin_url(target_url, origin):
+            logger.warning("Blocked normalized off-origin session download URL")
+            return False
+
         try:
             self._maybe_hydrate_persisted_session(require_sesskey=True)
             with self._get_lock("_session_lock", reentrant=True):
@@ -4490,7 +4580,16 @@ class MoodleClient:
                         logger.error(
                             "Session download failed (HTTP %d): %s",
                             status,
-                            _scrub_url_secrets(url),
+                            _scrub_url_secrets(target_url),
+                        )
+                        return False
+                    resp_headers = getattr(response, "headers", None)
+                    self._record_server_date_from_headers(resp_headers)
+                    resp_ct = self._extract_response_content_type(resp_headers)
+                    if self._is_html_response_rejected_for_download(target_url, resp_ct):
+                        logger.warning(
+                            "Rejected text/html payload for session binary download: %s",
+                            _scrub_url_secrets(target_url),
                         )
                         return False
                     ok = _stream_bounded_response(
@@ -4511,11 +4610,11 @@ class MoodleClient:
                     return True
         except urllib.error.HTTPError as e:
             try:
-                self._inspect_http_error_for_maintenance(e, url)
+                self._inspect_http_error_for_maintenance(e, target_url)
                 logger.error(
                     "Session download failed (HTTP %d): %s",
                     e.code,
-                    _scrub_url_secrets(url),
+                    _scrub_url_secrets(target_url),
                 )
             finally:
                 e.close()

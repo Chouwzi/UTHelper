@@ -36,7 +36,16 @@ def _as_text(value: Any, default: str = "") -> str:
     return default
 
 
-_COURSES_SOURCES = frozenset({"ws_api", "ws_assign_api", "ws_quiz_calendar_api"})
+_COURSES_SOURCES = frozenset(
+    {
+        "ws_api",
+        "ws_assign_api",
+        "ws_quiz_calendar_api",
+        "ajax_api",
+        "web_assign_api",
+        "web_quiz_api",
+    }
+)
 
 
 def classify_uth_activity_site(site: str, url: str, source_kind: str = "") -> str:
