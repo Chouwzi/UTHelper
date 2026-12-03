@@ -123,6 +123,7 @@ class DetailView(ft.Container):
         get_account_epoch=None,
         on_telemetry_submission=None,
         on_telemetry_quiz_action=None,
+        on_open_quiz_review=None,
         *,
         embedded_in_pane: bool = False,
     ):
@@ -139,6 +140,7 @@ class DetailView(ft.Container):
             get_account_epoch,
             on_telemetry_submission=on_telemetry_submission,
             on_telemetry_quiz_action=on_telemetry_quiz_action,
+            on_open_quiz_review=on_open_quiz_review,
             embedded_in_pane=embedded_in_pane,
         )
         self._init_controls()
@@ -159,6 +161,7 @@ class DetailView(ft.Container):
         *,
         on_telemetry_submission=None,
         on_telemetry_quiz_action=None,
+        on_open_quiz_review=None,
         embedded_in_pane: bool = False,
     ):
         self._page          = page
@@ -178,7 +181,10 @@ class DetailView(ft.Container):
         self._get_account_epoch = get_account_epoch
         self._on_telemetry_submission = on_telemetry_submission
         self._on_telemetry_quiz_action = on_telemetry_quiz_action
+        self._on_open_quiz_review = on_open_quiz_review
         self._quiz_launch_target = None
+        self._quiz_review_url: str = ""
+        self._quiz_review_attempt: dict[str, Any] | None = None
         self._quiz_player_state: str | None = None
         self._quiz_blocked_telemetry_emitted: bool = False
         self._selected_files = []          
@@ -249,6 +255,8 @@ class DetailView(ft.Container):
         self._current_url = ""
         self._current_data = {}
         self._quiz_launch_target = None
+        self._quiz_review_url = ""
+        self._quiz_review_attempt = None
         self._quiz_player_state = None
         self._quiz_blocked_telemetry_emitted = False
         self._last_server_status = ""
@@ -299,6 +307,7 @@ class DetailView(ft.Container):
             "_edit_submitted_btn",
             "_open_btn",
             "_quiz_open_btn",
+            "_quiz_review_btn",
             "_quiz_auth_btn",
             "_quiz_runtime_notice",
             "_edit_status",
@@ -933,6 +942,22 @@ class DetailView(ft.Container):
             visible=False,
             disabled=False,
         )
+        self._quiz_review_btn = ft.Button(
+            "Xem lại bài làm",
+            icon=ft.Icons.FACT_CHECK_OUTLINED,
+            on_click=self._open_quiz_review,
+            bgcolor=C.SURFACE,
+            color=C.ACCENT,
+            expand=True,
+            tooltip="Xem lại bài làm trực tiếp trong ứng dụng",
+            style=ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=8),
+                side=ft.BorderSide(1, C.ACCENT),
+                padding=ft.Padding.symmetric(horizontal=16, vertical=13),
+            ),
+            visible=False,
+            disabled=False,
+        )
         self._quiz_runtime_notice = ft.Text(
             "",
             size=12,
@@ -1081,6 +1106,7 @@ class DetailView(ft.Container):
                                     controls=[
                                         self._open_btn,
                                         self._quiz_open_btn,
+                                        self._quiz_review_btn,
                                         self._quiz_auth_btn,
                                         self._quiz_runtime_notice,
                                     ],
@@ -1172,6 +1198,13 @@ class DetailView(ft.Container):
         if quiz_open_btn is not None:
             quiz_open_btn.visible = False
             quiz_open_btn.disabled = False
+        quiz_review_btn = getattr(self, "_quiz_review_btn", None)
+        if quiz_review_btn is not None:
+            quiz_review_btn.visible = False
+        if hasattr(self, "_quiz_review_url"):
+            self._quiz_review_url = ""
+        if hasattr(self, "_quiz_review_attempt"):
+            self._quiz_review_attempt = None
         quiz_runtime_notice = getattr(self, "_quiz_runtime_notice", None)
         if quiz_runtime_notice is not None:
             quiz_runtime_notice.visible = False
@@ -1281,9 +1314,13 @@ class DetailView(ft.Container):
         self._quiz_open_btn.disabled = False
         self._quiz_open_btn.bgcolor = C.ACCENT
         self._quiz_open_btn.color = C.ON_ACCENT
+        if hasattr(self, "_quiz_review_btn") and self._quiz_review_btn is not None:
+            self._quiz_review_btn.visible = False
         self._quiz_auth_btn.visible = False
         self._quiz_runtime_notice.visible = False
         self._quiz_launch_target = None
+        self._quiz_review_url = ""
+        self._quiz_review_attempt = None
         self._quiz_player_state = None
         if new_url != prev_url:
             self._quiz_blocked_telemetry_emitted = False
@@ -1539,6 +1576,38 @@ class DetailView(ft.Container):
             elif player_state == "missing_account":
                 self._quiz_player_state = "missing_account"
                 self._quiz_auth_btn.visible = True
+
+        if act_type == "quiz" and getattr(self, "_quiz_review_btn", None) is not None:
+            review_permitted = bool(quiz_details.get("quiz_review_permitted"))
+            review_url = str(quiz_details.get("quiz_review_url") or "").strip()
+            review_att_id = int(quiz_details.get("quiz_review_attempt_id") or 0)
+            review_att_num = int(quiz_details.get("quiz_review_attempt_number") or 1)
+            review_state_lbl = str(quiz_details.get("quiz_review_state_label") or "")
+            if (not review_permitted or not review_url) and isinstance(
+                quiz_details.get("quiz_attempts"), (list, tuple)
+            ):
+                for raw_att in reversed(quiz_details["quiz_attempts"]):
+                    if (
+                        isinstance(raw_att, Mapping)
+                        and bool(raw_att.get("review_permitted"))
+                        and str(raw_att.get("review_url") or "").strip()
+                    ):
+                        review_permitted = True
+                        review_url = str(raw_att.get("review_url") or "").strip()
+                        review_att_id = int(raw_att.get("attempt_id") or 0)
+                        review_att_num = int(raw_att.get("attempt_number") or 1)
+                        review_state_lbl = str(raw_att.get("state_label") or "")
+                        break
+            if review_permitted and self._is_safe_browser_url(review_url):
+                self._quiz_review_url = review_url
+                self._quiz_review_attempt = {
+                    "attempt_id": review_att_id,
+                    "attempt_number": review_att_num,
+                    "state_label": review_state_lbl,
+                    "review_url": review_url,
+                    "source_site": DetailView._resolve_quiz_source_site(data),
+                }
+                self._quiz_review_btn.visible = True
 
         details = data.get("details")
         if not isinstance(details, Mapping):
@@ -1928,6 +1997,153 @@ class DetailView(ft.Container):
 
     async def _open_browser(self, e):
         await self._open_in_app(e)
+
+    async def _open_quiz_review(self, _event=None):
+        """Open native quiz review for both Courses (4.3) and THNN (4.5)."""
+        review_url = str(getattr(self, "_quiz_review_url", "") or "").strip()
+        attempt_meta = getattr(self, "_quiz_review_attempt", None)
+        if not review_url or not self._is_safe_browser_url(review_url):
+            return
+        if callable(getattr(self, "_on_open_quiz_review", None)):
+            res = self._on_open_quiz_review(
+                dict(self._current_data),
+                dict(attempt_meta or {"review_url": review_url}),
+            )
+            if inspect.isawaitable(res):
+                await res
+            return
+
+        title = str(self._current_data.get("title") or "Xem lại bài làm")
+        client = self._get_client() if callable(self._get_client) else None
+        open_session_fn = getattr(client, "open_session_url", None) if client is not None else None
+        client_origin = (
+            str(getattr(client, "moodle_site_origin", "") or "").rstrip("/").casefold()
+            if client is not None
+            else ""
+        )
+        rev_parsed = urlsplit(review_url)
+        rev_origin = f"{rev_parsed.scheme.casefold()}://{rev_parsed.netloc.casefold()}"
+        if callable(open_session_fn) and (not client_origin or client_origin == rev_origin):
+            try:
+                from core.courses.activity_service import parse_quiz_review_html_page
+
+                final_u, html_text, redir = await asyncio.to_thread(
+                    open_session_fn, review_url
+                )
+                if not redir and html_text:
+                    meta = attempt_meta or {}
+                    report = parse_quiz_review_html_page(
+                        html_text,
+                        attempt_id=int(meta.get("attempt_id") or 0),
+                        attempt_number=int(meta.get("attempt_number") or 1),
+                        state_label=str(meta.get("state_label") or ""),
+                        final_url=final_u or review_url,
+                    )
+                    if report.questions:
+                        self._show_native_quiz_review_dialog(title, review_url, report)
+                        return
+            except Exception:
+                logger.debug("Native DetailView quiz review fallback to WebView", exc_info=True)
+
+        if callable(self._on_open_url):
+            res = self._on_open_url(review_url, f"Xem lại: {title}")
+            if inspect.isawaitable(res):
+                await res
+            return
+        await self._open_in_app(_event)
+
+    def _show_native_quiz_review_dialog(self, title: str, review_url: str, report: Any) -> None:
+        items: list[ft.Control] = []
+        headline = report.grade_text or f"{report.correct_count}/{len(report.questions)} câu đúng"
+        items.append(
+            ft.Text(
+                f"Lần {report.attempt_number} · {report.state_label} · {headline}",
+                size=13,
+                weight=ft.FontWeight.W_600,
+                color=C.TEXT_PRIMARY,
+            )
+        )
+        if getattr(report, "has_rich_media", False):
+            items.append(
+                ft.Text(
+                    "Bài làm có âm thanh/hình ảnh/Cloze — dùng 'Mở WebView' để xem đầy đủ.",
+                    size=11,
+                    color=C.WARNING,
+                )
+            )
+        for q in report.questions:
+            q_head = f"Câu {q.display_number} ({q.status_label or 'Đã chấm'})"
+            q_lines = [
+                ft.Text(q_head, size=12, weight=ft.FontWeight.W_600, color=C.TEXT_PRIMARY),
+                ft.Text(q.question_text or "", size=12, color=C.TEXT_PRIMARY, selectable=True),
+            ]
+            if q.right_answer_text:
+                q_lines.append(
+                    ft.Text(
+                        f"Đáp án đúng: {q.right_answer_text}",
+                        size=11,
+                        color=C.SAFE,
+                        selectable=True,
+                    )
+                )
+            items.append(
+                ft.Container(
+                    bgcolor=C.BG,
+                    border=ft.Border.all(1, C.BORDER),
+                    border_radius=8,
+                    padding=10,
+                    content=ft.Column(spacing=4, controls=q_lines),
+                )
+            )
+
+        def _close_dlg(_e=None):
+            dlg.open = False
+            try:
+                self._page.pop_dialog()
+            except Exception:
+                pass
+            try:
+                self._page.update()
+            except Exception:
+                pass
+
+        async def _open_web(_e=None):
+            _close_dlg()
+            if callable(self._on_open_url):
+                res = self._on_open_url(review_url, title)
+                if inspect.isawaitable(res):
+                    await res
+
+        actions: list[ft.Control] = []
+        if callable(self._on_open_url):
+            actions.append(
+                ft.TextButton(
+                    "Mở WebView",
+                    on_click=_open_web,
+                )
+            )
+        actions.append(ft.TextButton("Đóng", on_click=_close_dlg))
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            bgcolor=C.SURFACE,
+            title=ft.Text(f"Xem lại: {title}", size=15, color=C.TEXT_PRIMARY),
+            content=ft.Container(
+                width=520,
+                height=440,
+                content=ft.ListView(controls=items, spacing=8, expand=True),
+            ),
+            actions=actions,
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        try:
+            self._page.show_dialog(dlg)
+        except Exception:
+            dlg.open = True
+        try:
+            self._page.update()
+        except Exception:
+            pass
 
     async def _open_quiz(self, _event=None):
         if self._quiz_open_btn.disabled:

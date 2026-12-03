@@ -979,6 +979,14 @@ class QuizActivityView(_BasePaneActivityView):
         self._runtime_notice = ""
         self._load_async()
 
+    def apply_summary(self, summary: QuizActivitySummary) -> None:
+        """Apply a freshly fetched summary in-place without triggering a second GET."""
+        if self._disposed:
+            return
+        self._runtime_notice = ""
+        self._review_cache.clear()
+        self._marshal_ui(lambda: self._render_quiz(summary))
+
     def set_runtime_notice(self, message: str) -> None:
         """Display or clear an inline runtime notice on the quiz summary."""
         self._runtime_notice = str(message or "").strip()
@@ -1133,6 +1141,40 @@ class QuizActivityView(_BasePaneActivityView):
                 selectable=True,
             ),
         ]
+        q_media_hints = tuple(getattr(q, "media_hints", ()) or ())
+        if q_media_hints:
+            media_labels = {
+                "audio": "âm thanh",
+                "image": "hình ảnh",
+                "cloze": "điền khuyết Cloze",
+                "mathjax": "công thức toán",
+            }
+            desc = ", ".join(media_labels.get(h, h) for h in q_media_hints)
+            body_controls.append(
+                ft.Container(
+                    bgcolor=C.BG,
+                    border=ft.Border.all(1, C.BORDER),
+                    border_radius=6,
+                    padding=ft.Padding.symmetric(horizontal=8, vertical=5),
+                    content=ft.Row(
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(
+                                ft.Icons.PERM_MEDIA_OUTLINED,
+                                size=14,
+                                color=C.ACCENT,
+                            ),
+                            ft.Text(
+                                f"Câu hỏi chứa {desc} — mở bản gốc trên WebView để xem đầy đủ.",
+                                size=11,
+                                color=C.TEXT_SECONDARY,
+                                expand=True,
+                            ),
+                        ],
+                    ),
+                )
+            )
 
         # Render structured choices (A, B, C, D / True-False / Matching)
         if q.choices:
@@ -1629,7 +1671,21 @@ class QuizActivityView(_BasePaneActivityView):
                 )
             )
 
-        review_list_view.controls = [top_bar, summary_card, *question_cards]
+        media_banner_controls: list[ft.Control] = []
+        if getattr(report, "has_rich_media", False) or getattr(report, "media_hints", ()):
+            media_banner_controls.append(
+                build_offline_banner(
+                    "Bài làm có âm thanh / hình ảnh / Cloze / công thức — bấm 'Xem bản gốc trên WebView' để nghe và xem đầy đủ.",
+                    icon=ft.Icons.PERM_MEDIA_OUTLINED,
+                )
+            )
+
+        review_list_view.controls = [
+            top_bar,
+            *media_banner_controls,
+            summary_card,
+            *question_cards,
+        ]
         self._body_host.content = review_list_view
         safe_control_update(self)
 
@@ -1650,9 +1706,28 @@ class QuizActivityView(_BasePaneActivityView):
 
         def _worker() -> None:
             rev_url = att_info.review_url if att_info is not None else ""
+            att_num = att_info.attempt_number if att_info is not None else 1
+            att_state_lbl = att_info.state if att_info is not None else ""
             if hasattr(self._svc, "fetch_quiz_review_report"):
-                report = self._svc.fetch_quiz_review_report(
-                    attempt_id, source=self._source, review_url=rev_url
+                fetch_fn = self._svc.fetch_quiz_review_report
+                try:
+                    sig_params = inspect.signature(fetch_fn).parameters
+                except (TypeError, ValueError):
+                    sig_params = {}
+                accepts_kwargs = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig_params.values()
+                )
+                extra_kw: dict[str, Any] = {}
+                if accepts_kwargs or "attempt_number" in sig_params:
+                    extra_kw["attempt_number"] = att_num
+                if accepts_kwargs or "state_label" in sig_params:
+                    extra_kw["state_label"] = att_state_lbl
+                report = fetch_fn(
+                    attempt_id,
+                    source=self._source,
+                    review_url=rev_url,
+                    **extra_kw,
                 )
             else:
                 legacy_items = self._svc.fetch_quiz_review(attempt_id)
@@ -1675,10 +1750,13 @@ class QuizActivityView(_BasePaneActivityView):
 
             def _apply() -> None:
                 if not report.questions:
-                    self._render_quiz(
-                        summary,
-                        notice="Bài làm này chưa cho phép xem lại chi tiết qua API; hãy mở WebView ngay bên dưới.",
+                    denied_notice = (
+                        getattr(report, "notice", "")
+                        or "Giảng viên chưa cho phép xem lại chi tiết bài làm này."
+                        if getattr(report, "review_not_permitted", False)
+                        else "Bài làm này chưa cho phép xem lại chi tiết qua API; hãy mở WebView ngay bên dưới."
                     )
+                    self._render_quiz(summary, notice=denied_notice)
                     return
                 self._review_cache[attempt_id] = report
                 self._render_attempt_review(summary, att_info, report)
@@ -1783,13 +1861,29 @@ class QuizActivityView(_BasePaneActivityView):
                 )
             )
 
-        # This DTO also carries localized display states from the service. Only
-        # known terminal states can prove exhaustion; unknown states still use
-        # the authoritative Moodle entry check.
-        states = [" ".join(attempt.state.casefold().split()) for attempt in summary.attempts]
-        can_resume = any(state in {"inprogress", "in_progress", "overdue", "đang làm", "quá hạn"} for state in states)
-        terminal = bool(states) and all(state in {"finished", "abandoned", "đã hoàn thành", "đã hủy"} for state in states)
-        exhausted = bool(summary.max_attempts > 0 and len(states) >= summary.max_attempts and terminal)
+        # Normalize localized VI/EN attempt states via canonical activity_status.
+        # Only known terminal states can prove exhaustion; unknown states still
+        # use the authoritative Moodle entry check.
+        from core.activity_status import (
+            COMPLETED_SUBMISSION_STATUSES,
+            normalize_submission_status,
+        )
+
+        normalized_states = [
+            normalize_submission_status(attempt.state) for attempt in summary.attempts
+        ]
+        can_resume = any(
+            st in {"in_progress", "overdue"} for st in normalized_states
+        )
+        terminal = bool(normalized_states) and all(
+            st in (COMPLETED_SUBMISSION_STATUSES | {"abandoned"})
+            for st in normalized_states
+        )
+        exhausted = bool(
+            summary.max_attempts > 0
+            and len(normalized_states) >= summary.max_attempts
+            and terminal
+        )
         if self._on_start_quiz is not None or (summary.web_url and self._on_open_webview is not None):
             controls.append(
                 ft.FilledButton(
@@ -1813,6 +1907,29 @@ class QuizActivityView(_BasePaneActivityView):
                 )
             )
             for att in summary.attempts:
+                can_review = bool(att.review_url) and bool(
+                    getattr(att, "review_permitted", True)
+                )
+                review_btn = (
+                    ft.OutlinedButton(
+                        "Xem lại",
+                        icon=ft.Icons.FACT_CHECK_OUTLINED,
+                        on_click=lambda _e, aid=att.attempt_id, a_obj=att: self._open_attempt_review(
+                            summary, aid, a_obj
+                        ),
+                    )
+                    if can_review
+                    else ft.OutlinedButton(
+                        "Chưa cho phép xem lại",
+                        icon=ft.Icons.LOCK_OUTLINE_ROUNDED,
+                        disabled=True,
+                        tooltip=(
+                            getattr(att, "review_notice", "")
+                            or "Giảng viên chưa cho phép xem lại bài làm này."
+                        ),
+                        on_click=None,
+                    )
+                )
                 controls.append(
                     ft.Container(
                         bgcolor=C.SURFACE,
@@ -1845,13 +1962,7 @@ class QuizActivityView(_BasePaneActivityView):
                                         ),
                                     ],
                                 ),
-                                ft.OutlinedButton(
-                                    "Xem lại",
-                                    icon=ft.Icons.FACT_CHECK_OUTLINED,
-                                    on_click=lambda _e, aid=att.attempt_id, a_obj=att: self._open_attempt_review(
-                                        summary, aid, a_obj
-                                    ),
-                                ),
+                                review_btn,
                             ],
                         ),
                     )

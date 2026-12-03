@@ -3658,25 +3658,9 @@ class AppController:
         )
         orig_open_quiz_activity = getattr(self.quiz_player_view, "open_activity", None)
         if callable(orig_open_quiz_activity):
-
-            def _guarded_open_quiz_activity(activity, *q_args, **q_kwargs):
-                quiz_url = (
-                    str(activity.get("url") or "")
-                    if isinstance(activity, dict)
-                    else ""
-                )
-                site_kind = _classify_uth_url(quiz_url) if quiz_url else "courses"
-                if site_kind not in {"courses", "thnn"}:
-                    site_kind = "courses"
-                active_maint = self._resolve_active_maintenance_notice(site_kind)
-                if active_maint is not None:
-                    self._handle_uth_maintenance(
-                        active_maint, user_initiated=True
-                    )
-                    return None
-                return orig_open_quiz_activity(activity, *q_args, **q_kwargs)
-
-            self.quiz_player_view.open_activity = _guarded_open_quiz_activity
+            self.quiz_player_view.open_activity = (
+                self._wrap_guarded_open_quiz_activity(orig_open_quiz_activity)
+            )
         self._app_webview_pane = None
         self._app_webview_host = ft.Container(
             expand=True,
@@ -6891,8 +6875,50 @@ class AppController:
                 overlay.reload()
             overlay.set_runtime_notice(msg)
 
+    def _wrap_guarded_open_quiz_activity(self, orig_open_quiz_activity):
+        """Route maintenance checks using QuizLaunchTarget (arg0) or activity dict (q_args[0])."""
+        from collections.abc import Mapping as _Mapping
+
+        def _guarded_open_quiz_activity(target_or_activity, *q_args, **q_kwargs):
+            quiz_url = ""
+            site_kind = ""
+            if isinstance(target_or_activity, _Mapping):
+                quiz_url = str(target_or_activity.get("url") or "")
+                site_kind = (
+                    str(target_or_activity.get("site_identity") or "")
+                    .strip()
+                    .casefold()
+                )
+            else:
+                quiz_url = str(getattr(target_or_activity, "url", "") or "")
+                site_kind = (
+                    str(getattr(target_or_activity, "site_identity", "") or "")
+                    .strip()
+                    .casefold()
+                )
+            if q_args and isinstance(q_args[0], _Mapping):
+                if not quiz_url:
+                    quiz_url = str(q_args[0].get("url") or "")
+                if site_kind not in {"courses", "thnn"}:
+                    site_kind = (
+                        str(q_args[0].get("site_identity") or "")
+                        .strip()
+                        .casefold()
+                    )
+            if site_kind not in {"courses", "thnn"}:
+                site_kind = _classify_uth_url(quiz_url) if quiz_url else "courses"
+            if site_kind not in {"courses", "thnn"}:
+                site_kind = "courses"
+            active_maint = self._resolve_active_maintenance_notice(site_kind)
+            if active_maint is not None:
+                self._handle_uth_maintenance(active_maint, user_initiated=True)
+                return None
+            return orig_open_quiz_activity(target_or_activity, *q_args, **q_kwargs)
+
+        return _guarded_open_quiz_activity
+
     async def _on_quiz_player_closed(self, activity: dict | None) -> None:
-        """Refresh quiz state from Moodle after the native player is released."""
+        """Refresh quiz state from Moodle in a single GET after the native player is released."""
         self._sync_quiz_immersive(False)
         if not isinstance(activity, dict):
             return
@@ -6921,49 +6947,88 @@ class AppController:
                 or (_urlsplit(url).hostname or "").casefold()
                 == "thnn.ut.edu.vn"
             )
-            if is_thnn:
-                act_svc = getattr(self, "_course_activity_service", None)
-                fetch_quiz_fn = getattr(act_svc, "fetch_quiz_activity", None)
-                if callable(fetch_quiz_fn):
-                    from core.courses.models import CourseModuleItem
+            source_site = "thnn" if is_thnn else "courses"
+            courses_visible = bool(
+                getattr(getattr(self, "courses_view", None), "visible", False)
+            )
+            overlay = (
+                self._active_course_quiz_overlay(activity) if courses_visible else None
+            )
 
-                    raw_cmid = activity.get("cmid")
-                    cmid_val = 0
-                    if raw_cmid is not None and not isinstance(raw_cmid, bool):
-                        try:
-                            cmid_val = int(raw_cmid)
-                        except (TypeError, ValueError):
-                            cmid_val = 0
-                    if cmid_val <= 0 and "id=" in url:
-                        try:
-                            cmid_val = int(url.split("id=")[-1].split("&")[0])
-                        except (ValueError, IndexError):
-                            cmid_val = 0
-                    mod_stub = CourseModuleItem(
-                        cmid=max(0, cmid_val),
-                        instance_id=int(activity.get("quiz_id") or 0),
-                        modname="quiz",
-                        name=str(activity.get("title") or "Bài kiểm tra"),
-                        section_id=0,
-                        url=url,
-                        web_url=url,
+            courses_cli = getattr(self.orchestrator, "client", None)
+            ws_gate = (
+                getattr(courses_cli, "ws_gate", None)
+                if courses_cli is not None
+                else None
+            )
+            ws_origin = (
+                str(getattr(courses_cli, "moodle_site_origin", "") or "")
+                if courses_cli is not None
+                else ""
+            )
+            courses_ws_enabled = (
+                bool(ws_gate.is_ws_available(ws_origin))
+                if (ws_gate is not None and ws_origin)
+                else True
+            )
+
+            act_svc = getattr(self, "_course_activity_service", None)
+            fetch_quiz_fn = getattr(act_svc, "fetch_quiz_activity", None)
+            summary_applied = False
+
+            if not detail_refreshed and callable(fetch_quiz_fn) and (
+                is_thnn or overlay is not None or not courses_ws_enabled
+            ):
+                from core.courses.models import CourseModuleItem
+
+                raw_cmid = activity.get("cmid")
+                cmid_val = 0
+                if raw_cmid is not None and not isinstance(raw_cmid, bool):
+                    try:
+                        cmid_val = int(raw_cmid)
+                    except (TypeError, ValueError):
+                        cmid_val = 0
+                if cmid_val <= 0 and "id=" in url:
+                    try:
+                        cmid_val = int(url.split("id=")[-1].split("&")[0])
+                    except (ValueError, IndexError):
+                        cmid_val = 0
+                course_id_val = int(activity.get("course_id") or 0)
+                mod_stub = CourseModuleItem(
+                    cmid=max(0, cmid_val),
+                    instance_id=int(activity.get("quiz_id") or 0),
+                    modname="quiz",
+                    name=str(activity.get("title") or "Bài kiểm tra"),
+                    section_id=0,
+                    url=url,
+                    web_url=url,
+                )
+                summary = await asyncio.to_thread(
+                    fetch_quiz_fn,
+                    source_site,
+                    mod_stub,
+                    course_id=course_id_val,
+                )
+                att_list = getattr(summary, "attempts", None) or ()
+                att_statuses = [
+                    normalize_submission_status(att.state) for att in att_list
+                ]
+                resolved_status = ""
+                if "graded" in att_statuses:
+                    resolved_status = "graded"
+                elif any(st in COMPLETED_SUBMISSION_STATUSES for st in att_statuses):
+                    resolved_status = "submitted"
+                if resolved_status:
+                    await self._sync_resolved_activity_status_async(
+                        url,
+                        resolved_status,
+                        expected_epoch=start_account_epoch,
                     )
-                    summary = await asyncio.to_thread(
-                        fetch_quiz_fn,
-                        "thnn",
-                        mod_stub,
-                        course_id=int(activity.get("course_id") or 0),
-                    )
-                    if any(
-                        normalize_submission_status(att.state)
-                        in COMPLETED_SUBMISSION_STATUSES
-                        for att in (getattr(summary, "attempts", None) or ())
-                    ):
-                        await self._sync_resolved_activity_status_async(
-                            url,
-                            "submitted",
-                            expected_epoch=start_account_epoch,
-                        )
+                if overlay is not None:
+                    apply_fn = getattr(overlay, "apply_summary", None)
+                    if callable(apply_fn):
+                        apply_fn(summary)
+                        summary_applied = True
             elif not detail_refreshed and callable(
                 getattr(self.orchestrator, "fetch_full_details", None)
             ):
@@ -6985,10 +7050,8 @@ class AppController:
                         expected_epoch=start_account_epoch,
                     )
 
-            if getattr(getattr(self, "courses_view", None), "visible", False):
-                overlay = self._active_course_quiz_overlay(activity)
-                if overlay is not None:
-                    overlay.reload()
+            if overlay is not None and not summary_applied and not detail_refreshed:
+                overlay.reload()
         except Exception:
             logger.exception("Quiz detail refresh failed after player close")
         finally:

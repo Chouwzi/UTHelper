@@ -119,6 +119,8 @@ class QuizAttemptInfo:
     score_text: str = ""
     time_submitted: str = ""
     review_url: str = ""
+    review_permitted: bool = True
+    review_notice: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +230,7 @@ class QuizReviewQuestion:
     right_answer_text: str = ""
     specific_feedback: str = ""
     general_feedback: str = ""
+    media_hints: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +249,10 @@ class QuizAttemptReviewReport:
     partial_count: int = 0
     unanswered_count: int = 0
     questions: tuple[QuizReviewQuestion, ...] = ()
+    has_rich_media: bool = False
+    media_hints: tuple[str, ...] = ()
+    review_not_permitted: bool = False
+    notice: str = ""
 
 
 _NON_READABLE_TAGS = (
@@ -537,11 +544,87 @@ def _classify_question_state(
         return "incorrect", "Sai"
     if "partial" in low_status or "một phần" in low_status:
         return "partial", "Đúng một phần"
-    if "not answered" in low_status or "chưa trả lời" in low_status:
+    if "not answered" in low_status or "chưa trả lời" in low_status or "không trả lời" in low_status:
         return "unanswered", "Chưa trả lời"
-    if "complete" in low_status or st == "complete":
+    if (
+        "complete" in low_status
+        or "hoàn thành" in low_status
+        or st == "complete"
+        or "complete" in classes
+    ):
         return "complete", status_clean or "Đã trả lời"
     return "neutral", status_clean or "Đã chấm"
+
+
+_AUDIO_HREF_RE = re.compile(r"\.(?:mp3|wav|ogg|m4a|aac|flac)(?:[?#]|$)", re.IGNORECASE)
+_ICON_IMG_CLASSES = frozenset(
+    {"icon", "iconsmall", "smallicon", "questioncorrectnessicon"}
+)
+
+
+def _detect_question_media_hints(
+    que_root: Any, qtype: str, que_classes: set[str]
+) -> tuple[str, ...]:
+    """Detect audio, non-icon content images, Cloze subquestions, and MathJax before tag stripping."""
+    hints: list[str] = []
+    lower_classes = {c.lower() for c in que_classes}
+
+    has_audio = (
+        que_root.find("audio") is not None
+        or que_root.select_one(
+            "source[type^='audio'], .mediaplugin_videojs, .mediaplugin_html5audio"
+        )
+        is not None
+        or any(
+            _AUDIO_HREF_RE.search(str(a.get("href") or ""))
+            for a in que_root.find_all("a", href=True)
+        )
+    )
+    if has_audio:
+        hints.append("audio")
+
+    content_imgs = que_root.select(".qtext img, .answer img, .formulation img, .feedback img")
+    if not content_imgs:
+        content_imgs = que_root.find_all("img")
+    has_content_image = False
+    for img in content_imgs:
+        src = str(img.get("src") or "").strip()
+        if not src:
+            continue
+        img_cls = {str(c).lower() for c in (img.get("class") or [])}
+        src_low = src.lower()
+        if (img_cls & _ICON_IMG_CLASSES) or "/theme/image.php" in src_low or "/pix/" in src_low:
+            continue
+        has_content_image = True
+        break
+    if has_content_image:
+        hints.append("image")
+
+    if (
+        qtype == "multianswer"
+        or "multianswer" in lower_classes
+        or que_root.select_one(".subquestion, span.subquestion") is not None
+    ):
+        hints.append("cloze")
+
+    has_mathjax = (
+        que_root.select_one(
+            "script[type*='math/tex'], .filter_mathjaxloader_equation, math"
+        )
+        is not None
+    )
+    if not has_mathjax:
+        raw_qtext = _clean_text(que_root.select_one(".qtext") or que_root)
+        if (
+            ("\\(" in raw_qtext and "\\)" in raw_qtext)
+            or ("\\[" in raw_qtext and "\\]" in raw_qtext)
+            or "$$" in raw_qtext
+        ):
+            has_mathjax = True
+    if has_mathjax:
+        hints.append("mathjax")
+
+    return tuple(hints)
 
 
 def _extract_choice_label(raw_num: str, idx: int) -> str:
@@ -559,6 +642,28 @@ def _parse_single_quiz_question_dom(
 ) -> tuple[QuizReviewQuestion, bool]:
     """Parse one Moodle ``div.que`` DOM block into a structured ``QuizReviewQuestion``."""
     meta = raw_meta or {}
+    que_root_pre = que_soup.select_one("div.que") or que_soup
+    raw_classes_pre = que_root_pre.get("class") if hasattr(que_root_pre, "get") else None
+    que_classes_pre = {str(c) for c in (raw_classes_pre or []) if c}
+    qtype_pre = str(meta.get("type") or "").strip().lower()
+    if not qtype_pre:
+        for cls_tok in que_classes_pre:
+            if cls_tok.lower() in {
+                "multichoice",
+                "truefalse",
+                "shortanswer",
+                "match",
+                "numerical",
+                "essay",
+                "multianswer",
+                "description",
+                "gapselect",
+                "ddwtos",
+            }:
+                qtype_pre = cls_tok.lower()
+                break
+    media_hints = _detect_question_media_hints(que_root_pre, qtype_pre, que_classes_pre)
+
     for junk in list(que_soup.find_all(_NON_READABLE_TAGS)):
         if not getattr(junk, "decomposed", False):
             junk.decompose()
@@ -840,6 +945,7 @@ def _parse_single_quiz_question_dom(
             right_answer_text=clean_right,
             specific_feedback=specific_fb,
             general_feedback=general_fb,
+            media_hints=media_hints,
         ),
         not is_info_only,
     )
@@ -907,6 +1013,12 @@ def parse_quiz_attempt_review_payload(
             elif parsed_q.state_kind == "unanswered":
                 unanswered_n += 1
 
+    all_media_hints: list[str] = []
+    for q in questions:
+        for hint in q.media_hints:
+            if hint not in all_media_hints:
+                all_media_hints.append(hint)
+
     grade_display = formatted_grade_banner or (f"{grade_str} / 10" if grade_str else sumgrades_str)
     return QuizAttemptReviewReport(
         attempt_id=attempt_id,
@@ -921,38 +1033,99 @@ def parse_quiz_attempt_review_payload(
         partial_count=partial_n,
         unanswered_count=unanswered_n,
         questions=tuple(questions),
+        has_rich_media=bool(all_media_hints),
+        media_hints=tuple(all_media_hints),
     )
 
 
+_REVIEW_STATE_LABEL_MAP: dict[str, str] = {
+    "finished": "Đã hoàn thành",
+    "đã xong": "Đã hoàn thành",
+    "đã hoàn thành": "Đã hoàn thành",
+    "in progress": "Đang làm",
+    "inprogress": "Đang làm",
+    "đang hoàn thiện": "Đang làm",
+    "đang làm": "Đang làm",
+    "overdue": "Quá hạn",
+    "quá hạn": "Quá hạn",
+    "never submitted": "Đã hủy",
+    "không bao giờ được nộp": "Đã hủy",
+    "abandoned": "Đã hủy",
+    "đã hủy": "Đã hủy",
+}
+
+_REVIEW_DENIED_PHRASES = (
+    "review not permitted",
+    "reviewing is not permitted",
+    "you are not allowed to review",
+    "không được phép xem lại",
+    "bạn không được phép xem lại",
+    "không được phép",
+    "not permitted",
+)
+
+
 def parse_quiz_review_html_page(
-    html_text: str, *, attempt_id: int = 0
+    html_text: str,
+    *,
+    attempt_id: int = 0,
+    attempt_number: int = 1,
+    state_label: str = "",
+    final_url: str = "",
 ) -> QuizAttemptReviewReport:
-    """Parse ``/mod/quiz/review.php`` HTML directly (for THNN or session fallback)."""
+    """Parse ``/mod/quiz/review.php`` HTML directly (Moodle 4.3 & 4.5, EN & VI)."""
     soup = BeautifulSoup(html_text or "", BS4_PARSER)
+    root = soup.select_one("#region-main") or soup
     grade_text = ""
+    raw_score_text = ""
     duration_text = ""
     finished_text = ""
-    for tr in soup.select("table.quizreviewsummary tr"):
-        th = _clean_text(tr.find("th")).lower()
+    parsed_state_label = ""
+    diem_values: list[str] = []
+
+    for tr in root.select("table.quizreviewsummary tr"):
+        th = " ".join(_clean_text(tr.find("th")).casefold().split())
         td = _clean_text(tr.find("td"))
         if not td:
             continue
-        if "grade" in th or "điểm" in th:
+        if th in {"status", "state", "trạng thái"} or "status" in th or "trạng thái" in th:
+            parsed_state_label = _REVIEW_STATE_LABEL_MAP.get(td.casefold(), td)
+        elif "grade" in th:
             grade_text = td
-        elif "time taken" in th or "thời gian thực hiện" in th:
+        elif "marks" in th or "điểm số" in th:
+            raw_score_text = td
+        elif "điểm" in th:
+            diem_values.append(td)
+        elif (
+            "time taken" in th
+            or "duration" in th
+            or "thời gian thực hiện" in th
+            or "thời gian" in th
+        ):
             duration_text = td
         elif "completed" in th or "kết thúc" in th:
             finished_text = td
 
+    if not grade_text and diem_values:
+        if len(diem_values) >= 2:
+            raw_score_text = raw_score_text or diem_values[0]
+            grade_text = diem_values[-1]
+        else:
+            grade_text = diem_values[0]
+
     questions: list[QuizReviewQuestion] = []
+    all_media_hints: list[str] = []
     seq = 1
     correct_n = 0
     incorrect_n = 0
     partial_n = 0
     unanswered_n = 0
-    for que_div in soup.select("div.que"):
+    for que_div in root.select("div.que"):
         parsed_q, counted = _parse_single_quiz_question_dom(que_div, seq_number=seq)
         questions.append(parsed_q)
+        for hint in parsed_q.media_hints:
+            if hint not in all_media_hints:
+                all_media_hints.append(hint)
         if counted:
             seq += 1
             if parsed_q.state_kind == "correct":
@@ -964,11 +1137,33 @@ def parse_quiz_review_html_page(
             elif parsed_q.state_kind == "unanswered":
                 unanswered_n += 1
 
+    review_not_permitted = False
+    notice = ""
+    if not questions:
+        redirected_to_view = (
+            bool(final_url)
+            and urlsplit(final_url).path.casefold().endswith("/mod/quiz/view.php")
+        )
+        norev_node = root.select_one(".noreviewmessage")
+        root_low = _clean_text(root).casefold()
+        if (
+            redirected_to_view
+            or norev_node is not None
+            or any(phrase in root_low for phrase in _REVIEW_DENIED_PHRASES)
+        ):
+            review_not_permitted = True
+            notice = (
+                _clean_text(norev_node)
+                or "Không được phép xem lại chi tiết bài làm này."
+            )
+
+    resolved_state = state_label or parsed_state_label or "Đã hoàn thành"
     return QuizAttemptReviewReport(
         attempt_id=attempt_id,
-        attempt_number=1,
-        state_label="Đã hoàn thành",
+        attempt_number=max(1, int(attempt_number or 1)),
+        state_label=resolved_state,
         grade_text=grade_text,
+        raw_score_text=raw_score_text,
         duration_text=duration_text,
         finished_at_text=finished_text,
         correct_count=correct_n,
@@ -976,6 +1171,10 @@ def parse_quiz_review_html_page(
         partial_count=partial_n,
         unanswered_count=unanswered_n,
         questions=tuple(questions),
+        has_rich_media=bool(all_media_hints),
+        media_hints=tuple(all_media_hints),
+        review_not_permitted=review_not_permitted,
+        notice=notice,
     )
 
 
@@ -1645,6 +1844,75 @@ class CourseActivityService:
     # ------------------------------------------------------------------
     # Quiz
     # ------------------------------------------------------------------
+    def _ws_available_for_courses(self, web_url: str = "") -> bool:
+        courses_cli = self._client_for("courses")
+        if courses_cli is None:
+            return True
+        ws_gate = getattr(courses_cli, "ws_gate", None)
+        if ws_gate is None:
+            return True
+        origin = self._origin_for(courses_cli, web_url or "https://courses.ut.edu.vn")
+        if not origin:
+            return True
+        try:
+            return bool(ws_gate.is_ws_available(origin))
+        except Exception:
+            return True
+
+    @staticmethod
+    def build_quiz_summary_from_overview(
+        module: CourseModuleItem,
+        overview: Any,
+        *,
+        web_url: str = "",
+        quiz_id: int = 0,
+    ) -> QuizActivitySummary:
+        """Convert a ``ParsedQuizOverview`` into ``QuizActivitySummary``."""
+        resolved_web_url = _safe_http_url(web_url or module.web_url or module.url)
+        attempts: list[QuizAttemptInfo] = []
+        for att in getattr(overview, "attempts", ()) or ():
+            score_text = str(att.grade_text or att.marks_text or "").strip()
+            if (
+                score_text
+                and att.max_grade is not None
+                and "/" not in score_text
+                and "out of" not in score_text.casefold()
+                and "trên" not in score_text.casefold()
+            ):
+                score_text = f"{score_text} / {_format_score_num(att.max_grade)}"
+            review_url = att.review_url if att.review_permitted else ""
+            attempts.append(
+                QuizAttemptInfo(
+                    attempt_number=int(att.attempt_number),
+                    attempt_id=int(att.attempt_id or 0),
+                    state=str(att.state_label or att.raw_state or att.state or "Đã hoàn thành"),
+                    score_text=score_text,
+                    time_submitted=str(att.time_submitted or att.completed_on or ""),
+                    review_url=_safe_http_url(review_url),
+                    review_permitted=bool(att.review_permitted and review_url),
+                    review_notice=str(att.review_notice or ""),
+                )
+            )
+        intro_src = str(getattr(overview, "intro_html", "") or module.description_html or "")
+        return QuizActivitySummary(
+            cmid=int(module.cmid or getattr(overview, "cmid", 0) or 0),
+            quiz_id=int(quiz_id or module.instance_id or 0),
+            title=html.unescape(
+                str(getattr(overview, "title", "") or module.name or "Bài kiểm tra")
+            ),
+            intro=_html_to_readable_markdown(intro_src) if intro_src else "",
+            time_open=int(getattr(overview, "time_open", 0) or 0),
+            time_close=int(getattr(overview, "time_close", 0) or 0),
+            time_limit_seconds=int(getattr(overview, "time_limit_seconds", 0) or 0),
+            max_attempts=int(getattr(overview, "max_attempts", 0) or 0),
+            grade_method=str(getattr(overview, "grade_method", "") or ""),
+            access_rules=tuple(getattr(overview, "access_rules", ()) or ()),
+            prevent_reasons=tuple(getattr(overview, "prevent_messages", ()) or ()),
+            attempts=tuple(attempts),
+            can_attempt_in_webview=bool(resolved_web_url),
+            web_url=resolved_web_url,
+        )
+
     def fetch_quiz_activity(
         self,
         source: CourseSource,
@@ -1657,8 +1925,13 @@ class CourseActivityService:
         attempts: list[QuizAttemptInfo] = []
         quiz_id = int(module.instance_id or 0)
         web_url = _safe_http_url(module.web_url or module.url)
+        ws_used = False
 
-        if source == "courses" and self._service is not None:
+        if (
+            source == "courses"
+            and self._service is not None
+            and self._ws_available_for_courses(web_url)
+        ):
             try:
                 quizzes = self._service.get_quizzes_by_courses([int(course_id)]) or []
                 for q in quizzes:
@@ -1668,6 +1941,7 @@ class CourseActivityService:
                     ):
                         quiz_meta = q
                         quiz_id = int(q.get("id") or quiz_id)
+                        ws_used = True
                         break
             except Exception as exc:
                 logger.warning("get_quizzes_by_courses failed: %s", exc)
@@ -1720,9 +1994,13 @@ class CourseActivityService:
                         raw_st = str(att.get("state") or "finished").lower()
                         fin_str = _format_epoch_vn(att.get("timefinish"))
                         rev_url = (
-                            f"{origin_base}/mod/quiz/review.php?attempt={att_id}"
-                            if att_id > 0
-                            else ""
+                            f"{origin_base}/mod/quiz/review.php?attempt={att_id}&cmid={module.cmid}&showall=1"
+                            if att_id > 0 and module.cmid > 0
+                            else (
+                                f"{origin_base}/mod/quiz/review.php?attempt={att_id}&showall=1"
+                                if att_id > 0
+                                else ""
+                            )
                         )
                         attempts.append(
                             QuizAttemptInfo(
@@ -1732,41 +2010,35 @@ class CourseActivityService:
                                 score_text=score_text,
                                 time_submitted=fin_str,
                                 review_url=rev_url,
+                                review_permitted=bool(rev_url),
                             )
                         )
+                    if attempts:
+                        ws_used = True
                 except Exception as exc:
                     logger.warning("get_quiz_attempts failed: %s", exc)
-        elif source == "thnn":
-            client = self._client_for("thnn")
+
+        if not ws_used:
+            client = self._client_for(source)
             if client is not None and web_url:
                 try:
                     final_u, html_text, redir = client.open_session_url(web_url)
                     if not redir and html_text:
-                        base = self._origin_for(client, final_u or web_url)
-                        soup_q = BeautifulSoup(html_text, BS4_PARSER)
-                        for idx_r, tr in enumerate(
-                            soup_q.select("table.quizattemptsummary tbody tr"), start=1
-                        ):
-                            rev_a = tr.select_one("a[href*='review.php']")
-                            href = str(rev_a.get("href") or "").strip() if rev_a else ""
-                            full_rev = _safe_http_url(urljoin(f"{base}/", href)) if href else ""
-                            qs_rev = parse_qs(urlsplit(full_rev).query)
-                            raw_aid = (qs_rev.get("attempt") or ["0"])[0]
-                            aid = int(raw_aid) if raw_aid.isdigit() else 0
-                            cells = [_clean_text(td) for td in tr.find_all(["td", "th"])]
-                            st_txt = cells[1] if len(cells) > 1 else "Đã hoàn thành"
-                            sc_txt = cells[2] if len(cells) > 2 else ""
-                            attempts.append(
-                                QuizAttemptInfo(
-                                    attempt_number=idx_r,
-                                    attempt_id=aid,
-                                    state=st_txt,
-                                    score_text=sc_txt,
-                                    review_url=full_rev,
-                                )
-                            )
+                        from core.moodle.quiz_overview_parser import (
+                            parse_quiz_overview_html,
+                        )
+
+                        overview = parse_quiz_overview_html(
+                            html_text, final_u or web_url
+                        )
+                        return self.build_quiz_summary_from_overview(
+                            module,
+                            overview,
+                            web_url=final_u or web_url,
+                            quiz_id=quiz_id,
+                        )
                 except Exception as exc:
-                    logger.debug("THNN quiz summary HTML parse skipped: %s", exc)
+                    logger.debug("%s quiz summary HTML parse skipped: %s", source, exc)
 
         grade_methods = {
             1: "Điểm cao nhất",
@@ -1799,9 +2071,16 @@ class CourseActivityService:
         *,
         source: CourseSource = "courses",
         review_url: str = "",
+        attempt_number: int = 1,
+        state_label: str = "",
     ) -> QuizAttemptReviewReport:
         """Fetch and parse structured quiz review questions, options, and feedback."""
-        if source == "courses" and self._service is not None and attempt_id > 0:
+        if (
+            source == "courses"
+            and self._service is not None
+            and attempt_id > 0
+            and self._ws_available_for_courses(review_url)
+        ):
             fn = getattr(self._service, "get_quiz_attempt_review", None)
             if callable(fn):
                 try:
@@ -1813,7 +2092,7 @@ class CourseActivityService:
                 except Exception as exc:
                     logger.warning("get_quiz_attempt_review failed: %s", exc)
 
-        # Fallback: session HTML scrape (/mod/quiz/review.php?attempt=ID&showall=1)
+        # Session HTML scrape (/mod/quiz/review.php?attempt=ID&cmid=CMID&showall=1)
         client = self._client_for(source)
         if client is not None and (review_url or attempt_id > 0):
             base = self._origin_for(client, review_url or f"https://{source}.ut.edu.vn")
@@ -1822,15 +2101,25 @@ class CourseActivityService:
                 sep = "&" if "?" in target else "?"
                 target = f"{target}{sep}showall=1"
             try:
-                _final, html_text, redir = client.open_session_url(target)
+                final_u, html_text, redir = client.open_session_url(target)
                 if not redir and html_text:
-                    report = parse_quiz_review_html_page(html_text, attempt_id=int(attempt_id))
-                    if report.questions:
+                    report = parse_quiz_review_html_page(
+                        html_text,
+                        attempt_id=int(attempt_id),
+                        attempt_number=int(attempt_number or 1),
+                        state_label=state_label,
+                        final_url=final_u or target,
+                    )
+                    if report.questions or report.review_not_permitted:
                         return report
             except Exception as exc:
                 logger.debug("Quiz HTML review fallback skipped: %s", exc)
 
-        return QuizAttemptReviewReport(attempt_id=int(attempt_id))
+        return QuizAttemptReviewReport(
+            attempt_id=int(attempt_id),
+            attempt_number=max(1, int(attempt_number or 1)),
+            state_label=state_label,
+        )
 
     def fetch_quiz_review(self, attempt_id: int) -> list[dict[str, Any]]:
         report = self.fetch_quiz_review_report(attempt_id, source="courses")
