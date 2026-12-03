@@ -11,6 +11,7 @@ import com.uthelper.backgroundsync.data.SyncStateEntity
 import com.uthelper.backgroundsync.data.UthDatabase
 import com.uthelper.backgroundsync.network.MoodleWsClient
 import com.uthelper.backgroundsync.network.MoodleWsException
+import com.uthelper.backgroundsync.network.WsDisabledException
 import com.uthelper.backgroundsync.notification.NotificationDispatcher
 import com.uthelper.backgroundsync.notification.NotificationPolicy
 import com.uthelper.backgroundsync.notification.NotificationReconciler
@@ -40,6 +41,9 @@ class MoodleSyncWorker(
         val initialSnapshot = syncMutex.withLock {
             val settings = SettingsStore(applicationContext).read()
             if (!settings.enabled) return Result.success()
+            if (settings.workerMode == NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT) {
+                return Result.success()
+            }
             val credential = CredentialVault(applicationContext).read()
             if (credential == null) {
                 dao.setState(SyncStateEntity("token_status", "missing"))
@@ -60,7 +64,11 @@ class MoodleSyncWorker(
                 // logout or account switch cannot be overwritten by stale Room rows or alarms.
                 val currentSettings = SettingsStore(applicationContext).read()
                 val activeCredential = CredentialVault(applicationContext).read()
-                if (!currentSettings.enabled || activeCredential != credential) {
+                if (
+                    !currentSettings.enabled ||
+                    currentSettings.workerMode == NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT ||
+                    activeCredential != credential
+                ) {
                     return@withLock Result.success()
                 }
                 val latestPrevious = dao.activities().associateBy { it.activityKey }
@@ -101,19 +109,33 @@ class MoodleSyncWorker(
                 dao.setState(SyncStateEntity("last_delivered", reconciled.delivered.toString()))
                 Result.success()
             }
+        } catch (exception: WsDisabledException) {
+            syncMutex.withLock {
+                val activeCredential = CredentialVault(applicationContext).read()
+                if (activeCredential != credential) {
+                    return@withLock Result.success()
+                }
+                dao.setState(SyncStateEntity("token_status", "ws_disabled"))
+                dao.setState(
+                    SyncStateEntity("worker_mode", NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT)
+                )
+                dao.setState(SyncStateEntity("last_error", exception.message.orEmpty().take(500)))
+                runCatching { BackgroundSyncScheduler(applicationContext).cancelPeriodic() }
+                Result.failure()
+            }
         } catch (exception: MoodleWsException) {
             syncMutex.withLock {
                 val activeCredential = CredentialVault(applicationContext).read()
                 if (activeCredential != credential) {
                     return@withLock Result.success()
                 }
-                val invalidToken = exception.errorCode in setOf("invalidtoken", "accessexception")
+                val invalidToken = exception.errorCode in INVALID_TOKEN_ERROR_CODES
                 dao.setState(SyncStateEntity("token_status", if (invalidToken) "expired" else "error"))
                 dao.setState(SyncStateEntity("last_error", exception.message.orEmpty().take(500)))
                 if (invalidToken) {
                     NotificationDispatcher(applicationContext).showAuthenticationRequired()
                 }
-                if (invalidToken) Result.failure() else Result.retry()
+                classifyFailureResult(exception)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -124,13 +146,25 @@ class MoodleSyncWorker(
                     return@withLock Result.success()
                 }
                 dao.setState(SyncStateEntity("last_error", exception.javaClass.simpleName))
-                Result.retry()
+                classifyFailureResult(exception)
             }
         }
     }
 
     companion object {
         internal val syncMutex = Mutex()
+        private val INVALID_TOKEN_ERROR_CODES = setOf("invalidtoken", "accessexception")
+
+        internal fun classifyFailureResult(exception: Throwable): Result = when (exception) {
+            is WsDisabledException -> Result.failure()
+            is MoodleWsException ->
+                if (exception.errorCode in INVALID_TOKEN_ERROR_CODES) {
+                    Result.failure()
+                } else {
+                    Result.retry()
+                }
+            else -> Result.retry()
+        }
 
         internal fun mergeCoursesSnapshotActivities(
             discovered: List<ActivityEntity>,

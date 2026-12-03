@@ -352,4 +352,83 @@ class SubmittedAndThnnNotificationTest {
         assertEquals("submitted", workerMerged.getValue("assign:502").submissionState)
         assertFalse(policy.accepts(workerMerged.getValue("assign:502")))
     }
+
+    @Test
+    fun importerAndPolicyHandleWebAjaxSourcesAndMoodle4345StatusStrings() {
+        val importer = ForegroundActivityImporter()
+        val policy = NotificationPolicy(settings)
+
+        val imported = importer.parse(
+            values = listOf(
+                mapOf(
+                    "id" to "701",
+                    "title" to "AJAX Courses Open",
+                    "type" to "assignment",
+                    "deadline" to "2030-03-15 12:00:00",
+                    "url" to "https://courses.ut.edu.vn/mod/assign/view.php?id=701",
+                    "submission_status" to "Không có bài nộp nào cho bài tập này",
+                    "site_identity" to "courses",
+                    "source" to "web_assign_api",
+                ),
+                mapOf(
+                    "id" to "702",
+                    "title" to "AJAX Courses Submitted",
+                    "type" to "assignment",
+                    "deadline" to "2030-03-15 12:00:00",
+                    "url" to "https://courses.ut.edu.vn/mod/assign/view.php?id=702",
+                    "submission_status" to "Đã nộp để chấm điểm",
+                    "site_identity" to "courses",
+                    "source" to "web_assign_api",
+                ),
+                mapOf(
+                    "id" to "703",
+                    "title" to "AJAX Quiz Finished",
+                    "type" to "quiz",
+                    "deadline" to "2030-03-15 12:00:00",
+                    "url" to "https://courses.ut.edu.vn/mod/quiz/view.php?id=703",
+                    "submission_status" to "Đã xong",
+                    "site_identity" to "courses",
+                    "source" to "web_quiz_api",
+                ),
+                mapOf(
+                    "id" to "704",
+                    "title" to "AJAX Graded",
+                    "type" to "assignment",
+                    "deadline" to "2030-03-15 12:00:00",
+                    "url" to "https://courses.ut.edu.vn/mod/assign/view.php?id=704",
+                    "submission_status" to "Đã cho điểm",
+                    "site_identity" to "courses",
+                    "source" to "ajax_api",
+                ),
+                mapOf(
+                    "id" to "705",
+                    "title" to "THNN Web Quiz Unknown",
+                    "type" to "quiz",
+                    "deadline" to "2030-03-15 12:00:00",
+                    "url" to "https://thnn.ut.edu.vn/mod/quiz/view.php?id=705",
+                    "submission_status" to "unknown",
+                    "site_identity" to "thnn",
+                    "source" to "web_quiz_api",
+                ),
+            ),
+            generation = 300L,
+            previous = emptyMap(),
+        ).associateBy { it.activityKey }
+
+        assertEquals("not_submitted", imported.getValue("assign:701").submissionState)
+        assertTrue(policy.accepts(imported.getValue("assign:701")))
+
+        assertEquals("submitted", imported.getValue("assign:702").submissionState)
+        assertFalse(policy.accepts(imported.getValue("assign:702")))
+
+        assertEquals("submitted", imported.getValue("quiz:703").submissionState)
+        assertFalse(policy.accepts(imported.getValue("quiz:703")))
+
+        assertEquals("graded", imported.getValue("assign:704").submissionState)
+        assertTrue(imported.getValue("assign:704").graded)
+        assertFalse(policy.accepts(imported.getValue("assign:704")))
+
+        assertEquals("unknown", imported.getValue("thnn:quiz:705").submissionState)
+        assertTrue(policy.accepts(imported.getValue("thnn:quiz:705")))
+    }
 }
