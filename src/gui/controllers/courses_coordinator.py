@@ -578,6 +578,8 @@ class CoursesCoordinator:
             on_telemetry_submission=self._emit_submission_telemetry,
             embedded_in_pane=True,
             on_open_url=self._handle_course_url_action,
+            on_open_external=self._launch_url_safe,
+            get_account_epoch=self._resolve_account_epoch,
         )
         pane_assign_holder: dict[str, PaneAssignmentView] = {}
 

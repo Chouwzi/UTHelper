@@ -2521,6 +2521,12 @@ class PaneAssignmentView(ft.Container):
             setter(width)
 
     def dispose(self) -> None:
+        cancel_ev = getattr(self._detail_view, "_upload_cancel_event", None)
+        if cancel_ev is not None:
+            try:
+                cancel_ev.set()
+            except Exception:
+                pass
         self._detail_view.visible = False
 
     def update_theme(self) -> None:

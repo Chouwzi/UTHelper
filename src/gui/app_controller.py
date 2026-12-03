@@ -26,8 +26,14 @@ from core.data_orchestrator import DataOrchestrator
 from core.demo_sandbox import is_demo_account, normalize_demo_username
 from core.distribution import DistributionProfile, resolve_distribution_channel
 from core.maintenance import MaintenanceNotice, UthMaintenanceError
+from core.moodle.ports import MoodleTransportPort
+from core.moodle.submission_web_gateway import WebSubmissionGateway
 from core.moodle_service import MoodleService
-from core.moodle_sites import moodle_site_from_origin
+from core.moodle_sites import (
+    THNN_MOODLE_SITE,
+    moodle_site_from_origin,
+    moodle_site_from_url,
+)
 from core.portal_client import PortalClient, PortalMaintenanceError
 from core.today_schedule import (
     ScheduleLoadStatus,
@@ -279,6 +285,16 @@ class _MaintenanceAwareSubmissionWorkflow(SubmissionWorkflow):
             notice = getattr(self.client, "last_maintenance_notice", None)
         if isinstance(notice, MaintenanceNotice) and callable(self._on_maintenance):
             self._on_maintenance(notice)
+
+    def mutate_files(self, *args, **kwargs):
+        try:
+            res = super().mutate_files(*args, **kwargs)
+        except UthMaintenanceError as exc:
+            self._notify_if_maintenance(exc)
+            raise
+        if not getattr(res, "ok", True):
+            self._notify_if_maintenance()
+        return res
 
     def _mutate_files(self, *args, **kwargs):
         try:
@@ -2255,23 +2271,64 @@ class AppController:
         self._manual_update_check_requested = True
         coordinator.check_now()
 
+    def _resolve_detail_client(self, item_data=None):
+        """Route DetailView Moodle client dynamically by item site (Courses vs THNN)."""
+        data = (
+            item_data
+            if isinstance(item_data, dict)
+            else getattr(getattr(self, "detail_view", None), "_current_data", None)
+        )
+        if isinstance(data, dict):
+            site_id = str(data.get("site_identity") or "").strip().casefold()
+            raw_url = str(data.get("url") or "").strip()
+            item_site = moodle_site_from_url(raw_url) if raw_url else None
+            if site_id == "thnn" or item_site == THNN_MOODLE_SITE:
+                thnn_client = getattr(self.orchestrator, "thnn_client", None)
+                if thnn_client is not None:
+                    return thnn_client
+        return self.orchestrator.client
+
     def _submission_workflow_factory(self, client):
-        """Build a fresh workflow only for the orchestrator's current client."""
-        if client is not getattr(self.orchestrator, "client", None):
+        """Build a fresh workflow for the orchestrator's active primary or THNN client."""
+        primary_client = getattr(self.orchestrator, "client", None)
+        thnn_client = getattr(self.orchestrator, "thnn_client", None)
+        if client is None or (client is not primary_client and client is not thnn_client):
             return None
-        configured_site = moodle_site_from_origin(settings.MOODLE_BASE_URL)
         site = moodle_site_from_origin(getattr(client, "moodle_site_origin", None))
-        call_ws_api = getattr(client, "call_ws_api", None)
-        if (
-            configured_site is None
-            or configured_site != site
-            or not callable(call_ws_api)
-        ):
+        if site is None:
             return None
+        if client is primary_client:
+            configured_site = moodle_site_from_origin(settings.MOODLE_BASE_URL)
+            if configured_site is None or configured_site != site:
+                return None
+        elif site != THNN_MOODLE_SITE:
+            return None
+
+        ws_available = site != THNN_MOODLE_SITE
+        ws_gate = getattr(client, "ws_gate", None)
+        if ws_available and ws_gate is not None and callable(
+            getattr(ws_gate, "is_ws_available", None)
+        ):
+            try:
+                ws_available = bool(ws_gate.is_ws_available(site.origin))
+            except Exception:
+                ws_available = True
+
+        gateway = None
+        if not ws_available and isinstance(client, MoodleTransportPort):
+            gateway = WebSubmissionGateway(client, site.origin)
+
+        call_ws_api = getattr(client, "call_ws_api", None)
+        if gateway is None and not callable(call_ws_api):
+            return None
+        service = (
+            MoodleService(call_ws_api, client=client) if callable(call_ws_api) else None
+        )
         return _MaintenanceAwareSubmissionWorkflow(
             client,
-            MoodleService(call_ws_api),
+            service,
             site_origin=site,
+            gateway=gateway,
             on_maintenance=lambda notice: self._notify_maintenance_from_worker(
                 notice, user_initiated=True
             ),
@@ -3690,7 +3747,7 @@ class AppController:
         self.detail_view   = DetailView(
             self.page,
             on_close=lambda: self._safe_run_task(self._close_detail),
-            get_client=lambda: self.orchestrator.client,
+            get_client=self._resolve_detail_client,
             on_status_changed=self._on_activity_status_changed,
             submission_workflow_factory=self._submission_workflow_factory,
             quiz_player_view=self.quiz_player_view,
