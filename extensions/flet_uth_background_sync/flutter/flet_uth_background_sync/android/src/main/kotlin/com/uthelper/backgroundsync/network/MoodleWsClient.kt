@@ -5,19 +5,27 @@ import com.uthelper.backgroundsync.data.NativeSettings
 import com.uthelper.backgroundsync.security.MoodleCredential
 import com.uthelper.backgroundsync.security.TrustedMoodleUri
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.Locale
 
 data class DiscoveryResult(
     val activities: List<ActivityEntity>,
     val authoritative: Boolean,
 )
 
-class MoodleWsException(message: String, val errorCode: String = "") : Exception(message)
+open class MoodleWsException(message: String, val errorCode: String = "") : Exception(message)
+
+class WsDisabledException(
+    message: String,
+    errorCode: String = "",
+    val httpStatus: Int = 0,
+) : MoodleWsException(message, errorCode)
 
 class MoodleWsClient internal constructor(
     private val credential: MoodleCredential,
@@ -76,7 +84,9 @@ class MoodleWsClient internal constructor(
             val cmid = cmid(activity.url) ?: continue
             activities[index] = when (activity.eventType) {
                 "assignment" -> assignmentIds[cmid]?.let { assignmentId ->
-                    runCatching { assignmentState(assignmentId) }.getOrNull()
+                    runCatching { assignmentState(assignmentId) }
+                        .onFailure { if (it is WsDisabledException) throw it }
+                        .getOrNull()
                         ?.let { state ->
                             activity.copy(
                                 submissionState = state,
@@ -85,7 +95,9 @@ class MoodleWsClient internal constructor(
                         }
                 } ?: activity
                 "quiz" -> quizIds[cmid]?.let { quizId ->
-                    runCatching { quizState(quizId) }.getOrNull()
+                    runCatching { quizState(quizId) }
+                        .onFailure { if (it is WsDisabledException) throw it }
+                        .getOrNull()
                         ?.let { state ->
                             activity.copy(
                                 submissionState = state,
@@ -286,19 +298,82 @@ class MoodleWsClient internal constructor(
             if (code in 300..399) {
                 throw MoodleWsException("Unexpected Moodle redirect: HTTP $code")
             }
+            val contentType = connection.contentType.orEmpty().trim().lowercase(Locale.ROOT)
             val stream = if (code in 200..299) {
                 connection.inputStream
             } else {
                 connection.errorStream
             }
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                ?: throw MoodleWsException("Empty Moodle response")
-            val response = JSONObject(text)
-            if (response.has("exception")) {
-                throw MoodleWsException(
-                    response.optString("message", "Moodle Web Service error"),
-                    response.optString("errorcode", ""),
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val trimmed = text.trim()
+
+            // Fail fast BEFORE JSONObject(text) when WS is disabled (HTTP 403, HTML, non-JSON,
+            // or disabled-WS markers) so MoodleSyncWorker returns Result.failure() without retrying.
+            if (code == HttpURLConnection.HTTP_FORBIDDEN) {
+                throw WsDisabledException(
+                    message = "Moodle Web Services disabled or forbidden (HTTP 403)",
+                    errorCode = extractWsDisabledCode(trimmed).ifEmpty { "http_403" },
+                    httpStatus = code,
                 )
+            }
+            val isServerError = code in 500..599
+            val hasNonJsonContentType = contentType.isNotEmpty() && !isJsonContentType(contentType)
+            val looksLikeHtml = trimmed.startsWith("<")
+            if (!isServerError && (hasNonJsonContentType || looksLikeHtml)) {
+                throw WsDisabledException(
+                    message = "Moodle Web Services returned non-JSON response (HTTP $code)",
+                    errorCode = extractWsDisabledCode(trimmed).ifEmpty { "non_json_response" },
+                    httpStatus = code,
+                )
+            }
+            if (trimmed.isEmpty()) {
+                throw MoodleWsException("Empty Moodle response")
+            }
+            val preParseDisabledCode = extractWsDisabledCode(trimmed)
+            if (preParseDisabledCode.isNotEmpty() && !trimmed.startsWith("{")) {
+                throw WsDisabledException(
+                    message = "Moodle Web Services disabled ($preParseDisabledCode)",
+                    errorCode = preParseDisabledCode,
+                    httpStatus = code,
+                )
+            }
+            if (isServerError && !trimmed.startsWith("{")) {
+                throw MoodleWsException("Moodle Web Service server error: HTTP $code")
+            }
+            val response = try {
+                JSONObject(trimmed)
+            } catch (_: JSONException) {
+                if (!isServerError) {
+                    throw WsDisabledException(
+                        message = "Moodle Web Services returned invalid JSON (HTTP $code)",
+                        errorCode = preParseDisabledCode.ifEmpty { "non_json_response" },
+                        httpStatus = code,
+                    )
+                }
+                throw MoodleWsException("Invalid Moodle server error response: HTTP $code")
+            }
+            val errorCode = response.optString("errorcode", "").trim().lowercase(Locale.ROOT)
+            if (errorCode in WS_DISABLED_ERROR_CODES) {
+                throw WsDisabledException(
+                    message = response.optString(
+                        "message",
+                        response.optString("error", "Moodle Web Services disabled"),
+                    ),
+                    errorCode = errorCode,
+                    httpStatus = code,
+                )
+            }
+            if (response.has("exception") || response.has("errorcode")) {
+                throw MoodleWsException(
+                    response.optString(
+                        "message",
+                        response.optString("error", "Moodle Web Service error"),
+                    ),
+                    errorCode,
+                )
+            }
+            if (code !in 200..299) {
+                throw MoodleWsException("Moodle Web Service error: HTTP $code")
             }
             response
         } finally {
@@ -318,9 +393,27 @@ class MoodleWsClient internal constructor(
         .digest(value.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
 
+    private fun isJsonContentType(contentType: String): Boolean {
+        val mediaType = contentType.substringBefore(';').trim()
+        return mediaType == "application/json" ||
+            mediaType == "text/json" ||
+            mediaType.endsWith("+json")
+    }
+
+    private fun extractWsDisabledCode(body: String): String {
+        if (body.isEmpty()) return ""
+        val lowered = body.lowercase(Locale.ROOT)
+        return WS_DISABLED_ERROR_CODES.firstOrNull { it in lowered }.orEmpty()
+    }
+
     companion object {
         private const val PAGE_SIZE = 100
         private const val MAX_PAGES = 10
+        internal val WS_DISABLED_ERROR_CODES = setOf(
+            "enablewsdescription",
+            "servicenotavailable",
+            "webservicedisabled",
+        )
         private val GRADED_STATUSES = setOf(
             "graded",
             "released",

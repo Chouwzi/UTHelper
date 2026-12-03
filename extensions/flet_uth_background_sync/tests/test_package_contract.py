@@ -475,3 +475,77 @@ def test_flutter_service_normalizes_method_channel_payloads_before_invoke():
     assert "'read_app_secrets'" in service_dart
 
 
+def test_mobile_stage_a_clear_ws_credentials_and_ws_disabled_contracts(monkeypatch):
+    from flet_uth_background_sync import AndroidBackgroundSync
+
+    service = AndroidBackgroundSync()
+    captured = {}
+
+    async def invoke(name, arguments=None, timeout=None):
+        captured.update(name=name, arguments=arguments)
+        return {"cleared": True, "worker_mode": "foreground_snapshot"}
+
+    monkeypatch.setattr(service, "_invoke_method", invoke)
+    res = asyncio.run(service.clear_ws_credentials(worker_mode="foreground_snapshot"))
+    assert res == {"cleared": True, "worker_mode": "foreground_snapshot"}
+    assert captured == {
+        "name": "clear_ws_credentials",
+        "arguments": {"worker_mode": "foreground_snapshot"},
+    }
+
+    plugin_kt = next(ANDROID.rglob("UthBackgroundSyncPlugin.kt")).read_text(encoding="utf-8")
+    ws_client_kt = next(ANDROID.rglob("MoodleWsClient.kt")).read_text(encoding="utf-8")
+    worker_kt = next(ANDROID.rglob("MoodleSyncWorker.kt")).read_text(encoding="utf-8")
+    swift = (IOS / "Classes/UthBackgroundSyncPlugin.swift").read_text(encoding="utf-8")
+
+    # Android plugin clear_ws_credentials preserves Room DB, AlarmManager, SettingsStore, and AppSecretVault.
+    assert '"clear_ws_credentials" ->' in plugin_kt
+    clear_ws_kt = plugin_kt.split('"clear_ws_credentials" ->', 1)[1].split('"logout" ->', 1)[0]
+    assert "MoodleSyncWorker.syncMutex.withLock" in clear_ws_kt
+    assert "CredentialVault(context).clear()" in clear_ws_kt
+    assert "BackgroundSyncScheduler(context).cancelAll()" in clear_ws_kt
+    assert "worker_mode" in clear_ws_kt
+    for forbidden in (
+        "clearActivities",
+        "clearReminders",
+        "clearState",
+        "AlarmScheduler",
+        "SettingsStore",
+        "AppSecretVault",
+    ):
+        assert forbidden not in clear_ws_kt
+
+    # Android configure does not re-schedule periodic WS worker under foreground_snapshot / missing WS credential.
+    configure_kt = plugin_kt.split('"configure" ->', 1)[1].split('"set_credentials" ->', 1)[0]
+    assert "WORKER_MODE_FOREGROUND_SNAPSHOT" in configure_kt
+    assert "CredentialVault(context).read()" in configure_kt
+
+    # Android MoodleWsClient fails fast with WsDisabledException before JSONObject(text),
+    # and MoodleSyncWorker returns Result.failure() (non-retryable) without auth-required spam.
+    assert "class WsDisabledException" in ws_client_kt
+    assert "HTTP_FORBIDDEN" in ws_client_kt
+    assert '"enablewsdescription"' in ws_client_kt
+    assert '"servicenotavailable"' in ws_client_kt
+    assert "catch (exception: WsDisabledException)" in worker_kt
+    ws_disabled_catch = worker_kt.split("catch (exception: WsDisabledException)", 1)[1].split(
+        "catch (exception: MoodleWsException)", 1
+    )[0]
+    assert "Result.failure()" in ws_disabled_catch
+    assert "Result.retry()" not in ws_disabled_catch
+    assert "showAuthenticationRequired" not in ws_disabled_catch
+
+    # iOS plugin clear_ws_credentials preserves receiptsKey, settingsKey, and scheduled notifications,
+    # while explicit logout still clears them; Courses sources include Web/AJAX tags.
+    assert 'case "clear_ws_credentials":' in swift
+    clear_ws_swift = swift.split('case "clear_ws_credentials":', 1)[1].split('case "logout":', 1)[0]
+    assert "clearDeadlineNotifications" not in clear_ws_swift
+    assert "receiptsKey" not in clear_ws_swift
+    assert "settingsKey" not in clear_ws_swift
+    logout_swift = swift.split('case "logout":', 1)[1].split("default:", 1)[0]
+    assert "clearDeadlineNotifications()" in logout_swift
+    assert "defaults.removeObject(forKey: Self.receiptsKey)" in logout_swift
+    for tag in ('"ajax_api"', '"web_assign_api"', '"web_quiz_api"'):
+        assert tag in swift
+
+
+

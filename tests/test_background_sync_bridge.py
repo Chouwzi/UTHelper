@@ -50,10 +50,17 @@ class _CredentialService:
     def __init__(self):
         self.credentials = []
         self.logout_calls = 0
+        self.clear_ws_calls = 0
+        self.clear_ws_modes = []
         self.configure_calls = []
 
     async def set_credentials(self, base_url, token):
         self.credentials.append((base_url, token))
+
+    async def clear_ws_credentials(self, worker_mode="foreground_snapshot"):
+        self.clear_ws_calls += 1
+        self.clear_ws_modes.append(worker_mode)
+        return {"cleared": True, "worker_mode": worker_mode}
 
     async def logout(self):
         self.logout_calls += 1
@@ -101,6 +108,99 @@ def test_background_bridge_hands_off_only_matching_explicit_site_token(monkeypat
 
     assert service.credentials == [("https://thnn.ut.edu.vn", "thnn-token")]
     assert service.logout_calls == 0
+    assert service.clear_ws_calls == 0
+
+
+def test_configure_without_ws_token_calls_clear_ws_credentials_not_logout(monkeypatch):
+    service = _CredentialService()
+    bridge = AndroidBackgroundBridge.__new__(AndroidBackgroundBridge)
+    bridge.service = service
+    monkeypatch.setattr("config.settings.UTH_USERNAME", "2251120001")
+    monkeypatch.setattr("config.settings.MOODLE_BASE_URL", "https://courses.ut.edu.vn")
+    monkeypatch.setattr("config.settings.BACKGROUND_CHECK_ANDROID", True)
+    monkeypatch.setattr("config.settings.CHECK_INTERVAL_MINUTES", 60)
+
+    asyncio.run(bridge.configure("", token_origin=""))
+
+    assert service.credentials == []
+    assert service.logout_calls == 0
+    assert service.clear_ws_calls == 1
+    assert service.clear_ws_modes == ["foreground_snapshot"]
+    assert len(service.configure_calls) == 1
+    assert service.configure_calls[0]["enabled"] is True
+    assert service.configure_calls[0]["worker_mode"] == "foreground_snapshot"
+
+    # Whitespace-only token also stays on foreground_snapshot and never calls logout().
+    asyncio.run(bridge.configure("   ", token_origin="https://courses.ut.edu.vn"))
+    assert service.logout_calls == 0
+    assert service.clear_ws_calls == 2
+    assert service.clear_ws_modes == ["foreground_snapshot", "foreground_snapshot"]
+
+
+def test_configure_without_ws_token_legacy_plugin_is_noop_and_never_calls_logout(
+    monkeypatch,
+):
+    class _LegacyService:
+        def __init__(self):
+            self.logout_calls = 0
+            self.configure_calls = []
+
+        async def set_credentials(self, base_url, token):
+            raise AssertionError("set_credentials must not be called without token")
+
+        async def logout(self):
+            self.logout_calls += 1
+
+        async def configure(self, payload):
+            self.configure_calls.append(payload)
+            return {"enabled": payload["enabled"]}
+
+    service = _LegacyService()
+    bridge = AndroidBackgroundBridge.__new__(AndroidBackgroundBridge)
+    bridge.service = service
+    monkeypatch.setattr("config.settings.UTH_USERNAME", "2251120001")
+    monkeypatch.setattr("config.settings.MOODLE_BASE_URL", "https://courses.ut.edu.vn")
+
+    asyncio.run(bridge.configure("", token_origin=""))
+
+    assert service.logout_calls == 0
+    assert len(service.configure_calls) == 1
+    assert service.configure_calls[0]["worker_mode"] == "foreground_snapshot"
+
+
+def test_explicit_logout_and_clear_ws_credentials_bridge_methods():
+    service = _CredentialService()
+    bridge = AndroidBackgroundBridge.__new__(AndroidBackgroundBridge)
+    bridge.service = service
+
+    res = asyncio.run(bridge.clear_ws_credentials(worker_mode="foreground_snapshot"))
+    assert res == {"cleared": True, "worker_mode": "foreground_snapshot"}
+    assert service.clear_ws_calls == 1
+    assert service.logout_calls == 0
+
+    asyncio.run(bridge.logout())
+    assert service.logout_calls == 1
+
+    # Missing service or NotImplementedError fallback fails safe without calling logout().
+    empty_bridge = AndroidBackgroundBridge.__new__(AndroidBackgroundBridge)
+    empty_bridge.service = None
+    assert asyncio.run(empty_bridge.clear_ws_credentials()) == {}
+
+    class _UnimplementedClearWsService:
+        def __init__(self):
+            self.logout_calls = 0
+
+        async def clear_ws_credentials(self, worker_mode="foreground_snapshot"):
+            raise NotImplementedError("legacy native binary")
+
+        async def logout(self):
+            self.logout_calls += 1
+
+    legacy_native_service = _UnimplementedClearWsService()
+    legacy_bridge = AndroidBackgroundBridge.__new__(AndroidBackgroundBridge)
+    legacy_bridge.service = legacy_native_service
+    assert asyncio.run(legacy_bridge.clear_ws_credentials()) == {}
+    assert legacy_native_service.logout_calls == 0
 
 
 def test_install_update_forwards_identity_version_signer_and_cancel():

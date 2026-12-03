@@ -12,6 +12,7 @@ import android.os.Looper
 import android.provider.Settings
 import java.util.Locale
 import androidx.room.withTransaction
+import com.uthelper.backgroundsync.data.NativeSettings
 import com.uthelper.backgroundsync.data.SettingsStore
 import com.uthelper.backgroundsync.data.ForegroundActivityImporter
 import com.uthelper.backgroundsync.data.SyncStateEntity
@@ -83,15 +84,28 @@ class UthBackgroundSyncPlugin : FlutterPlugin, ActivityAware, MethodChannel.Meth
                     val raw = call.argument<Map<*, *>>("settings") ?: emptyMap<Any, Any>()
                     SettingsStore(context).update(raw)
                     val settings = SettingsStore(context).read()
-                    if (settings.enabled) {
+                    val hasCredential = CredentialVault(context).read() != null
+                    val effectiveWorkerMode = if (
+                        settings.workerMode == NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT ||
+                        !hasCredential
+                    ) {
+                        NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT
+                    } else {
+                        NativeSettings.WORKER_MODE_WS_PERIODIC
+                    }
+                    if (settings.enabled && effectiveWorkerMode == NativeSettings.WORKER_MODE_WS_PERIODIC) {
                         BackgroundSyncScheduler(context).schedulePeriodic(settings.intervalMinutes)
                     } else {
                         BackgroundSyncScheduler(context).cancelPeriodic()
                     }
+                    UthDatabase.get(context).dao().setState(
+                        SyncStateEntity("worker_mode", effectiveWorkerMode)
+                    )
                     val reconciled = NotificationReconciler(context).reconcile(allowImmediate = false)
                     mapOf(
                         "interval_minutes" to settings.intervalMinutes,
                         "enabled" to settings.enabled,
+                        "worker_mode" to effectiveWorkerMode,
                         "scheduled" to reconciled.scheduled,
                         "cancelled" to reconciled.cancelled,
                     )
@@ -102,6 +116,9 @@ class UthBackgroundSyncPlugin : FlutterPlugin, ActivityAware, MethodChannel.Meth
                     CredentialVault(context).write(
                         call.argument<String>("base_url").orEmpty(),
                         call.argument<String>("token").orEmpty(),
+                    )
+                    UthDatabase.get(context).dao().setState(
+                        SyncStateEntity("worker_mode", NativeSettings.WORKER_MODE_WS_PERIODIC)
                     )
                     null
                 }
@@ -254,14 +271,36 @@ class UthBackgroundSyncPlugin : FlutterPlugin, ActivityAware, MethodChannel.Meth
                     }
                 }
             }
+            "clear_ws_credentials" -> execute(result) {
+                MoodleSyncWorker.syncMutex.withLock {
+                    val rawMode = call.argument<String>("worker_mode")
+                        ?.trim()
+                        .orEmpty()
+                        .lowercase(Locale.ROOT)
+                    val workerMode = when (rawMode) {
+                        NativeSettings.WORKER_MODE_WS_PERIODIC ->
+                            NativeSettings.WORKER_MODE_WS_PERIODIC
+                        else -> NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT
+                    }
+                    // Stage A non-WS mode: clear only the WS token and periodic/one-shot WS worker,
+                    // keeping Room DB activities, scheduled reminders, and notification preferences intact.
+                    BackgroundSyncScheduler(context).cancelAll()
+                    CredentialVault(context).clear()
+                    val dao = UthDatabase.get(context).dao()
+                    dao.setState(SyncStateEntity("worker_mode", workerMode))
+                    dao.setState(SyncStateEntity("token_status", "ws_disabled"))
+                    mapOf(
+                        "cleared" to true,
+                        "worker_mode" to workerMode,
+                    )
+                }
+            }
             "logout" -> execute(result) {
                 MoodleSyncWorker.syncMutex.withLock {
                     BackgroundSyncScheduler(context).cancelAll()
                     // Portal class-schedule alarms are deliberately NOT cancelled
-                    // here: AndroidBackgroundBridge.configure() calls logout()
-                    // whenever the Moodle token is missing, which would wipe a
-                    // freshly armed class schedule. Class reminders are cleared
-                    // only through "schedule_class_sessions" with enabled=false.
+                    // here: class reminders are owned and cleared through
+                    // "schedule_class_sessions" with enabled=false.
                     val database = UthDatabase.get(context)
                     database.dao().reminders().forEach(AlarmScheduler(context)::cancel)
                     database.withTransaction {

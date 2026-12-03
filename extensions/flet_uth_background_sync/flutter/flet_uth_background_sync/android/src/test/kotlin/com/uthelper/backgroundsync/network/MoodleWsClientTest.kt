@@ -1,6 +1,10 @@
 package com.uthelper.backgroundsync.network
 
+import androidx.work.ListenableWorker
+import com.uthelper.backgroundsync.data.NativeSettings
+import com.uthelper.backgroundsync.data.SettingsStore
 import com.uthelper.backgroundsync.security.MoodleCredential
+import com.uthelper.backgroundsync.worker.MoodleSyncWorker
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -9,7 +13,9 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -19,6 +25,25 @@ import java.net.URL
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class MoodleWsClientTest {
+    private fun fakeConnection(
+        endpoint: String,
+        statusCode: Int,
+        body: String,
+        contentTypeHeader: String? = null,
+    ): HttpURLConnection = object : HttpURLConnection(URL(endpoint)) {
+        private val bytes = body.toByteArray(Charsets.UTF_8)
+        override fun connect() = Unit
+        override fun disconnect() = Unit
+        override fun usingProxy(): Boolean = false
+        override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+        override fun getResponseCode(): Int = statusCode
+        override fun getHeaderField(name: String?): String? =
+            if (name.equals("content-type", ignoreCase = true)) contentTypeHeader else null
+
+        override fun getInputStream(): InputStream = ByteArrayInputStream(bytes)
+        override fun getErrorStream(): InputStream = ByteArrayInputStream(bytes)
+    }
+
     @Test
     fun parseEventExtractsCmidThenStripsUntrustedUrl() {
         val client = MoodleWsClient(MoodleCredential("https://courses.ut.edu.vn", "tok"))
@@ -77,5 +102,135 @@ class MoodleWsClientTest {
             redirectClient.callObject("core_calendar_get_action_events_by_timesort", emptyMap())
         }
         assertFalse(observedFollowRedirects!!)
+    }
+
+    @Test
+    fun callObjectThrowsWsDisabledExceptionOnHttp403HtmlInsteadOfJsonException() {
+        val html403 = "<!DOCTYPE html><html><head><title>403 Forbidden</title></head><body>Hệ thống bảo trì 01h00-04h00</body></html>"
+        val client = MoodleWsClient(MoodleCredential("https://courses.ut.edu.vn", "tok")) { endpoint ->
+            fakeConnection(endpoint, 403, html403, "text/html; charset=UTF-8")
+        }
+
+        val thrown = assertThrows(WsDisabledException::class.java) {
+            client.callObject("core_calendar_get_action_events_by_timesort", emptyMap())
+        }
+        assertEquals(403, thrown.httpStatus)
+        assertEquals("http_403", thrown.errorCode)
+    }
+
+    @Test
+    fun callObjectThrowsWsDisabledExceptionOnHttp200NonJsonHtmlResponse() {
+        val client = MoodleWsClient(MoodleCredential("https://courses.ut.edu.vn", "tok")) { endpoint ->
+            fakeConnection(endpoint, 200, "<html><body>Login required</body></html>", "text/html; charset=utf-8")
+        }
+
+        val thrown = assertThrows(WsDisabledException::class.java) {
+            client.callObject("core_calendar_get_action_events_by_timesort", emptyMap())
+        }
+        assertEquals(200, thrown.httpStatus)
+        assertEquals("non_json_response", thrown.errorCode)
+    }
+
+    @Test
+    fun callObjectThrowsWsDisabledExceptionOnEnableWsDescriptionAndServiceNotAvailable() {
+        val enableWsClient = MoodleWsClient(MoodleCredential("https://courses.ut.edu.vn", "tok")) { endpoint ->
+            fakeConnection(
+                endpoint,
+                200,
+                """{"error":"Web services must be enabled in Advanced features.","errorcode":"enablewsdescription"}""",
+                "application/json; charset=utf-8",
+            )
+        }
+        val enableWsThrown = assertThrows(WsDisabledException::class.java) {
+            enableWsClient.callObject("core_calendar_get_action_events_by_timesort", emptyMap())
+        }
+        assertEquals("enablewsdescription", enableWsThrown.errorCode)
+
+        val unavailableClient = MoodleWsClient(MoodleCredential("https://courses.ut.edu.vn", "tok")) { endpoint ->
+            fakeConnection(
+                endpoint,
+                200,
+                """{"exception":"moodle_exception","errorcode":"servicenotavailable","message":"The Web service is not available."}""",
+                "application/json",
+            )
+        }
+        val unavailableThrown = assertThrows(WsDisabledException::class.java) {
+            unavailableClient.callObject("core_calendar_get_action_events_by_timesort", emptyMap())
+        }
+        assertEquals("servicenotavailable", unavailableThrown.errorCode)
+    }
+
+    @Test
+    fun moodleSyncWorkerTreatsWsDisabledExceptionAsNonRetryableFailure() {
+        assertEquals(
+            ListenableWorker.Result.failure(),
+            MoodleSyncWorker.classifyFailureResult(
+                WsDisabledException("WS disabled", "enablewsdescription", 403),
+            ),
+        )
+        assertEquals(
+            ListenableWorker.Result.failure(),
+            MoodleSyncWorker.classifyFailureResult(
+                MoodleWsException("Invalid token", "invalidtoken"),
+            ),
+        )
+        assertEquals(
+            ListenableWorker.Result.retry(),
+            MoodleSyncWorker.classifyFailureResult(
+                MoodleWsException("Transient failure", "servererror"),
+            ),
+        )
+        assertEquals(
+            ListenableWorker.Result.retry(),
+            MoodleSyncWorker.classifyFailureResult(RuntimeException("Network timeout")),
+        )
+    }
+
+    @Test
+    fun callObjectHandlesNullErrorStream403Transient503HtmlAndValidJson() {
+        val empty403Client = MoodleWsClient(MoodleCredential("https://courses.ut.edu.vn", "tok")) { endpoint ->
+            object : HttpURLConnection(URL(endpoint)) {
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun usingProxy(): Boolean = false
+                override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+                override fun getResponseCode(): Int = 403
+                override fun getInputStream(): InputStream = throw AssertionError("No input stream on 403")
+                override fun getErrorStream(): InputStream? = null
+            }
+        }
+        val thrown403 = assertThrows(WsDisabledException::class.java) {
+            empty403Client.callObject("core_calendar_get_action_events_by_timesort", emptyMap())
+        }
+        assertEquals(403, thrown403.httpStatus)
+
+        val transient503Client = MoodleWsClient(MoodleCredential("https://courses.ut.edu.vn", "tok")) { endpoint ->
+            fakeConnection(endpoint, 503, "<html><body>503 Service Unavailable</body></html>", "text/html")
+        }
+        val thrown503 = assertThrows(MoodleWsException::class.java) {
+            transient503Client.callObject("core_calendar_get_action_events_by_timesort", emptyMap())
+        }
+        assertFalse(thrown503 is WsDisabledException)
+        assertEquals(ListenableWorker.Result.retry(), MoodleSyncWorker.classifyFailureResult(thrown503))
+
+        val okClient = MoodleWsClient(MoodleCredential("https://courses.ut.edu.vn", "tok")) { endpoint ->
+            fakeConnection(endpoint, 200, """{"events":[]}""", "application/json; charset=utf-8")
+        }
+        assertEquals(0, okClient.callObject("core_calendar_get_action_events_by_timesort", emptyMap()).getJSONArray("events").length())
+    }
+
+    @Test
+    fun settingsStoreParsesForegroundSnapshotWorkerModeAndDefaultsToWsPeriodic() {
+        val context = RuntimeEnvironment.getApplication()
+        val store = SettingsStore(context)
+        store.clear()
+
+        assertEquals(NativeSettings.WORKER_MODE_WS_PERIODIC, store.read().workerMode)
+
+        store.update(mapOf("enabled" to true, "worker_mode" to "foreground_snapshot"))
+        assertEquals(NativeSettings.WORKER_MODE_FOREGROUND_SNAPSHOT, store.read().workerMode)
+
+        store.update(mapOf("enabled" to true))
+        assertEquals(NativeSettings.WORKER_MODE_WS_PERIODIC, store.read().workerMode)
     }
 }
