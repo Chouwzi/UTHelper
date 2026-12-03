@@ -416,14 +416,14 @@ class CoursesCoordinator:
             fn(action=action, outcome=outcome, file_count=file_count)
 
     def _schedule(self, coro_fn: Callable[..., Any], *args: Any) -> bool:
+        run_task = getattr(self._page, "run_task", None)
+        if callable(run_task):
+            run_task(coro_fn, *args)
+            return True
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        run_task = getattr(self._page, "run_task", None)
-        if callable(run_task) and (loop is None or isinstance(self._page, ft.Page)):
-            run_task(coro_fn, *args)
-            return True
         if loop is not None:
             coro = coro_fn(*args)
             try:

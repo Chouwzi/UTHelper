@@ -1588,7 +1588,7 @@ class DetailView(ft.Container):
         self._badge_ctrl.border_radius = 6
         self._badge_ctrl.visible = True
 
-        self._apply_deadline_and_cutoff(data)
+        DetailView._apply_deadline_and_cutoff(self, data)
 
         open_time_str = DetailView._coerce_open_time_str(details.get("open_time"))
         if open_time_str:
@@ -1670,7 +1670,7 @@ class DetailView(ft.Container):
         self._badge_ctrl.border_radius = 6
         self._badge_ctrl.visible = True
 
-        self._apply_deadline_and_cutoff(data)
+        DetailView._apply_deadline_and_cutoff(self, data)
 
         # UX-8: Dynamic CTA based on submission status and type
         sub_status = data.get("submission_status", "unknown")
@@ -1834,7 +1834,7 @@ class DetailView(ft.Container):
                 else:
                     submission_context_reason = (
                         "Không thể kết nối Moodle trong ứng dụng. "
-                        "Hãy mở trong ứng dụng hoặc dùng nút mở bằng trình duyệt ngoài."
+                        "Hãy mở trong ứng dụng hoặc dùng nút ở góc trên để mở bằng trình duyệt ngoài."
                     )
             if submission_context_reason:
                 self._cta_icon.name = web_cta_icon
@@ -1989,7 +1989,7 @@ class DetailView(ft.Container):
         self._opentime_row.visible = True
 
         # Cutoff date display in detail panel (already handled by _apply_deadline_and_cutoff)
-        self._apply_deadline_and_cutoff(data)
+        DetailView._apply_deadline_and_cutoff(self, data)
 
         # Trích xuất thông tin Tên môn học
         full_name = str(details.get("course_full_name") or "")
