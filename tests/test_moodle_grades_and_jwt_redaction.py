@@ -473,3 +473,117 @@ def test_class_session_repr_and_sanitizer_strip_544_char_portal_jwt():
     assert "eyJhbGci" not in parsed_session.link
     assert "idnumber=76TT0445" in parsed_session.link
     assert "eyJhbGci" not in repr(parsed_session)
+
+
+def test_gradebook_action_menu_link_never_leaks_and_overview_guards_datesubmitted():
+    """Finding #4: .action-menu <a> inside a courseitem row with no .rowtitle must never leak into name or url."""
+    html_text = """
+    <table class="user-grade">
+      <tbody>
+        <tr>
+          <th id="row_201_42" class="column-itemname level1 baggb">
+            <div class="courseitem">
+              Course total
+              <div class="action-menu">
+                <a href="https://thnn.ut.edu.vn/grade/analysis.php?id=201">Grade analysis</a>
+              </div>
+            </div>
+          </th>
+          <td class="column-grade">8,75</td>
+        </tr>
+      </tbody>
+    </table>
+    """
+    report = parse_course_grade_report(html_text, course_id=4377)
+    assert len(report.rows) == 1
+    row = report.rows[0]
+    assert row.is_course_total is True
+    assert row.name == "Course total"
+    assert row.url == ""
+    assert row.grade == "8.75"
+    assert row.grade_value == 8.75
+
+    overview_html = """
+    <table id="overview-grade"><tbody>
+      <tr>
+        <td class="c0"><a href="https://courses.ut.edu.vn/course/user.php?mode=grade&amp;id=30418">Net</a></td>
+        <td class="c1 datesubmitted">03/12/2026</td>
+      </tr>
+    </tbody></table>
+    """
+    ov = parse_overview_grade_report(overview_html)
+    assert len(ov) == 1
+    assert ov[0].grade == ""
+    assert ov[0].grade_value is None
+
+
+def test_grade_monitor_expired_detail_login_guard_and_midflight_ws_fallback(tmp_path):
+    """Finding #5: login redirect / empty detail rows must NOT set _items_baselined='1';
+    mid-flight ws_gate trip falls back to web overview in the same check_grade_changes() cycle.
+    """
+    overview_html = """
+    <table id="overview-grade"><tbody>
+      <tr>
+        <td class="c0"><a href="https://courses.ut.edu.vn/course/user.php?mode=grade&amp;id=500">Algorithms</a></td>
+        <td class="c1">8.50</td>
+      </tr>
+    </tbody></table>
+    """
+    snap_path = tmp_path / "grades.json"
+    monitor = GradeMonitor(snapshot_path=str(snap_path))
+
+    # Detail request redirects to /login/index.php -> must NOT mark _items_baselined="1"
+    login_detail_client = SimpleNamespace(
+        moodle_site_origin="https://courses.ut.edu.vn",
+        has_interactive_web_lease=False,
+        _is_active_quiz_session_leased=lambda: False,
+        open_session_url=lambda u: (
+            (u, overview_html, False)
+            if "overview" in u
+            else ("https://courses.ut.edu.vn/login/index.php", "<html>Login</html>", False)
+        ),
+    )
+    assert monitor.check_web_overview_changes(login_detail_client, site_id="courses") == []
+    assert monitor._snapshot["courses:500"]["_overall"] == "8.50"
+    assert monitor._snapshot["courses:500"].get("_items_baselined") is None
+
+    # Mid-flight ws_gate trip during DataOrchestrator.check_grade_changes() falls back immediately
+    gate = WsCapabilityGate()  # starts CLOSED (ws_available=True)
+    snap2 = tmp_path / "grades2.json"
+    snap2.write_text(json.dumps({"courses:500": {"_overall": "7.00"}}), encoding="utf-8")
+    monitor2 = GradeMonitor(snapshot_path=str(snap2))
+
+    def _ws_trip_and_empty(_userid):
+        gate.record_ws_disabled("https://courses.ut.edu.vn", "enablewsdescription")
+        return []
+
+    courses_client = SimpleNamespace(
+        moodle_site_origin="https://courses.ut.edu.vn",
+        ws_gate=gate,
+        has_interactive_web_lease=False,
+        can_access_web_session=lambda: True,
+        _is_active_quiz_session_leased=lambda: False,
+        open_session_url=lambda u: (
+            (u, overview_html, False)
+            if "overview" in u
+            else (
+                u,
+                '<table class="user-grade"><tbody><tr><th id="row_9_1" class="column-itemname"><div class="item"><span class="rowtitle">Final</span></div></th><td class="column-grade">8.50</td></tr></tbody></table>',
+                False,
+            )
+        ),
+    )
+    orch = DataOrchestrator.__new__(DataOrchestrator)
+    orch._sync_account_scope = lambda: None
+    orch._get_userid = lambda: 42
+    orch.client = courses_client
+    orch.thnn_client = None
+    orch.moodle_service = SimpleNamespace(
+        get_course_grades=_ws_trip_and_empty,
+        get_grade_items=lambda _cid, _uid: [],
+    )
+    orch.grade_monitor = monitor2
+
+    changes = orch.check_grade_changes()
+    assert any(c.course_name == "Algorithms" and c.new_grade == "8.50" for c in changes)
+

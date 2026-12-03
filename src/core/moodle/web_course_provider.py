@@ -301,51 +301,59 @@ def extract_resource_attachments_from_html(
     scope = region if region is not None else soup
 
     # 1. .resourceworkaround a[href*='pluginfile.php'] (OPEN / DOWNLOAD / NEW / POPUP)
-    for anchor in scope.select(".resourceworkaround a[href*='pluginfile.php']"):
-        href = str(anchor.get("href") or "").strip()
-        if href:
-            _add(href, anchor.get_text(" ", strip=True))
+    if not attachments:
+        for anchor in scope.select(".resourceworkaround a[href*='pluginfile.php']"):
+            href = str(anchor.get("href") or "").strip()
+            if href:
+                _add(href, anchor.get_text(" ", strip=True), strip_embed=True)
 
-    # 2. object#resourceobject[data*='pluginfile.php'] (+ <param name="src">)
-    for obj in scope.select("object#resourceobject"):
-        data_attr = str(obj.get("data") or "").strip()
-        if "pluginfile.php" in data_attr:
-            _add(data_attr, fallback_name)
-        for param in obj.select("param[name='src']"):
-            val = str(param.get("value") or "").strip()
-            if "pluginfile.php" in val:
-                _add(val, fallback_name)
+    # 2. object#resourceobject[data*='pluginfile.php'] (+ case-insensitive <param name="src">)
+    if not attachments:
+        for obj in scope.select("object#resourceobject"):
+            data_attr = str(obj.get("data") or "").strip()
+            if "pluginfile.php" in data_attr:
+                _add(data_attr, fallback_name, strip_embed=True)
+            for param in obj.find_all("param"):
+                if str(param.get("name") or "").strip().lower() != "src":
+                    continue
+                val = str(param.get("value") or "").strip()
+                if "pluginfile.php" in val:
+                    _add(val, fallback_name, strip_embed=True)
 
     # 3. iframe#resourceobject[src*='pluginfile.php'] (MUST strip ?embed=1)
-    for iframe in scope.select("iframe#resourceobject[src*='pluginfile.php']"):
-        src = str(iframe.get("src") or "").strip()
-        if src:
-            _add(src, str(iframe.get("title") or fallback_name), strip_embed=True)
+    if not attachments:
+        for iframe in scope.select("iframe#resourceobject[src*='pluginfile.php']"):
+            src = str(iframe.get("src") or "").strip()
+            if src:
+                _add(src, str(iframe.get("title") or fallback_name), strip_embed=True)
 
     # 4. img.resourceimage[src*='pluginfile.php']
-    for img in scope.select("img.resourceimage[src*='pluginfile.php']"):
-        src = str(img.get("src") or "").strip()
-        if src:
-            _add(src, str(img.get("alt") or fallback_name))
+    if not attachments:
+        for img in scope.select("img.resourceimage[src*='pluginfile.php']"):
+            src = str(img.get("src") or "").strip()
+            if src:
+                _add(src, str(img.get("alt") or fallback_name))
 
     # 5. frame[src*='pluginfile.php'] (<frameset> has NO #region-main -> always scan soup)
-    for frame in soup.select("frame[src*='pluginfile.php']"):
-        src = str(frame.get("src") or "").strip()
-        if src:
-            _add(src, str(frame.get("title") or fallback_name))
+    if not attachments:
+        for frame in soup.select("frame[src*='pluginfile.php']"):
+            src = str(frame.get("src") or "").strip()
+            if src:
+                _add(src, str(frame.get("title") or fallback_name), strip_embed=True)
 
     # 6. source[src*='pluginfile.php'] (audio/video EMBED)
-    for source_el in scope.select("source[src*='pluginfile.php']"):
-        src = str(source_el.get("src") or "").strip()
-        if src:
-            _add(src, fallback_name)
+    if not attachments:
+        for source_el in scope.select("source[src*='pluginfile.php']"):
+            src = str(source_el.get("src") or "").strip()
+            if src:
+                _add(src, fallback_name)
 
     # 7. Fallback inside #region-main (or soup): a[href*='pluginfile.php']
     if not attachments:
         for anchor in scope.select("a[href*='pluginfile.php']"):
             href = str(anchor.get("href") or "").strip()
             if href:
-                _add(href, anchor.get_text(" ", strip=True))
+                _add(href, anchor.get_text(" ", strip=True), strip_embed=True)
 
     return tuple(attachments)
 
@@ -444,17 +452,37 @@ def _parse_single_cm_element(li: Any, *, base_url: str) -> _CmHtmlEnrichment:
                 break
         if auto_box is not None:
             completion_mode = 2
+            complete_classes = frozenset({"badge-success", "alert-success", "text-success"})
+            incomplete_classes = frozenset(
+                {
+                    "bg-light",
+                    "badge-light",
+                    "alert-secondary",
+                    "badge-secondary",
+                    "alert-danger",
+                    "badge-danger",
+                }
+            )
+            incomplete_statuses = frozenset({"incomplete", "todo", "fail", "failed"})
+            has_complete = False
+            has_incomplete = False
             pills = auto_box.select("span, div, li")
-            complete_markers = [
-                el
-                for el in [auto_box, *pills]
-                if str(el.get("data-status") or "").lower() == "complete"
-                or any(
-                    cls in {"badge-success", "alert-success", "text-success"}
-                    for cls in (el.get("class") or [])
+            for el in [auto_box, *pills]:
+                cls_set = {str(c).lower() for c in (el.get("class") or [])}
+                data_status = str(el.get("data-status") or "").strip().lower()
+                is_el_complete = data_status == "complete" or bool(cls_set & complete_classes)
+                is_el_incomplete = (
+                    data_status in incomplete_statuses
+                    or bool(cls_set & incomplete_classes)
+                    or ("badge" in cls_set and not is_el_complete)
                 )
-            ]
-            if complete_markers:
+                if is_el_incomplete:
+                    has_incomplete = True
+                elif is_el_complete:
+                    has_complete = True
+            if has_incomplete:
+                completion_state = 0
+            elif has_complete:
                 completion_state = 1
 
     # 3. Activity altcontent / mod_label content (.activity-altcontent + .no-overflow)
@@ -712,14 +740,22 @@ class MoodleWebCourseProvider:
             cm_url = normalize_pluginfile_url(cm_url) or cm_url
 
         comp_mode = _resolve_state_completion_mode(cm)
-        comp_state = _as_int(cm.get("completionstate"))
+        raw_comp_state = cm.get("completionstate")
+        is_overall = cm.get("isoverallcomplete")
+        if raw_comp_state is not None and not isinstance(raw_comp_state, bool):
+            comp_state = _as_int(raw_comp_state)
+        elif is_overall is True:
+            comp_state = 1
+        else:
+            comp_state = 0
         desc_html = ""
         inline_html = ""
         if enrichment is not None:
             if enrichment.completion_mode is not None:
                 comp_mode = enrichment.completion_mode
             if enrichment.completion_state is not None:
-                comp_state = enrichment.completion_state
+                if not (is_overall is False and enrichment.completion_state == 1):
+                    comp_state = enrichment.completion_state
             if enrichment.description_html:
                 desc_html = enrichment.description_html
             if modname == "label" and enrichment.inline_html:

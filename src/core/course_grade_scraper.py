@@ -256,6 +256,10 @@ def parse_course_grade_report(html: str, course_id: int = 0) -> CourseGradeRepor
             allow_tr_legacy_fallback=not has_row_ids,
         )
 
+        # Strip action menus, hidden accessibility text, and uppercase type labels
+        # BEFORE inspecting links or extracting item title so .action-menu <a> never leaks.
+        _strip_nodes(name_cell, _ITEMNAME_NOISE_SELECTOR)
+
         link = name_cell.select_one("a.gradeitemheader") or name_cell.select_one("a")
         href = _unescape_url(str(link.get("href") or "")).strip() if link is not None else ""
         img = name_cell.find("img", class_="itemicon")
@@ -378,13 +382,7 @@ def parse_overview_grade_report(html: str) -> list[OverviewCourseGrade]:
             if len(tds) >= 2:
                 grade_td = tds[1]
 
-        grade_text = ""
-        grade_val: Optional[float] = None
-        if grade_td is not None:
-            _strip_nodes(grade_td, _GRADE_CELL_NOISE_SELECTOR)
-            grade_text = _normalize_numeric_text(grade_td.get_text(" "))
-            if grade_text:
-                grade_val = _parse_float(grade_text)
+        grade_text, grade_val = _extract_grade_cell(grade_td)
 
         seen_ids.add(course_id)
         results.append(

@@ -477,11 +477,24 @@ class DataOrchestrator:
         if ws_available:
             userid = self._get_userid()
             if userid is not None:
-                all_changes.extend(
-                    self.grade_monitor.check_for_changes(
-                        self.moodle_service, userid, site_id="courses"
-                    )
+                ws_changes = self.grade_monitor.check_for_changes(
+                    self.moodle_service, userid, site_id="courses"
                 )
+                all_changes.extend(ws_changes)
+                if (
+                    not ws_changes
+                    and ws_gate is not None
+                    and courses_origin
+                    and not ws_gate.is_ws_available(courses_origin)
+                    and courses_client is not None
+                ):
+                    can_web_fn = getattr(courses_client, "can_access_web_session", None)
+                    if not callable(can_web_fn) or can_web_fn():
+                        all_changes.extend(
+                            self.grade_monitor.check_web_overview_changes(
+                                courses_client, site_id="courses"
+                            )
+                        )
             elif courses_client is not None:
                 can_web_fn = getattr(courses_client, "can_access_web_session", None)
                 if not callable(can_web_fn) or can_web_fn():

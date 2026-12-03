@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import threading
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -453,8 +454,12 @@ class GradeMonitor:
         overview_url = f"{origin}/grade/report/overview/index.php"
 
         try:
-            _final_url, html_text, redirected = open_fn(overview_url)
-            if redirected or not html_text:
+            final_url, html_text, redirected = open_fn(overview_url)
+            if (
+                redirected
+                or not html_text
+                or "/login/index.php" in urlsplit(final_url or "").path.lower()
+            ):
                 return []
 
             overview_rows = parse_overview_grade_report(html_text)
@@ -493,17 +498,22 @@ class GradeMonitor:
                             return []
                     try:
                         detail_url = f"{origin}/grade/report/user/index.php?id={entry.course_id}"
-                        _d_url, d_html, d_redir = open_fn(detail_url)
-                        if not d_redir and d_html:
+                        d_url, d_html, d_redir = open_fn(detail_url)
+                        if (
+                            not d_redir
+                            and d_html
+                            and "/login/index.php" not in urlsplit(d_url or "").path.lower()
+                        ):
                             report = parse_course_grade_report(d_html, course_id=entry.course_id)
-                            fetched_items[course_key] = [
-                                {
-                                    "itemname": r.name,
-                                    "gradeformatted": r.grade or "-",
-                                }
-                                for r in report.rows
-                                if not r.is_course_total
-                            ]
+                            if report.rows:
+                                fetched_items[course_key] = [
+                                    {
+                                        "itemname": r.name,
+                                        "gradeformatted": r.grade or "-",
+                                    }
+                                    for r in report.rows
+                                    if not r.is_course_total
+                                ]
                     except Exception as exc:
                         logger.debug(
                             "Web grade detail fetch failed (%s:%s): %s",

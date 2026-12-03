@@ -1106,7 +1106,7 @@ def parse_attendance_html(
             taken_sessions = value
 
     records: list[AttendanceRecord] = []
-    att_table = soup.select_one("table.generaltable.attwidth") or soup.select_one(
+    att_table = root.select_one("table.generaltable.attwidth") or root.select_one(
         "table.generaltable"
     )
     submit_form: Optional[dict[str, str]] = None
@@ -1143,7 +1143,7 @@ def parse_attendance_html(
             )
 
     # Detect direct self-attendance submission form if present on page
-    for form in soup.select("form[action*='attendance']"):
+    for form in root.select("form[action*='attendance']"):
         radios = form.select("input[type='radio'][name='status']")
         pwd_input = form.select_one("input[name='studentpassword']")
         if not radios and pwd_input is None:
@@ -1178,7 +1178,7 @@ def parse_attendance_html(
             submit_form = fields
             break
 
-    status_notice_el = soup.select_one(".alert-success, .alert-info, .alert-danger")
+    status_notice_el = root.select_one(".alert-success, .alert-info, .alert-danger")
     status_message = _clean_text(status_notice_el)
 
     return AttendanceSummary(
@@ -1277,7 +1277,7 @@ def parse_groupselect_html(
                 )
             )
 
-    notice = _clean_text(soup.select_one(".alert-success, .alert-info, .alert-danger"))
+    notice = _clean_text(root.select_one(".alert-success, .alert-info, .alert-danger"))
     return GroupActivitySummary(
         cmid=_extract_cmid_from_url(page_url),
         modname="groupselect",
@@ -1355,7 +1355,7 @@ def parse_choicegroup_html(
                 )
             )
 
-    notice = _clean_text(soup.select_one(".alert-success, .alert-info, .alert-danger"))
+    notice = _clean_text(root.select_one(".alert-success, .alert-info, .alert-danger"))
     return GroupActivitySummary(
         cmid=_extract_cmid_from_url(page_url),
         modname="choicegroup",
@@ -1470,6 +1470,24 @@ def parse_choice_html(
             if not opt_name:
                 opt_name = f"Lựa chọn {idx + 1}"
 
+            hidden_sesskey = next(
+                (v for k, v in submit_fields if k == "sesskey" and v), ""
+            )
+            if checked and del_url:
+                del_qs = parse_qs(urlsplit(del_url).query)
+                del_sesskey = (del_qs.get("sesskey") or [hidden_sesskey])[0]
+                del_action_fields: list[tuple[str, str]] = [
+                    ("id", str(resolved_cmid)),
+                    ("action", "delchoice"),
+                ]
+                if del_sesskey:
+                    del_action_fields.append(("sesskey", del_sesskey))
+                entry_action_url = del_url
+                entry_action_fields = tuple(del_action_fields)
+            else:
+                entry_action_url = submit_url
+                entry_action_fields = tuple([*submit_fields, (iname, opt_val)])
+
             groups.append(
                 CourseGroupEntry(
                     group_id=opt_val,
@@ -1477,8 +1495,8 @@ def parse_choice_html(
                     is_member=checked,
                     can_join=(not disabled) and bool(submit_url),
                     can_leave=bool(del_url) and checked,
-                    action_url=submit_url,
-                    action_fields=tuple([*submit_fields, (iname, opt_val)]),
+                    action_url=entry_action_url,
+                    action_fields=entry_action_fields,
                     choice_option_id=opt_id,
                 )
             )
@@ -1500,6 +1518,19 @@ def parse_choice_html(
         submit_fields=tuple(submit_fields),
         message=message,
     )
+
+
+def _is_login_page_url(url: str) -> bool:
+    if not url:
+        return False
+    return "/login/index.php" in urlsplit(url).path.lower()
+
+
+def _extract_region_error_box(html_text: str) -> str:
+    soup = BeautifulSoup(html_text or "", BS4_PARSER)
+    root = soup.select_one("#region-main") or soup
+    err_box = root.select_one(".alert-danger, .errorbox")
+    return _clean_text(err_box) if err_box is not None else ""
 
 
 def submit_choice_html(
@@ -1533,19 +1564,29 @@ def submit_choice_html(
     if not post_url or (origin and not _same_origin(post_url, origin)):
         return (False, "Đường dẫn gửi lựa chọn không hợp lệ.", empty)
 
-    effective_sesskey = str(sesskey or getattr(client, "_sesskey", "") or "").strip()
+    action_qs = parse_qs(urlsplit(action_url).query) if action_url else {}
+    effective_sesskey = str(
+        sesskey
+        or (action_qs.get("sesskey") or [""])[0]
+        or getattr(client, "_sesskey", "")
+        or ""
+    ).strip()
 
     if delete:
-        del_url = (
-            f"{origin}/mod/choice/view.php?id={int(cmid)}&action=delchoice"
-            + (f"&sesskey={effective_sesskey}" if effective_sesskey else "")
-        )
+        del_params: list[tuple[str, str]] = [
+            ("id", str(int(cmid))),
+            ("action", "delchoice"),
+        ]
+        if effective_sesskey:
+            del_params.append(("sesskey", effective_sesskey))
+        del_base = f"{origin}/mod/choice/view.php" if origin else post_url.split("?", 1)[0]
+        del_url = f"{del_base}?{urlencode(del_params)}"
         try:
             final_url, resp_html, redirected = client.open_session_url(del_url)
         except Exception as exc:
             return (False, f"Hủy lựa chọn thất bại: {exc}", empty)
-        if redirected:
-            return (False, "Trang hủy lựa chọn chuyển hướng ngoài hệ thống.", empty)
+        if redirected or _is_login_page_url(final_url):
+            return (False, "Phiên Moodle đã hết hạn hoặc chuyển hướng ngoài hệ thống.", empty)
         parsed = parse_choice_html(
             resp_html,
             int(cmid),
@@ -1553,6 +1594,9 @@ def submit_choice_html(
             page_url=final_url or del_url,
             title=fallback_title,
         )
+        err_msg = _extract_region_error_box(resp_html)
+        if err_msg:
+            return (False, err_msg, parsed)
         return (True, parsed.message or "Đã hủy lựa chọn.", parsed)
 
     if isinstance(answers, (int, str)):
@@ -1584,8 +1628,12 @@ def submit_choice_html(
             )
             if status >= 400:
                 return (False, f"Gửi lựa chọn thất bại (HTTP {status}).", empty)
-            resp_html = body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else ""
-            redirected = False
+            resp_html = (
+                body.decode("utf-8", errors="replace")
+                if isinstance(body, (bytes, bytearray))
+                else ""
+            )
+            redirected = bool(origin and final_url and not _same_origin(final_url, origin))
         else:
             final_url, resp_html, redirected = client.submit_session_form(
                 post_url, dict(pairs)
@@ -1593,8 +1641,8 @@ def submit_choice_html(
     except Exception as exc:
         return (False, f"Gửi lựa chọn thất bại: {exc}", empty)
 
-    if redirected:
-        return (False, "Trang gửi lựa chọn chuyển hướng bất thường.", empty)
+    if redirected or _is_login_page_url(final_url):
+        return (False, "Phiên Moodle đã hết hạn hoặc chuyển hướng bất thường.", empty)
     parsed = parse_choice_html(
         resp_html,
         int(cmid),
@@ -1602,11 +1650,9 @@ def submit_choice_html(
         page_url=final_url or post_url,
         title=fallback_title,
     )
-    err_box = BeautifulSoup(resp_html or "", BS4_PARSER).select_one(
-        ".alert-danger, .errorbox"
-    )
-    if err_box is not None:
-        return (False, _clean_text(err_box) or "Không thể lưu lựa chọn.", parsed)
+    err_msg = _extract_region_error_box(resp_html)
+    if err_msg:
+        return (False, err_msg, parsed)
     return (True, parsed.message or "Đã lưu lựa chọn thành công.", parsed)
 
 
@@ -1824,8 +1870,23 @@ class CourseActivityService:
     # ------------------------------------------------------------------
     # Groups (groupselect / choicegroup / choice)
     # ------------------------------------------------------------------
+    def _is_ws_allowed(self, source: CourseSource, module_url: str = "") -> bool:
+        if source != "courses":
+            return False
+        client = self._client_for(source)
+        if client is None:
+            return True
+        ws_gate = getattr(client, "ws_gate", None)
+        origin = self._origin_for(client, module_url)
+        return ws_gate is None or not origin or bool(ws_gate.is_ws_available(origin))
+
     def _my_group_names(self, source: CourseSource, course_id: int) -> tuple[str, ...]:
-        if source != "courses" or self._service is None or course_id <= 0:
+        if (
+            source != "courses"
+            or self._service is None
+            or course_id <= 0
+            or not self._is_ws_allowed(source)
+        ):
             return ()
         getter = getattr(self._service, "get_course_user_groups", None)
         if not callable(getter):
@@ -1850,7 +1911,13 @@ class CourseActivityService:
         my_groups = self._my_group_names(source, course_id)
         modname = (module.modname or "").lower()
 
-        if modname == "choice" and source == "courses" and self._service is not None and module.instance_id > 0:
+        if (
+            modname == "choice"
+            and source == "courses"
+            and self._service is not None
+            and module.instance_id > 0
+            and self._is_ws_allowed(source, module.web_url or module.url)
+        ):
             opts_fn = getattr(self._service, "get_choice_options", None)
             if callable(opts_fn):
                 raw_opts = opts_fn(int(module.instance_id)) or []
@@ -1959,18 +2026,34 @@ class CourseActivityService:
     ) -> tuple[bool, str, GroupActivitySummary]:
         modname = (module.modname or "").lower()
         client = self._client_for(source)
+        field_map = dict(fields or {})
+        is_delchoice = (
+            str(field_map.get("action") or "").strip().lower() == "delchoice"
+            or "action=delchoice" in (action_url or "").lower()
+        )
+
+        # Route explicit mod_choice deletion before WS or makechoice
+        if modname == "choice" and client is not None and is_delchoice:
+            ok, msg, updated = submit_choice_html(
+                client,
+                cmid=module.cmid,
+                sesskey=field_map.get("sesskey", ""),
+                action_url=action_url,
+                delete=True,
+                fallback_title=module.name or "Lựa chọn",
+            )
+            return (ok, msg, updated)
+
         if (
             modname == "choice"
             and source == "courses"
             and choice_option_id is not None
             and self._service is not None
             and module.instance_id > 0
+            and self._is_ws_allowed(source, module.web_url or module.url)
         ):
-            ws_gate = getattr(client, "ws_gate", None) if client is not None else None
-            origin = self._origin_for(client, module.web_url or module.url) if client is not None else ""
-            ws_allowed = ws_gate is None or not origin or bool(ws_gate.is_ws_available(origin))
             submit_fn = getattr(self._service, "submit_choice_response", None)
-            if ws_allowed and callable(submit_fn):
+            if callable(submit_fn):
                 ok = bool(submit_fn(int(module.instance_id), [int(choice_option_id)]))
                 if ok or client is None:
                     refreshed = self.fetch_group_activity(source, module, course_id=course_id)
@@ -1980,8 +2063,7 @@ class CourseActivityService:
                         refreshed,
                     )
 
-        if modname == "choice" and client is not None and (choice_option_id is not None or fields):
-            field_map = dict(fields or {})
+        if modname == "choice" and client is not None and (choice_option_id is not None or field_map):
             ans_val: str | int = (
                 choice_option_id
                 if choice_option_id is not None

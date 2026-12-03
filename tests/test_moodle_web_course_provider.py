@@ -822,3 +822,240 @@ def test_edly_heading_scoping_attendance_view5_mod_choice_and_hkiii_thnn_portal_
 def test_ws_provider_keeps_backward_compatibility_and_no_core_config_import():
     """Sanity check that CoursesWsProvider remains importable alongside AdaptiveCoursesProvider."""
     assert CoursesWsProvider.source == "courses"
+
+
+def test_partial_auto_completion_and_collapsed_isoverallcomplete_regression():
+    """Finding #1: 1-done + 1-todo automatic completion stays 0; collapsed isoverallcomplete=True
+    without completionstate returns 1; explicit isoverallcomplete=False cannot be overridden to 1.
+    """
+    state_payload = {
+        "section": [
+            {"id": "10", "section": 0, "title": "Visible", "cmlist": ["101", "102"], "visible": True},
+            {"id": "11", "section": 1, "title": "Collapsed", "cmlist": ["103"], "visible": True},
+        ],
+        "cm": [
+            {
+                "id": "101",
+                "module": "assign",
+                "name": "Partial Assign",
+                "url": "https://courses.ut.edu.vn/mod/assign/view.php?id=101",
+                "isautomatic": True,
+                "isoverallcomplete": False,
+            },
+            {
+                "id": "102",
+                "module": "quiz",
+                "name": "All Done Quiz",
+                "url": "https://courses.ut.edu.vn/mod/quiz/view.php?id=102",
+                "isautomatic": True,
+            },
+            {
+                "id": "103",
+                "module": "resource",
+                "name": "Collapsed Done Slide",
+                "url": "https://courses.ut.edu.vn/mod/resource/view.php?id=103",
+                "hascompletion": True,
+                "isautomatic": False,
+                "isoverallcomplete": True,
+            },
+        ],
+    }
+    course_html = """
+    <div id="region-main">
+      <ul>
+        <li data-for="cmitem" data-id="101">
+          <div data-region="completionrequirements">
+            <span class="badge alert-success">Done: View</span>
+            <span class="badge bg-light">To do: Make a submission</span>
+          </div>
+        </li>
+        <li data-for="cmitem" data-id="102">
+          <div data-region="completionrequirements">
+            <span class="badge badge-success">Done: View</span>
+            <span class="badge alert-success">Done: Receive a grade</span>
+          </div>
+        </li>
+      </ul>
+    </div>
+    """
+    client = _FakeWebClient(
+        "https://courses.ut.edu.vn",
+        ajax_handler=lambda fn, _p: {"error": False, "data": state_payload},
+        html_handler=lambda u: (u, course_html, False),
+    )
+    sections = MoodleWebCourseProvider(client, "courses").fetch_course_sections(1)
+    by_cmid = {m.cmid: m for s in sections for m in s.modules}
+
+    assert by_cmid[101].completion_mode == 2
+    assert by_cmid[101].completion_state == 0  # partial done+todo MUST stay 0
+    assert by_cmid[102].completion_mode == 2
+    assert by_cmid[102].completion_state == 1  # all requirements done -> 1
+    assert by_cmid[103].completion_mode == 1
+    assert by_cmid[103].completion_state == 1  # collapsed isoverallcomplete=True -> 1
+
+
+def test_mod_choice_delchoice_ws_gate_error_guards_and_region_main_scoping():
+    """Findings #2 & #5: delchoice flows parse_choice_html -> submit_group_action with URL-encoded
+    sesskey & login/error guards; fetch_group_activity respects ws_gate; attendance/group alerts stay
+    scoped inside #region-main.
+    """
+    choice_html = """
+    <div id="region-main"><div role="main">
+      <h2>Chọn nhóm bài tập</h2>
+      <form action="https://courses.ut.edu.vn/mod/choice/view.php" method="post">
+        <input type="hidden" name="id" value="600" />
+        <input type="hidden" name="sesskey" value="sk+1=2" />
+        <input type="hidden" name="action" value="makechoice" />
+        <input id="c1" type="radio" name="answer" value="10" checked />
+        <label for="c1">Nhóm 1</label>
+        <input id="c2" type="radio" name="answer" value="11" />
+        <label for="c2">Nhóm 2</label>
+        <a href="https://courses.ut.edu.vn/mod/choice/view.php?id=600&amp;action=delchoice&amp;sesskey=sk%2B1%3D2">Remove my choice</a>
+      </form>
+    </div></div>
+    """
+    parsed = parse_choice_html(choice_html, 600, base_url="https://courses.ut.edu.vn")
+    checked_entry = parsed.groups[0]
+    assert checked_entry.can_leave is True
+    assert "action=delchoice" in checked_entry.action_url
+    assert dict(checked_entry.action_fields)["action"] == "delchoice"
+    assert dict(checked_entry.action_fields)["sesskey"] == "sk+1=2"
+
+    ws_called: list[str] = []
+    gate = WsCapabilityGate()
+    gate.record_ws_disabled("https://courses.ut.edu.vn", "enablewsdescription")
+
+    fake_ws_service = SimpleNamespace(
+        get_course_user_groups=lambda cid: (ws_called.append("groups"), [])[1],
+        get_choice_options=lambda inst: (ws_called.append("choice_opts"), [])[1],
+        submit_choice_response=lambda inst, ans: (ws_called.append("choice_submit"), True)[1],
+    )
+
+    def _html_handler(url: str):
+        if "action=delchoice" in url:
+            return url, '<div id="region-main"><div class="alert-success">Đã hủy</div></div>', False
+        return url, choice_html, False
+
+    client = _FakeWebClient("https://courses.ut.edu.vn", html_handler=_html_handler)
+    client.ws_gate = gate
+    svc = CourseActivityService(moodle_service=fake_ws_service, courses_client=client)
+
+    mod = CourseModuleItem(
+        cmid=600,
+        instance_id=42,
+        modname="choice",
+        name="Chọn nhóm",
+        section_id=1,
+        web_url="https://courses.ut.edu.vn/mod/choice/view.php?id=600",
+    )
+    fetched = svc.fetch_group_activity("courses", mod, course_id=30418)
+    assert ws_called == []  # ws_gate bypassed WS cleanly
+    assert len(fetched.groups) == 2
+
+    # Clicking "Rời nhóm" sends delchoice with URL-encoded sesskey (never makechoice/WS!)
+    ok, msg, _ = svc.submit_group_action(
+        "courses",
+        mod,
+        action_url=fetched.groups[0].action_url,
+        fields=dict(fetched.groups[0].action_fields),
+        choice_option_id=fetched.groups[0].choice_option_id,
+        course_id=30418,
+    )
+    assert ok is True
+    assert "Đã hủy" in msg
+    assert ws_called == []
+    assert any("action=delchoice" in u and "sesskey=sk%2B1%3D2" in u for u in client.opened_urls)
+    assert client.submitted_forms == []
+
+    # Expired /login/index.php redirect on delete=True and multi-answer POST MUST fail closed
+    login_client = _FakeWebClient(
+        "https://courses.ut.edu.vn",
+        html_handler=lambda _u: ("https://courses.ut.edu.vn/login/index.php", "<html>Login</html>", False),
+        raw_handler=lambda _u, _m, _b, _c: (
+            200,
+            "https://courses.ut.edu.vn/login/index.php",
+            "text/html",
+            b"<html>Login</html>",
+        ),
+    )
+    ok_del, _, _ = submit_choice_html(login_client, cmid=600, sesskey="sk", delete=True)
+    assert ok_del is False
+    ok_multi, _, _ = submit_choice_html(
+        login_client, cmid=600, answers=[10, 11], sesskey="sk", is_multiple=True
+    )
+    assert ok_multi is False
+
+    # Error box inside #region-main on delete=True MUST return False
+    err_client = _FakeWebClient(
+        "https://courses.ut.edu.vn",
+        html_handler=lambda u: (u, '<div id="region-main"><div class="alert-danger">Không cho phép xóa</div></div>', False),
+    )
+    ok_err, err_msg, _ = submit_choice_html(err_client, cmid=600, sesskey="sk", delete=True)
+    assert ok_err is False and "Không cho phép xóa" in err_msg
+
+    # Finding #5: Attendance/group alerts/tables outside #region-main are ignored
+    chrome_att_html = """
+    <header><div class="alert-danger">Site banner outside region-main</div></header>
+    <aside><table class="generaltable"><tbody><tr><td>Bad</td><td>Row</td><td>Status</td></tr></tbody></table></aside>
+    <div id="region-main"><div role="main"><h2>Điểm danh thật</h2></div></div>
+    """
+    att = parse_attendance_html(
+        chrome_att_html,
+        base_url="https://courses.ut.edu.vn",
+        page_url="https://courses.ut.edu.vn/mod/attendance/view.php?id=700&view=5",
+    )
+    assert att.title == "Điểm danh thật"
+    assert att.records == ()
+    assert att.status_message == ""
+
+
+def test_forceview_priority_tiers_deduplicate_embed_and_case_insensitive_param():
+    """Finding #3: Strict priority tiers + ?embed=1 strip across object/iframe/frame + case-insensitive <PARAM NAME='SRC'>."""
+    dup_html = """
+    <div id="region-main">
+      <div class="resourceworkaround">
+        <a href="https://courses.ut.edu.vn/pluginfile.php/10/mod_resource/content/1/doc.pdf">doc.pdf</a>
+      </div>
+      <object id="resourceobject" data="https://courses.ut.edu.vn/pluginfile.php/10/mod_resource/content/1/doc.pdf?embed=1"></object>
+      <audio><source src="https://courses.ut.edu.vn/pluginfile.php/10/mod_resource/content/1/intro.mp3" /></audio>
+    </div>
+    """
+    param_html = """
+    <div id="region-main">
+      <object id="resourceobject">
+        <PARAM NAME="SRC" VALUE="https://courses.ut.edu.vn/pluginfile.php/10/mod_resource/content/1/upper.pdf?embed=1" />
+      </object>
+      <audio><source src="https://courses.ut.edu.vn/pluginfile.php/10/mod_resource/content/1/intro.mp3" /></audio>
+    </div>
+    """
+    client = _FakeWebClient(
+        "https://courses.ut.edu.vn",
+        html_handler=lambda u: (u, dup_html if "id=901" in u else param_html, False),
+    )
+    prov = MoodleWebCourseProvider(client, "courses")
+
+    mod1 = CourseModuleItem(
+        cmid=901,
+        instance_id=0,
+        modname="resource",
+        name="Doc",
+        section_id=1,
+        web_url="https://courses.ut.edu.vn/mod/resource/view.php?id=901",
+    )
+    atts1 = prov.resolve_module_attachments(mod1)
+    assert len(atts1) == 1
+    assert atts1[0].file_url == "https://courses.ut.edu.vn/pluginfile.php/10/mod_resource/content/1/doc.pdf"
+
+    mod2 = CourseModuleItem(
+        cmid=902,
+        instance_id=0,
+        modname="resource",
+        name="Upper",
+        section_id=1,
+        web_url="https://courses.ut.edu.vn/mod/resource/view.php?id=902",
+    )
+    atts2 = prov.resolve_module_attachments(mod2)
+    assert len(atts2) == 1
+    assert atts2[0].file_url == "https://courses.ut.edu.vn/pluginfile.php/10/mod_resource/content/1/upper.pdf"
+    assert "?embed=1" not in atts2[0].file_url
+
