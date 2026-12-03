@@ -1087,3 +1087,461 @@ def test_app_controller_status_bus_calendar_patch_and_courses_tab_offloads(
     assert len(persisted) >= 1
     assert len(reconciled) >= 1
 
+
+# ---------------------------------------------------------------------------
+# 5. Targeted Regressions for Review Findings #1-#5
+# ---------------------------------------------------------------------------
+
+
+def test_readonly_detail_open_preserves_cache_avoids_write_storm_and_filters_non_json_patch(
+    tmp_path: Path,
+):
+    import json
+    from gui.app_controller import AppController
+
+    store = CourseCacheStore(cache_dir=tmp_path, namespace="readonly-detail-open")
+    preview = PreviewFileCache(cache_dir=tmp_path / "preview")
+    svc = CourseCatalogService(cache_store=store, preview_cache=preview)
+    store.save_catalog([_sample_course(101, source="courses")], synced_at=1000)
+    store.save_course_detail(
+        "courses",
+        101,
+        _sample_sections(101, source="courses", cmids=(501,), completed=(1,)),
+        [CourseGradeItem(id=1, item_name="BT1", grade_formatted="9.0")],
+        synced_at=1000,
+    )
+
+    graded_url = "https://courses.ut.edu.vn/mod/assign/view.php?id=501"
+    changing_url = "https://courses.ut.edu.vn/mod/assign/view.php?id=502"
+    invalidated: list[str] = []
+    persisted: list[list[dict]] = []
+    reconciled: list[list[str]] = []
+    shown_details: list[dict] = []
+
+    class _NonJsonObj:
+        pass
+
+    def _fake_fetch_full_details(item: dict) -> dict:
+        if item["url"] == graded_url:
+            return {
+                **item,
+                "submission_status": "graded",
+                "details": {
+                    "description_html": "<p>Desc</p>",
+                    "description_markdown": "Desc",
+                    "prefetched_snapshot": _NonJsonObj(),
+                    "status_data": {"Submission status": "Submitted for grading", "Grading status": "Graded"},
+                    "grade": "9.0",
+                },
+            }
+        return {
+            **item,
+            "submission_status": "graded",
+            "details": {
+                "description_html": "<p>New</p>",
+                "description_markdown": "New",
+                "prefetched_snapshot": _NonJsonObj(),
+                "custom_obj": _NonJsonObj(),
+                "status_data": {"Submission status": "Submitted for grading", "Grading status": "Graded"},
+                "grade": "8.5",
+            },
+        }
+
+    ctrl = AppController.__new__(AppController)
+    ctrl._account_epoch = 1
+    ctrl._detail_request_epoch = 0
+    ctrl._data_lock = threading.Lock()
+    ctrl._pending_updates = {}
+    ctrl.all_data = [
+        {
+            "id": "assign_501",
+            "url": graded_url,
+            "cmid": 501,
+            "course_id": 101,
+            "site_identity": "courses",
+            "type": "assignment",
+            "submission_status": "graded",
+            "details": {"grade": "9.0"},
+        },
+        {
+            "id": "assign_502",
+            "url": changing_url,
+            "cmid": 502,
+            "course_id": 101,
+            "site_identity": "courses",
+            "type": "assignment",
+            "submission_status": "not_submitted",
+            "details": {},
+        },
+    ]
+    ctrl.calendar_view = SimpleNamespace(visible=False)
+    ctrl.courses_view = SimpleNamespace(visible=False)
+    ctrl._course_catalog_service = svc
+    ctrl._data_cache = SimpleNamespace(save_local_activities=persisted.append)
+    ctrl._update_footer = Mock()
+    ctrl._reconcile_activity_schedules_for_snapshot = (
+        lambda _snap, changed_activity_ids=None: reconciled.append(list(changed_activity_ids or []))
+    )
+    ctrl._set_selected_activity = Mock()
+    ctrl._diag_screen = Mock()
+    ctrl._diag_breadcrumb = Mock()
+    ctrl._safe_run_task = None
+    ctrl.view_manager = SimpleNamespace(
+        show_detail_loading=Mock(),
+        show_detail_data=shown_details.append,
+        show_detail_error=Mock(),
+    )
+    ctrl.orchestrator = SimpleNamespace(
+        fetch_full_details=_fake_fetch_full_details,
+        invalidate_detail_cache=invalidated.append,
+    )
+
+    # Part A: Read-only open of already-graded card -> 0 eviction, 0 writes, grades preserved!
+    asyncio.run(ctrl._show_detail_async(ctrl.all_data[0]))
+    assert invalidated == []
+    assert ctrl._pending_updates == {}
+    assert persisted == []
+    assert reconciled == []
+    assert len(store.load_course_detail("courses", 101).grades) == 1
+
+    # Part B: Opening card whose status changed not_submitted -> graded:
+    #         0 detail eviction, JSON-safe details persisted (no non-JSON / bloated keys)!
+    asyncio.run(ctrl._show_detail_async(ctrl.all_data[1]))
+    assert invalidated == []
+    assert ctrl.all_data[1]["submission_status"] == "graded"
+    assert len(persisted) == 1
+    persisted_details = ctrl.all_data[1]["details"]
+    assert "description_html" not in persisted_details
+    assert "description_markdown" not in persisted_details
+    assert "prefetched_snapshot" not in persisted_details
+    assert "custom_obj" not in persisted_details
+    assert persisted_details["grade"] == "8.5"
+    json.dumps(ctrl.all_data)  # must be strictly JSON-serializable
+
+
+def test_grades_invalidation_ordering_and_force_refresh_swr(tmp_path: Path):
+    from gui.components.courses.courses_tab_view import CoursesTabView
+    from gui.controllers.state_sync_bus import ActivityStateBus
+
+    events: list[str] = []
+    load_calls: list[tuple[str, int, bool]] = []
+    scheduled: list[tuple] = []
+
+    class _OrderedCatalogSvc:
+        cache_generation = 4
+
+        def invalidate_course_grades(self, source: str, course_id: int, *, generation: int | None = None) -> bool:
+            events.append(f"invalidate:{source}:{course_id}:{generation}")
+            return True
+
+        def load_course_grades(self, source: str, course_id: int, force: bool = False):
+            load_calls.append((source, course_id, force))
+            events.append(f"load_grades:force={force}")
+            return [CourseGradeItem(id=2, item_name="BT1", grade_formatted="9.5")]
+
+        def load_cached_catalog(self):
+            return [_sample_course(101)], [], 1000
+
+    svc = _OrderedCatalogSvc()
+    tab = CoursesTabView(page=None, catalog_service=svc)  # type: ignore[arg-type]
+    tab._state.set_courses([_sample_course(101)])
+    tab._state.select_course("courses:101")
+    tab._state.active_subtab = 2
+    tab._state.grades = [CourseGradeItem(id=1, item_name="BT1", grade_formatted="8.0")]
+
+    tab_scheduled: list[tuple] = []
+    tab._schedule_task = lambda fn, *a, **kw: tab_scheduled.append((fn, a, kw)) or True  # type: ignore[method-assign]
+
+    bus = ActivityStateBus(
+        get_account_epoch=lambda: 1,
+        get_all_data=lambda: [
+            {
+                "id": "assign_501",
+                "url": "https://courses.ut.edu.vn/mod/assign/view.php?id=501",
+                "cmid": 501,
+                "course_id": 101,
+                "site_identity": "courses",
+                "submission_status": "submitted",
+                "details": {},
+            }
+        ],
+        set_all_data=lambda _items: None,
+        course_catalog_service=svc,
+        on_grades_invalidated=lambda src, cid: (
+            events.append(f"notify:{src}:{cid}"),
+            tab.refresh_active_course_grades_if_open(src, cid),
+        ),
+        schedule_async=lambda fn, *a: scheduled.append((fn, a)) or True,
+    )
+
+    bus.publish_activity_changed(
+        site_identity="courses",
+        cmid=501,
+        course_id=101,
+        url="https://courses.ut.edu.vn/mod/assign/view.php?id=501",
+        status="graded",
+        details_patch={"grade": "9.5"},
+        account_epoch=1,
+    )
+    # Callback MUST NOT have raced synchronously ahead of async invalidation
+    assert events == []
+    assert len(scheduled) >= 1
+
+    # Run scheduled bus tasks -> invalidation completes BEFORE on_grades_invalidated fires
+    for fn, args in scheduled:
+        asyncio.run(fn(*args))
+    assert events == ["invalidate:courses:101:4", "notify:courses:101"]
+
+    # refresh_active_course_grades_if_open passes force=True and preserves cached grades during SWR
+    assert len(tab_scheduled) == 1
+    assert tab_scheduled[0][2] == {"force": True}
+    seen_grades_len: list[int] = []
+    orig_render = tab._render
+
+    def _spy_render():
+        seen_grades_len.append(len(tab._state.grades))
+        orig_render()
+
+    tab._render = _spy_render  # type: ignore[method-assign]
+    asyncio.run(tab_scheduled[0][0](*tab_scheduled[0][1], **tab_scheduled[0][2]))
+    assert load_calls == [("courses", 101, True)]
+    assert seen_grades_len and all(n >= 1 for n in seen_grades_len)
+    assert tab._state.grades[0].grade_formatted == "9.5"
+
+
+def test_detail_view_notify_submission_status_forwards_site_cmid_course_id_for_undated_item(
+    tmp_path: Path,
+):
+    from core.submission_models import SubmissionSnapshot
+    from gui.app_controller import AppController
+    from gui.components.detail_view import DetailView
+
+    store = CourseCacheStore(cache_dir=tmp_path, namespace="undated-pane-assign")
+    preview = PreviewFileCache(cache_dir=tmp_path / "preview")
+    svc = CourseCatalogService(cache_store=store, preview_cache=preview)
+    store.save_catalog([_sample_course(201, source="thnn")], synced_at=1000)
+    store.save_course_detail(
+        "thnn",
+        201,
+        _sample_sections(201, source="thnn", cmids=(601, 602), completed=(0, 0)),
+        [],
+        synced_at=1000,
+    )
+
+    thnn_url = "https://thnn.ut.edu.vn/mod/assign/view.php?id=601"
+    ctrl = AppController.__new__(AppController)
+    ctrl._account_epoch = 2
+    ctrl._data_lock = threading.Lock()
+    ctrl._pending_updates = {}
+    ctrl.all_data = []  # Undated / absent from Dashboard!
+    ctrl.orchestrator = SimpleNamespace(invalidate_detail_cache=Mock())
+    ctrl._data_cache = None
+    ctrl._course_catalog_service = svc
+    ctrl.courses_view = SimpleNamespace(apply_local_module_completion=Mock())
+    ctrl.calendar_view = SimpleNamespace(visible=False)
+    ctrl._safe_run_task = None
+
+    page = SimpleNamespace(
+        width=900, height=700, overlay=[], update=Mock(), run_task=Mock(), launch_url=Mock()
+    )
+    dv = DetailView(
+        page,
+        on_close=lambda: None,
+        get_client=lambda: None,
+        on_status_changed=ctrl._on_activity_status_changed,
+    )
+    dv._current_url = thnn_url
+    dv._current_data = {
+        "url": thnn_url,
+        "site_identity": "thnn",
+        "cmid": 601,
+        "course_id": 201,
+    }
+    dv._owner_account_epoch = 2
+
+    snap = SubmissionSnapshot(
+        assignment_id=601,
+        raw_status="submitted",
+        can_edit=True,
+        can_submit=False,
+        locked=False,
+        graded=False,
+        submissions_enabled=True,
+        submission_drafts=False,
+        statement_required=False,
+        maximum_file_count=5,
+        maximum_file_bytes=1024 * 1024,
+        accepted_file_types=(),
+        remote_files=(),
+        online_text="",
+        online_text_format=1,
+        attempt_number=0,
+        submission_id=1,
+        submission_modified_time=1000,
+    )
+    dv._notify_submission_status(snap, thnn_url, expected_account_epoch=2)
+
+    # CourseCacheStore & Courses UI updated even though assignment was absent from all_data!
+    detail = store.load_course_detail("thnn", 201)
+    assert detail.sections[0].modules[0].completion_state == 1
+    reloaded, _, _ = svc.load_cached_catalog()
+    assert reloaded[0].completed_count == 1
+    assert reloaded[0].progress == pytest.approx(0.5)
+    ctrl.courses_view.apply_local_module_completion.assert_called_once_with(
+        "thnn", 201, 601, True
+    )
+
+    # Backward compat: 2-arg callback still works without TypeError
+    legacy_calls: list[tuple[str, str]] = []
+    dv._on_status_changed = lambda u, s: legacy_calls.append((u, s))
+    dv._notify_submission_status(snap, thnn_url, expected_account_epoch=2)
+    assert legacy_calls == [(thnn_url, "Đã nộp")]
+
+
+def test_extract_readable_html_and_links_strips_whitespace_so_prewarm_hits_lru():
+    from gui.view_models.courses_state import (
+        extract_readable_html_and_links,
+        prewarm_sections_html_cache,
+    )
+
+    extract_readable_html_and_links.cache_clear()
+    unstripped_html = "\n  <p>Thông báo lịch thi</p>  \n"
+    sec = CourseSection(
+        id=1,
+        course_id=101,
+        source="courses",
+        section_num=1,
+        name="Thông báo",
+        modules=(
+            CourseModuleItem(
+                cmid=10,
+                instance_id=10,
+                modname="label",
+                name="Label",
+                section_id=1,
+                inline_html=unstripped_html,
+            ),
+        ),
+    )
+    assert prewarm_sections_html_cache([sec]) == 1
+    after_prewarm = extract_readable_html_and_links.cache_info()
+
+    text, links = extract_readable_html_and_links(unstripped_html)
+    after_render = extract_readable_html_and_links.cache_info()
+    assert text == "Thông báo lịch thi"
+    assert links == []
+    assert after_render.misses == after_prewarm.misses
+    assert after_render.hits == after_prewarm.hits + 1
+
+
+def test_redteam13_login_dialog_snapshots_owner_before_on_before_auth_and_quiz_cleaner_after_resolve(
+    monkeypatch,
+):
+    import config
+    from config import settings
+    from gui.components.login_dialog import show_login_dialog
+    from gui.components.quiz_player_view import QuizPlayerView
+
+    # (a) login_dialog snapshots client._session_owner BEFORE on_before_auth() wipes it
+    monkeypatch.setattr(settings, "UTH_USERNAME", "")  # empty settings; only RAM client owns A
+    monkeypatch.setattr("gui.components.login_dialog.save_settings", lambda: True)
+    call_order: list[str] = []
+
+    def _clear_secrets():
+        call_order.append("clear_persisted_secrets")
+        return True
+
+    monkeypatch.setattr(config, "clear_persisted_secrets", _clear_secrets)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr("gui.components.login_dialog.asyncio.sleep", lambda _s: real_sleep(0))
+
+    class _Client:
+        def __init__(self):
+            self._session_owner = "student_A"
+
+        def clear_session(self):
+            call_order.append(f"clear_session:{self._session_owner}")
+            self._session_owner = ""
+
+        def _reset_keep_alive_pool(self):
+            call_order.append("reset_pool")
+
+        def login(self, username: str, password: str, force: bool = False):
+            call_order.append(f"login:{username}")
+            self._session_owner = username
+            return True
+
+    client = _Client()
+    orch = SimpleNamespace(client=client, thnn_client=None, is_logged_in=False)
+    dialogs: list = []
+    page = SimpleNamespace(
+        width=400,
+        show_dialog=dialogs.append,
+        pop_dialog=Mock(),
+        update=Mock(),
+        run_task=lambda _cb: None,
+    )
+
+    def _on_before_auth():
+        call_order.append("on_before_auth")
+        # Clears client._session_owner just like AppController._invalidate_active_webviews_before_credential_mutation!
+        client.clear_session()
+
+    async def _run():
+        await show_login_dialog(
+            page, orch, AsyncMock(), on_before_auth=_on_before_auth
+        )
+        fields = [c for c in _walk_controls(dialogs[0]) if isinstance(c, ft.TextField)]
+        next(f for f in fields if not f.password).value = "student_B"
+        pw = next(f for f in fields if f.password)
+        pw.value = "secret_B"
+        await pw.on_submit(None)
+
+    asyncio.run(_run())
+    assert "clear_persisted_secrets" in call_order
+    assert call_order.index("clear_persisted_secrets") < call_order.index("login:student_B")
+
+    # (b) QuizPlayerView._ensure_session_cleaner still works after _resolve_player_factory() runs
+    cleaner_calls: list[bool] = []
+
+    class _FakeCleaner:
+        async def clear_sessions(self, *, force: bool = False) -> bool:
+            cleaner_calls.append(force)
+            return True
+
+    qpv_page = SimpleNamespace(
+        width=800,
+        height=600,
+        services=[],
+        overlay=[],
+        update=Mock(),
+        run_task=Mock(),
+        platform=ft.PagePlatform.WINDOWS,
+        web=False,
+    )
+    monkeypatch.setattr(
+        "gui.components.quiz_player_view._native_runtime_supported", lambda _p: True
+    )
+    monkeypatch.setattr(
+        "gui.components.quiz_player_view._default_player_factory", lambda: object
+    )
+    # Initially simulate cleaner unavailable during __init__
+    monkeypatch.setattr(
+        "gui.components.quiz_player_view._default_session_cleaner_factory",
+        lambda: (_ for _ in ()).throw(RuntimeError("not ready")),
+    )
+    qpv = QuizPlayerView(qpv_page)
+    assert qpv._session_cleaner is None
+    # Production open resolves _player_factory
+    assert qpv._resolve_player_factory() is object
+    assert qpv._player_factory is object
+
+    # Later at logout, cleaner factory is ready -> must NOT be blocked by resolved _player_factory!
+    monkeypatch.setattr(
+        "gui.components.quiz_player_view._default_session_cleaner_factory",
+        lambda: _FakeCleaner,
+    )
+    assert asyncio.run(qpv.clear_persisted_sessions(force=True)) is True
+    assert cleaner_calls == [True]
+
+

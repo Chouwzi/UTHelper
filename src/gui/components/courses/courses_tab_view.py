@@ -976,7 +976,9 @@ class CoursesTabView(ft.Container):
                 self._state.loading_detail = False
                 self._render()
 
-    async def _on_subtab_change_async(self, index: int) -> None:
+    async def _on_subtab_change_async(
+        self, index: int, *, force: bool = False
+    ) -> None:
         self._state.active_subtab = index
         course = self._state.selected_course()
         if index != 2 or self._svc is None or course is None:
@@ -997,7 +999,7 @@ class CoursesTabView(ft.Container):
             self._render()
         try:
             grades = await asyncio.to_thread(
-                self._svc.load_course_grades, course.source, course.id, False
+                self._svc.load_course_grades, course.source, course.id, force
             )
             if grade_req_id != self._grade_request_seq or (
                 self._state.selected_course_key != target_key
@@ -1063,14 +1065,14 @@ class CoursesTabView(ft.Container):
         return changed
 
     def refresh_active_course_grades_if_open(self, source: str, course_id: int) -> None:
-        """Trigger SWR grade refresh if the Điểm môn subtab for ``(source, course_id)`` is open."""
+        """Trigger SWR force-refresh if the Điểm môn subtab for ``(source, course_id)`` is open."""
         target_key = f"{source}:{course_id}"
         if (
             self._state.selected_course_key == target_key
             and self._state.active_subtab == 2
             and self._svc is not None
         ):
-            self._schedule_task(self._on_subtab_change_async, 2)
+            self._schedule_task(self._on_subtab_change_async, 2, force=True)
 
     async def _toggle_completion_async(self, mod: CourseModuleItem, completed: bool) -> None:
         course = self._state.selected_course()

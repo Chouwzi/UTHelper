@@ -7149,6 +7149,11 @@ class AppController:
                             else None
                         ),
                         expected_epoch=start_account_epoch,
+                        site_identity=str(activity.get("site_identity") or ""),
+                        cmid=int(activity.get("cmid") or 0),
+                        course_id=activity.get("course_id"),
+                        invalidate_detail=False,
+                        record_pending=True,
                     )
 
             if getattr(getattr(self, "courses_view", None), "visible", False):
@@ -8721,6 +8726,8 @@ class AppController:
         site_identity: str = "",
         cmid: int = 0,
         course_id: int | None = None,
+        invalidate_detail: bool = False,
+        record_pending: bool = False,
     ) -> bool:
         """Apply freshly discovered canonical status across Dashboard, Calendar, Courses, and alarms."""
         canonical = normalize_submission_status(new_status)
@@ -8746,6 +8753,8 @@ class AppController:
             status=canonical,
             details_patch=details_patch,
             account_epoch=effective_epoch,
+            invalidate_detail=invalidate_detail,
+            record_pending=record_pending,
         )
 
     def _show_detail(self, data: dict):
@@ -8775,19 +8784,40 @@ class AppController:
                 resolved_status = extract_canonical_submission_status(full_data)
                 resolved_url = str(full_data.get("url") or data.get("url") or "")
                 if resolved_url and resolved_status != "unknown":
-                    await self._sync_resolved_activity_status_async(
-                        resolved_url,
-                        resolved_status,
-                        details_patch=full_data.get("details"),
-                        expected_epoch=start_account_epoch,
-                        site_identity=str(
-                            full_data.get("site_identity")
-                            or data.get("site_identity")
-                            or ""
-                        ),
-                        cmid=int(full_data.get("cmid") or data.get("cmid") or 0),
-                        course_id=full_data.get("course_id") or data.get("course_id"),
-                    )
+                    current_known_status = None
+                    data_lock = getattr(self, "_data_lock", None)
+                    all_items = getattr(self, "all_data", None)
+                    if isinstance(all_items, list):
+                        if data_lock is not None:
+                            with data_lock:
+                                snapshot_items = list(all_items)
+                        else:
+                            snapshot_items = list(all_items)
+                        for item in snapshot_items:
+                            if str(item.get("url") or "").strip() == resolved_url.strip():
+                                current_known_status = normalize_submission_status(
+                                    item.get("submission_status")
+                                )
+                                break
+                    if (
+                        current_known_status is not None
+                        and resolved_status != current_known_status
+                    ):
+                        await self._sync_resolved_activity_status_async(
+                            resolved_url,
+                            resolved_status,
+                            details_patch=full_data.get("details"),
+                            expected_epoch=start_account_epoch,
+                            site_identity=str(
+                                full_data.get("site_identity")
+                                or data.get("site_identity")
+                                or ""
+                            ),
+                            cmid=int(full_data.get("cmid") or data.get("cmid") or 0),
+                            course_id=full_data.get("course_id") or data.get("course_id"),
+                            invalidate_detail=False,
+                            record_pending=False,
+                        )
             if not request_is_current():
                 return
             details_map = full_data.get("details") if isinstance(full_data, dict) else None

@@ -192,9 +192,10 @@ def _extract_readable_html_and_links_cached(
 
 def extract_readable_html_and_links(raw_html: str) -> tuple[str, list[tuple[str, str]]]:
     """Strip unsafe tags from Moodle HTML and extract readable text plus safe links."""
-    if not raw_html:
+    cleaned = raw_html.strip() if isinstance(raw_html, str) else ""
+    if not cleaned:
         return "", []
-    text, links = _extract_readable_html_and_links_cached(raw_html)
+    text, links = _extract_readable_html_and_links_cached(cleaned)
     return text, list(links)
 
 

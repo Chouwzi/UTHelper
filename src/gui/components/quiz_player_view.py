@@ -93,6 +93,7 @@ class QuizPlayerView(ft.Container):
         self._page = page
         self.on_closed = on_closed
         self._player_factory = player_factory
+        self._has_custom_player_factory = player_factory is not None
         self._target_builder = target_builder
         self._lease_provider = lease_provider
         self._entry_provider = entry_provider
@@ -1665,7 +1666,9 @@ class QuizPlayerView(ft.Container):
             pass
 
     def _ensure_session_cleaner(self):
-        if self._session_cleaner is not None or self._player_factory is not None:
+        if self._session_cleaner is not None or getattr(
+            self, "_has_custom_player_factory", False
+        ):
             return self._session_cleaner
         if not self.native_runtime_supported():
             return None

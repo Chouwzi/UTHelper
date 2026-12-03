@@ -2328,20 +2328,45 @@ class DetailView(ft.Container):
                 if expected_account_epoch is not None
                 else DetailView._effective_expected_account_epoch(self)
             )
-            if epoch is not None:
-                try:
-                    sig = inspect.signature(self._on_status_changed)
-                    accepts_epoch = "expected_account_epoch" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD
-                        for p in sig.parameters.values()
-                    )
-                except (TypeError, ValueError):
-                    accepts_epoch = False
-                if accepts_epoch:
-                    self._on_status_changed(
-                        target_url, status, expected_account_epoch=epoch
-                    )
-                    return
+            cur_data = self._current_data if isinstance(self._current_data, Mapping) else {}
+            site_identity = str(cur_data.get("site_identity") or "").strip()
+            raw_cmid = getattr(snapshot, "cmid", None) or cur_data.get("cmid")
+            try:
+                cmid = int(raw_cmid) if raw_cmid is not None and not isinstance(raw_cmid, bool) else 0
+            except (TypeError, ValueError):
+                cmid = 0
+            raw_cid = cur_data.get("course_id")
+            try:
+                course_id = (
+                    int(raw_cid)
+                    if raw_cid is not None and not isinstance(raw_cid, bool) and int(raw_cid) > 0
+                    else None
+                )
+            except (TypeError, ValueError):
+                course_id = None
+
+            call_kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(self._on_status_changed)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                params = sig.parameters
+                if epoch is not None and (has_var_kw or "expected_account_epoch" in params):
+                    call_kwargs["expected_account_epoch"] = epoch
+                if site_identity and (has_var_kw or "site_identity" in params):
+                    call_kwargs["site_identity"] = site_identity
+                if cmid > 0 and (has_var_kw or "cmid" in params):
+                    call_kwargs["cmid"] = cmid
+                if course_id is not None and (has_var_kw or "course_id" in params):
+                    call_kwargs["course_id"] = course_id
+            except (TypeError, ValueError):
+                call_kwargs = {}
+
+            if call_kwargs:
+                self._on_status_changed(target_url, status, **call_kwargs)
+                return
             self._on_status_changed(target_url, status)
 
     def _apply_mutation_result(

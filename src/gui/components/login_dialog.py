@@ -162,9 +162,24 @@ async def show_login_dialog(
             else raw_username
         )
 
-        # Red-Team #13: Invalidate active WebViews and wipe prior account's
-        # session, Keep-Alive pool & persisted secrets BEFORE authenticating
-        # the new account so credentials/cookies can never cross-contaminate.
+        # Red-Team #13: Snapshot previous owners BEFORE on_before_auth() clears
+        # in-memory client sessions, then invalidate active WebViews and wipe
+        # prior account's session, Keep-Alive pool & persisted secrets BEFORE
+        # authenticating the new account so credentials/cookies never cross-contaminate.
+        prev_user = str(getattr(settings, "UTH_USERNAME", "") or "").strip()
+        client_owner = str(
+            getattr(getattr(orchestrator, "client", None), "_session_owner", "") or ""
+        ).strip()
+        thnn_owner = str(
+            getattr(getattr(orchestrator, "thnn_client", None), "_session_owner", "")
+            or ""
+        ).strip()
+        switching_account = bool(
+            (prev_user and prev_user.casefold() != canonical_username.casefold())
+            or (client_owner and client_owner.casefold() != canonical_username.casefold())
+            or (thnn_owner and thnn_owner.casefold() != canonical_username.casefold())
+        )
+
         if callable(on_before_auth):
             try:
                 pre_res = on_before_auth()
@@ -173,14 +188,6 @@ async def show_login_dialog(
             except Exception:
                 pass
 
-        prev_user = str(getattr(settings, "UTH_USERNAME", "") or "").strip()
-        client_owner = str(
-            getattr(getattr(orchestrator, "client", None), "_session_owner", "") or ""
-        ).strip()
-        switching_account = bool(
-            (prev_user and prev_user.casefold() != canonical_username.casefold())
-            or (client_owner and client_owner.casefold() != canonical_username.casefold())
-        )
         if switching_account:
             for client_attr in ("client", "thnn_client"):
                 client_obj = getattr(orchestrator, client_attr, None)
