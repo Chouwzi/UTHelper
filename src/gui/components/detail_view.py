@@ -1550,7 +1550,13 @@ class DetailView(ft.Container):
         self._upload_status.visible = False
         self._is_uploading = False
         self._pending_file_mutation = None
+        self._pending_statement_action = None
+        self._pending_finalize_confirm = None
         self._replace_confirm_dialog.open = False
+        if getattr(self, "_statement_confirm_dialog", None) is not None:
+            self._statement_confirm_dialog.open = False
+        if getattr(self, "_finalize_confirm_dialog", None) is not None:
+            self._finalize_confirm_dialog.open = False
         self._upload_mode_row.visible = False
         self._submitted_files.clear()
         self._submission_snapshot = None
@@ -2669,7 +2675,7 @@ class DetailView(ft.Container):
         self._pick_btn.visible = policy.show_picker and not busy
 
         save_draft_btn = getattr(self, "_save_draft_btn", None)
-        if policy.show_save_draft and has_selected:
+        if policy.show_save_draft and policy.show_finalize and has_selected:
             self._submit_btn.visible = not busy
             self._submit_btn.content.controls[1].value = "Tải lên & Nộp chính thức"
             if save_draft_btn is not None:
@@ -2703,13 +2709,15 @@ class DetailView(ft.Container):
         self._build_submitted_files_ui()
 
     async def _on_submit(self, e=None):
+        if self._is_uploading:
+            return
         operation = (
             MutationOperation.REPLACE
             if self._upload_mode_overwrite
             else MutationOperation.ADD
         )
         policy = self._submission_policy
-        if policy and policy.show_save_draft:
+        if policy and policy.show_save_draft and policy.show_finalize:
             self._pending_finalize_confirm = (operation, True)
             dlg = getattr(self, "_finalize_confirm_dialog", None)
             if dlg is not None:
@@ -2723,6 +2731,8 @@ class DetailView(ft.Container):
         await self._request_file_mutation(operation, finalize=False)
 
     async def _on_save_draft_only(self, e=None):
+        if self._is_uploading:
+            return
         operation = (
             MutationOperation.REPLACE
             if self._upload_mode_overwrite
@@ -3049,6 +3059,40 @@ class DetailView(ft.Container):
         self._show_upload_status("Đang đồng bộ với Moodle...", C.TEXT_SECONDARY)
         self._render_submission_policy()
         self._page.update()
+        loop = asyncio.get_running_loop()
+
+        def _marshaled_progress(ev: UploadProgressEvent) -> None:
+            def _apply() -> None:
+                if (
+                    not self._is_account_context_current(account_generation, expected_epoch)
+                    or not self._is_current_mutation_context(
+                        generation, target_url, target_course_id
+                    )
+                ):
+                    return
+                self._handle_upload_progress(ev)
+
+            try:
+                loop.call_soon_threadsafe(_apply)
+            except RuntimeError:
+                pass
+
+        def _marshaled_committing() -> None:
+            def _apply() -> None:
+                if (
+                    not self._is_account_context_current(account_generation, expected_epoch)
+                    or not self._is_current_mutation_context(
+                        generation, target_url, target_course_id
+                    )
+                ):
+                    return
+                self._handle_upload_committing()
+
+            try:
+                loop.call_soon_threadsafe(_apply)
+            except RuntimeError:
+                pass
+
         try:
             result = await asyncio.to_thread(
                 self._do_mutate_files_sync,
@@ -3058,6 +3102,8 @@ class DetailView(ft.Container):
                 intent,
                 selected_files,
                 cancel_event,
+                _marshaled_progress,
+                _marshaled_committing,
             )
             if not self._is_account_context_current(
                 account_generation, expected_epoch
@@ -3217,6 +3263,24 @@ class DetailView(ft.Container):
         self._show_upload_status("Đang xác nhận & lưu bài trên Moodle...", C.TEXT_SECONDARY)
         self._render_submission_policy()
         self._page.update()
+        loop = asyncio.get_running_loop()
+
+        def _marshaled_committing() -> None:
+            def _apply() -> None:
+                if (
+                    not self._is_account_context_current(account_generation, expected_epoch)
+                    or not self._is_current_mutation_context(
+                        generation, target_url, target_course_id
+                    )
+                ):
+                    return
+                self._handle_upload_committing()
+
+            try:
+                loop.call_soon_threadsafe(_apply)
+            except RuntimeError:
+                pass
+
         try:
             result = await asyncio.to_thread(
                 self._do_finalize_submission_sync,
@@ -3224,6 +3288,7 @@ class DetailView(ft.Container):
                 target_url,
                 target_course_id,
                 finalize_intent,
+                _marshaled_committing,
             )
             if not self._is_account_context_current(
                 account_generation, expected_epoch
@@ -3320,6 +3385,8 @@ class DetailView(ft.Container):
         intent: FileMutationIntent,
         selected_files: tuple[SelectedSubmissionFile, ...] = (),
         cancel_event: threading.Event | None = None,
+        on_progress: Any = None,
+        on_committing: Any = None,
     ) -> SubmissionMutationResult:
         wf = self._submission_workflow(client)
         mutate_fn = wf.mutate_files
@@ -3330,11 +3397,17 @@ class DetailView(ft.Container):
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
             if has_var_kw or "on_progress" in params:
-                kwargs["on_progress"] = self._handle_upload_progress
+                kwargs["on_progress"] = (
+                    on_progress if callable(on_progress) else self._handle_upload_progress
+                )
             if has_var_kw or "cancel_event" in params:
                 kwargs["cancel_event"] = cancel_event
             if has_var_kw or "on_committing" in params:
-                kwargs["on_committing"] = self._handle_upload_committing
+                kwargs["on_committing"] = (
+                    on_committing
+                    if callable(on_committing)
+                    else self._handle_upload_committing
+                )
         except (TypeError, ValueError):
             pass
         return mutate_fn(self._submission_target(url, course_id), intent, **kwargs)
@@ -3345,6 +3418,7 @@ class DetailView(ft.Container):
         url: str,
         course_id: int | None,
         intent: FinalizeSubmissionIntent,
+        on_committing: Any = None,
     ) -> SubmissionMutationResult:
         wf = self._submission_workflow(client)
         fin_fn = wf.finalize_submission
@@ -3355,10 +3429,42 @@ class DetailView(ft.Container):
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
             if has_var_kw or "on_committing" in params:
-                kwargs["on_committing"] = self._handle_upload_committing
+                kwargs["on_committing"] = (
+                    on_committing
+                    if callable(on_committing)
+                    else self._handle_upload_committing
+                )
         except (TypeError, ValueError):
             pass
         return fin_fn(self._submission_target(url, course_id), intent, **kwargs)
+
+    @staticmethod
+    def _save_download_unique_sync(safe_name: str, data: bytes) -> Path:
+        """Create Downloads dir and write ``data`` to a unique non-clobbering filename."""
+        downloads_dir = Path.home() / "Downloads"
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        base_path = Path(safe_name)
+        stem = base_path.stem or "submission_file"
+        suffix = base_path.suffix
+        open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        for counter in range(1000):
+            candidate_name = safe_name if counter == 0 else f"{stem} ({counter}){suffix}"
+            candidate = downloads_dir / candidate_name
+            try:
+                fd = os.open(os.fspath(candidate), open_flags, 0o600)
+            except FileExistsError:
+                continue
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+            except BaseException:
+                try:
+                    candidate.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            return candidate
+        raise FileExistsError(f"Could not allocate unique download filename for {safe_name}")
 
     def _on_download_submitted_file(self, index: int) -> None:
         """Download a submitted file via cookie session off the UI thread."""
@@ -3376,24 +3482,46 @@ class DetailView(ft.Container):
         self._page.run_task(self._async_download_submitted_file, client, url, name)
 
     async def _async_download_submitted_file(self, client: Any, url: str, name: str) -> None:
+        generation = self._view_generation
+        account_generation = getattr(self, "_account_generation", 0)
+        expected_epoch = self._effective_expected_account_epoch()
+        target_url = self._current_url
+
         self._show_upload_status(f"Đang tải xuống {name}...", C.TEXT_SECONDARY)
         self._page.update()
         try:
             data = await asyncio.to_thread(client.download_session_file, url)
         except Exception:
             data = None
+        if (
+            not self._is_account_context_current(account_generation, expected_epoch)
+            or self._view_generation != generation
+            or self._current_url != target_url
+        ):
+            return
         if not data:
             self._show_upload_status(f"Không thể tải tệp {name}.", C.CRITICAL)
             self._page.update()
             return
         safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name).strip(" .") or "submission_file"
-        downloads_dir = Path.home() / "Downloads"
         try:
-            downloads_dir.mkdir(parents=True, exist_ok=True)
-            dest = downloads_dir / safe_name
-            await asyncio.to_thread(dest.write_bytes, data)
+            dest = await asyncio.to_thread(
+                DetailView._save_download_unique_sync, safe_name, data
+            )
+            if (
+                not self._is_account_context_current(account_generation, expected_epoch)
+                or self._view_generation != generation
+                or self._current_url != target_url
+            ):
+                return
             self._show_upload_status(f"Đã tải xuống: {dest.name}", C.SAFE)
         except Exception:
+            if (
+                not self._is_account_context_current(account_generation, expected_epoch)
+                or self._view_generation != generation
+                or self._current_url != target_url
+            ):
+                return
             self._show_upload_status(f"Đã đọc tệp {safe_name} ({len(data)} bytes).", C.SAFE)
         self._page.update()
 

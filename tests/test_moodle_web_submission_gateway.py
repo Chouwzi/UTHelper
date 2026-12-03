@@ -1186,3 +1186,350 @@ def test_drafts_zero_statement_blocks_before_upload_and_team_and_demo_fail_close
     loaded_acts, _ = cache.load()
     assert len(loaded_acts) == 1
     assert "prefetched_snapshot" not in loaded_acts[0]["details"]
+
+
+def test_review_finding1_team_recheck_on_editsubmission_header_colon_and_strict_itemid() -> None:
+    # 1a. Header normalization strips trailing colon and extra whitespace ("  Nhóm : ")
+    html_colon = _make_view_html(cmid=501, team_label="  Nhóm : ")
+    snap_colon = parse_assign_view_snapshot(html_colon, f"{COURSES_ORIGIN}/mod/assign/view.php?id=501", 501)
+    assert snap_colon.team_submission is True
+
+    # 1b. Team submission detected on editsubmission even if view.php omitted Group row
+    transport = _FakeWebTransport(COURSES_ORIGIN)
+    transport.view_html = _make_view_html(cmid=502, status_class=None, status_label="No submission")
+    transport.edit_html = _make_editsubmission_html(
+        cmid=502,
+        statement_label="Bài làm này được nộp cho cả nhóm.",
+    )
+    gw = WebSubmissionGateway(transport, COURSES_ORIGIN)
+    wf = SubmissionWorkflow(transport, gateway=gw, site_origin=COURSES_ORIGIN)
+    res_team = wf.mutate_files(
+        SubmissionTarget(f"{COURSES_ORIGIN}/mod/assign/view.php?id=502", None),
+        FileMutationIntent(
+            operation=MutationOperation.ADD,
+            selected_files=(SelectedFile("a.pdf", 4),),
+            accept_statement=True,
+        ),
+        selected_files=(SelectedSubmissionFile("a.pdf", b"data"),),
+    )
+    assert res_team.ok is False
+    assert res_team.issue is not None
+    assert res_team.issue.code == SubmissionErrorCode.UNSUPPORTED_OPERATION
+    assert transport.upload_calls == []
+
+    # 1c. Mismatched M.form_filemanager.init itemid fails closed (no fallback_obj!)
+    transport_mismatch = _FakeWebTransport(COURSES_ORIGIN)
+    transport_mismatch.view_html = _make_view_html(cmid=503, status_class=None, status_label="No submission")
+    transport_mismatch.edit_html = f"""
+    <div id="region-main">
+      <form id="mform1" class="mform" method="post" action="{COURSES_ORIGIN}/mod/assign/view.php">
+        <input type="hidden" name="id" value="503">
+        <input type="hidden" name="userid" value="42">
+        <input type="hidden" name="action" value="savesubmission">
+        <input type="hidden" name="sesskey" value="sk503">
+        <input type="hidden" name="lastmodified" value="1764740000">
+        <input type="hidden" name="files_filemanager" value="777001">
+      </form>
+      <script>
+        M.form_filemanager.init(Y, {{"itemid": 111, "maxfiles": 1, "filepicker": {{"repositories": {{"5": {{"id": "5", "type": "upload"}}}}}}}});
+      </script>
+    </div>
+    """
+    gw_m = WebSubmissionGateway(transport_mismatch, COURSES_ORIGIN)
+    wf_m = SubmissionWorkflow(transport_mismatch, gateway=gw_m, site_origin=COURSES_ORIGIN)
+    res_m = wf_m.mutate_files(
+        SubmissionTarget(f"{COURSES_ORIGIN}/mod/assign/view.php?id=503", None),
+        FileMutationIntent(
+            operation=MutationOperation.ADD,
+            selected_files=(SelectedFile("a.pdf", 4),),
+        ),
+        selected_files=(SelectedSubmissionFile("a.pdf", b"data"),),
+    )
+    assert res_m.ok is False
+    assert res_m.issue is not None
+    assert res_m.issue.code == SubmissionErrorCode.UNSUPPORTED_OPERATION
+
+
+def test_review_finding2_live_http200_stale_hidden_statement_zero_and_client_remove(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from config import settings
+    from core.client import MoodleClient
+    from core.moodle.submission_web_gateway import _classify_form_rerender_error
+
+    # 2a. Live Moodle 4.3/4.5 localized stale messages + id_error_lastmodified
+    for html_snippet in (
+        '<div id="id_error_lastmodified">Error</div>',
+        "<p>Your existing submission data was changed</p>",
+        "<p>Dữ liệu bài nộp đã bị chỉnh sửa bởi người khác</p>",
+        "<p>Submission has been modified by somebody else</p>",
+    ):
+        assert _classify_form_rerender_error(html_snippet) == "stale_snapshot"
+
+    # 2b. Strip hidden ("submissionstatement", "0") before appending ("submissionstatement", "1")
+    #     and preserve stale_snapshot / statement_not_accepted on confirm_submit!
+    transport = _FakeWebTransport(COURSES_ORIGIN)
+    transport.view_html = _make_view_html(
+        cmid=504,
+        status_class="submissionstatusdraft",
+        files=[("/", "a.pdf", "3 Dec 2026")],
+        can_edit=True,
+        can_submit=True,
+    )
+    transport.confirm_html = f"""
+    <div id="region-main">
+      <form class="mform" method="post" action="{COURSES_ORIGIN}/mod/assign/view.php">
+        <input type="hidden" name="id" value="504">
+        <input type="hidden" name="userid" value="42">
+        <input type="hidden" name="action" value="confirmsubmit">
+        <input type="hidden" name="sesskey" value="sk504">
+        <input type="hidden" name="_qf__mod_assign_confirm_submission_form" value="1">
+        <input type="hidden" name="submissionstatement" value="0">
+        <input type="checkbox" id="id_submissionstatement" name="submissionstatement" value="1">
+        <label for="id_submissionstatement">Cam kết gốc Moodle</label>
+      </form>
+    </div>
+    """
+    seen_raw_pairs: list[list[tuple[str, str]]] = []
+    orig_post = transport.post_session_form_no_redirect
+
+    def spy_post(url: str, form_data: Any = None, **kw: Any) -> FormSubmitOutcome:
+        pairs = list(form_data or ())
+        seen_raw_pairs.append(pairs)
+        return orig_post(url, pairs, **kw)
+
+    transport.post_session_form_no_redirect = spy_post  # type: ignore[method-assign]
+    gw = WebSubmissionGateway(transport, COURSES_ORIGIN)
+    wf = SubmissionWorkflow(transport, gateway=gw, site_origin=COURSES_ORIGIN)
+
+    # Confirm returns HTTP 200 with id_error_lastmodified -> STALE_SNAPSHOT!
+    transport.confirm_outcome_override = FormSubmitOutcome(
+        ok=False,
+        status=200,
+        html='<form id="mform1_xyz"><div id="id_error_lastmodified">modified</div></form>',
+        error_code="form_rerendered",
+        redirected=False,
+    )
+    stale_fin = wf.finalize_submission(
+        SubmissionTarget(f"{COURSES_ORIGIN}/mod/assign/view.php?id=504", None),
+        FinalizeSubmissionIntent(accept_statement=True),
+    )
+    assert stale_fin.ok is False
+    assert stale_fin.issue is not None
+    assert stale_fin.issue.code == SubmissionErrorCode.STALE_SNAPSHOT
+    # Hidden ("submissionstatement", "0") was stripped before sending ("submissionstatement", "1")
+    stmt_pairs = [v for k, v in seen_raw_pairs[-1] if k == "submissionstatement"]
+    assert stmt_pairs == ["1"]
+
+    # Confirm returns HTTP 200 with id_error_submissionstatement -> STATEMENT_NOT_ACCEPTED with text
+    transport.confirm_outcome_override = FormSubmitOutcome(
+        ok=False,
+        status=200,
+        html='<form id="mform1_xyz"><div id="id_error_submissionstatement">required</div></form>',
+        error_code="form_rerendered",
+        redirected=False,
+    )
+    stmt_fin = wf.finalize_submission(
+        SubmissionTarget(f"{COURSES_ORIGIN}/mod/assign/view.php?id=504", None),
+        FinalizeSubmissionIntent(accept_statement=True),
+    )
+    assert stmt_fin.ok is False
+    assert stmt_fin.issue is not None
+    assert stmt_fin.issue.code == SubmissionErrorCode.STATEMENT_NOT_ACCEPTED
+    assert "Cam kết gốc Moodle" in stmt_fin.issue.statement_text
+
+    # 2c. MoodleClient.remove_assignment_submission rejects mform1_<suffix> and removesubmissionconfirm URL
+    monkeypatch.setattr(settings, "UTH_USERNAME", "student_c2")
+    monkeypatch.setattr(settings, "UTH_PASSWORD", "pw-c2")
+    monkeypatch.setattr(settings, "UTH_CREDENTIALS_ORIGIN", COURSES_ORIGIN)
+    client = MoodleClient(COURSES_ORIGIN)
+    client._sesskey = "sk_c2"
+    client._session_owner = "student_c2"
+    from http.cookiejar import Cookie
+
+    client._cookie_jar.set_cookie(
+        Cookie(0, "MoodleSession", "v", None, False, "courses.ut.edu.vn", False, False, "/", True, True, None, True, None, None, {}, False)
+    )
+
+    confirm_form = (
+        '<form method="post" action="/mod/assign/view.php">'
+        '<input name="id" value="55"><input name="action" value="removesubmission">'
+        '<input name="userid" value="42"><input name="sesskey" value="sk_c2"></form>'
+    )
+    monkeypatch.setattr(
+        client,
+        "_open_html",
+        lambda path, *, data=None, timeout=20: (
+            (f"{COURSES_ORIGIN}/mod/assign/view.php?id=55&action=removesubmissionconfirm", confirm_form)
+            if data is None
+            else (f"{COURSES_ORIGIN}/mod/assign/view.php?id=55", '<form id="mform1_random99">err</form>')
+        ),
+    )
+    assert client.remove_assignment_submission(55, expected_user_id=42) is False
+
+    monkeypatch.setattr(
+        client,
+        "_open_html",
+        lambda path, *, data=None, timeout=20: (
+            (f"{COURSES_ORIGIN}/mod/assign/view.php?id=55&action=removesubmissionconfirm", confirm_form)
+            if data is None
+            else (f"{COURSES_ORIGIN}/mod/assign/view.php?id=55&action=removesubmissionconfirm", "<html>still confirm</html>")
+        ),
+    )
+    assert client.remove_assignment_submission(55, expected_user_id=42) is False
+
+
+def test_review_finding3_known_dirs_skips_duplicate_mkdir_on_existing_and_batch_subfolders() -> None:
+    transport = _FakeWebTransport(COURSES_ORIGIN)
+    transport.view_html = _make_view_html(
+        cmid=505,
+        status_class="submissionstatussubmitted",
+        files=[("/docs/", "existing.pdf", "3 Dec 2026")],
+    )
+    transport.draft_files = [
+        {
+            "filename": "existing.pdf",
+            "filepath": "/docs/",
+            "size": 100,
+            "filesize": "100 B",
+            "type": "file",
+            "datemodified": 1764740000,
+            "datecreated": 1764740000,
+        }
+    ]
+    transport.edit_html = _make_editsubmission_html(cmid=505)
+
+    # Simulate live Moodle rejecting mkdir on an already-existing folder!
+    created_dirs: set[str] = {"/", "/docs/"}
+    orig_raw = transport.open_session_raw
+
+    def strict_mkdir_raw(url: str, **kw: Any) -> tuple[int, str, str, bytes]:
+        if "draftfiles_ajax.php" in url and "action=mkdir" in url:
+            form = parse_qs((kw.get("body") or b"").decode("utf-8"))
+            parent = (form.get("filepath") or ["/"])[0]
+            dirname = (form.get("newdirname") or [""])[0]
+            full_dir = f"{parent.rstrip('/')}/{dirname}/"
+            if full_dir in created_dirs:
+                return 200, url, "application/json", b'{"error":"Folder already exists"}'
+            created_dirs.add(full_dir)
+        return orig_raw(url, **kw)
+
+    transport.open_session_raw = strict_mkdir_raw  # type: ignore[method-assign]
+
+    def after_save(_fmap: dict[str, str]) -> None:
+        transport.view_html = _make_view_html(
+            cmid=505,
+            status_class="submissionstatussubmitted",
+            files=[
+                ("/docs/", "existing.pdf", "3 Dec 2026"),
+                ("/docs/", "added_existing_dir.pdf", "3 Dec 2026"),
+                ("/newdir/", "one.pdf", "3 Dec 2026"),
+                ("/newdir/", "two.pdf", "3 Dec 2026"),
+            ],
+        )
+
+    transport.on_save_success = after_save
+    gw = WebSubmissionGateway(transport, COURSES_ORIGIN)
+    wf = SubmissionWorkflow(transport, gateway=gw, site_origin=COURSES_ORIGIN)
+
+    res = wf.mutate_files(
+        SubmissionTarget(f"{COURSES_ORIGIN}/mod/assign/view.php?id=505", None),
+        FileMutationIntent(
+            operation=MutationOperation.ADD,
+            selected_files=(
+                SelectedFile("added_existing_dir.pdf", 4, filepath="/docs/"),
+                SelectedFile("one.pdf", 4, filepath="/newdir/"),
+                SelectedFile("two.pdf", 4, filepath="/newdir/"),
+            ),
+        ),
+        selected_files=(
+            SelectedSubmissionFile("added_existing_dir.pdf", b"1111", filepath="/docs/"),
+            SelectedSubmissionFile("one.pdf", b"2222", filepath="/newdir/"),
+            SelectedSubmissionFile("two.pdf", b"3333", filepath="/newdir/"),
+        ),
+    )
+    assert res.ok is True
+    mkdir_calls = [f for a, f in transport.draft_ajax_calls if a == "mkdir"]
+    assert len(mkdir_calls) == 1
+    assert mkdir_calls[0]["newdirname"] == ["newdir"]
+
+
+def test_review_finding4_desktop_ws_upload_reads_source_path_when_bytes_empty(
+    tmp_path: Path,
+) -> None:
+    from tests.test_submission_workflow import workflow_fixture
+
+    disk_file = tmp_path / "desktop_ws.pdf"
+    disk_file.write_bytes(b"%PDF-disk")
+
+    wf, client, _service = workflow_fixture()
+    res = wf.mutate_files(
+        SubmissionTarget(f"{COURSES_ORIGIN}/mod/assign/view.php?id=123", 456),
+        FileMutationIntent(
+            operation=MutationOperation.ADD,
+            selected_files=(
+                SelectedFile("desktop_ws.pdf", 9, source_path=str(disk_file)),
+            ),
+        ),
+        selected_files=(
+            SelectedSubmissionFile(
+                name="desktop_ws.pdf",
+                bytes=b"",
+                filepath="/",
+                source_path=disk_file,
+            ),
+        ),
+    )
+    assert res.ok is True
+    assert any(
+        u.name == "desktop_ws.pdf" and u.content == b"%PDF-disk" for u in client.uploads
+    )
+
+
+def test_review_finding6_intro_actions_ignored_empty_html_onlinetext_and_demo_draft_403() -> None:
+    # 6a. Action link inside #intro or for another cmid MUST NOT trigger has_timelimit_gate / can_edit;
+    #     <form action=".../mod/assign/view.php?id=601&action=editsubmission"> without hidden action works!
+    html_intro_trap = f"""
+    <div id="region-main">
+      <div id="intro">
+        <a href="{COURSES_ORIGIN}/mod/assign/view.php?id=601&action=editsubmission" class="btn">Fake intro btn</a>
+      </div>
+      <div class="submissionstatustable">
+        <table><tr><th>Submission status</th><td>No submission</td></tr>
+        <tr><th>Online text</th><td><div class="full_assignsubmission_onlinetext_9"><div class="no-overflow"><p><br></p></div></div></td></tr>
+        </table>
+      </div>
+      <a href="{COURSES_ORIGIN}/mod/assign/view.php?id=999&action=editsubmission" class="btn">Other cmid</a>
+      <a href="{COURSES_ORIGIN}/course/view.php?id=601&action=submit" class="btn">Non-assign view.php</a>
+      <form method="get" action="{COURSES_ORIGIN}/mod/assign/view.php?id=601&action=editsubmission">
+        <button type="submit">Edit</button>
+      </form>
+    </div>
+    """
+    snap = parse_assign_view_snapshot(html_intro_trap, f"{COURSES_ORIGIN}/mod/assign/view.php?id=601", 601)
+    assert snap.has_timelimit_gate is False
+    assert snap.can_edit is True
+    assert snap.can_submit is False
+    assert snap.online_text == ""  # Empty HTML wrapper treated as empty!
+
+    # 6b. _post_draftfiles_ajax maps HTTP 403 + b"Demo mode is read-only" -> demo_read_only
+    class _Demo403Transport(_FakeWebTransport):
+        def open_session_raw(self, url: str, **_kw: Any) -> tuple[int, str, str, bytes]:
+            return 403, url, "text/plain", b"Demo mode is read-only"
+
+    demo_t = _Demo403Transport(COURSES_ORIGIN)
+    demo_t.view_html = _make_view_html(cmid=602, status_class=None, status_label="No submission")
+    demo_t.edit_html = _make_editsubmission_html(cmid=602)
+    gw_demo = WebSubmissionGateway(demo_t, COURSES_ORIGIN)
+    wf_demo = SubmissionWorkflow(demo_t, gateway=gw_demo, site_origin=COURSES_ORIGIN)
+    res_demo = wf_demo.mutate_files(
+        SubmissionTarget(f"{COURSES_ORIGIN}/mod/assign/view.php?id=602", None),
+        FileMutationIntent(
+            operation=MutationOperation.ADD,
+            selected_files=(SelectedFile("x.pdf", 4),),
+        ),
+        selected_files=(SelectedSubmissionFile("x.pdf", b"1234"),),
+    )
+    assert res_demo.ok is False
+    assert res_demo.issue is not None
+    assert res_demo.issue.code == SubmissionErrorCode.DEMO_READ_ONLY

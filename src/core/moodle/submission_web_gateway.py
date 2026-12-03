@@ -143,6 +143,7 @@ class DraftAreaListing:
 
     files: tuple[DraftFileEntry, ...]
     filecount: int
+    folders: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -584,22 +585,56 @@ def _extract_remote_files_from_container(
     return files, time_texts, detected_sid
 
 
+def _is_inside_intro(tag: Tag) -> bool:
+    return tag.find_parent(id="intro") is not None
+
+
+def _is_assign_view_target(target_href: str, cmid: int) -> bool:
+    raw = str(target_href or "").strip()
+    if not raw:
+        return True
+    parsed = urlsplit(raw)
+    path = parsed.path.lower()
+    if path and not (
+        path.endswith("/mod/assign/view.php")
+        or path in {"view.php", "./view.php"}
+    ):
+        return False
+    qs = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    if "id" in qs and str(qs["id"]).strip() != str(int(cmid)):
+        return False
+    return True
+
+
 def _extract_view_action_capabilities(
-    root: Tag,
+    root: Tag, cmid: int
 ) -> tuple[bool, bool, bool, bool]:
     """Return ``(can_edit, can_submit, can_remove, has_timelimit_gate)`` from ``view.php``."""
     has_edit_form = False
     has_edit_anchor_btn = False
     can_submit = False
     can_remove = False
+    cmid_str = str(int(cmid))
 
     for form in root.find_all("form"):
-        if _is_inside_previous_attempts(form):
+        if _is_inside_previous_attempts(form) or _is_inside_intro(form):
             continue
+        form_action = str(form.get("action") or "")
+        if not _is_assign_view_target(form_action, cmid):
+            continue
+        id_input = form.find("input", attrs={"name": "id"})
+        if id_input is not None:
+            id_val = str(id_input.get("value") or "").strip()
+            if id_val and id_val != cmid_str:
+                continue
         action_input = form.find("input", attrs={"name": "action"})
-        if action_input is None:
+        if action_input is not None:
+            action_val = str(action_input.get("value") or "").strip().lower()
+        else:
+            qs = dict(parse_qsl(urlsplit(form_action).query, keep_blank_values=True))
+            action_val = str(qs.get("action") or "").strip().lower()
+        if not action_val:
             continue
-        action_val = str(action_input.get("value") or "").strip().lower()
         if action_val == "editsubmission":
             has_edit_form = True
         elif action_val == "submit":
@@ -608,10 +643,12 @@ def _extract_view_action_capabilities(
             can_remove = True
 
     for anchor in root.find_all("a", href=True):
-        if _is_inside_previous_attempts(anchor):
+        if _is_inside_previous_attempts(anchor) or _is_inside_intro(anchor):
             continue
         href = str(anchor.get("href") or "")
-        qs = dict(parse_qsl(urlsplit(href).query))
+        if not _is_assign_view_target(href, cmid):
+            continue
+        qs = dict(parse_qsl(urlsplit(href).query, keep_blank_values=True))
         action_val = str(qs.get("action") or "").strip().lower()
         if not action_val:
             continue
@@ -695,7 +732,7 @@ def parse_assign_view_details(html: str, base_url: str, cmid: int) -> dict[str, 
             if th is None or td is None:
                 continue
             header_raw = th.get_text(" ", strip=True)
-            header_key = header_raw.casefold()
+            header_key = " ".join(header_raw.split()).rstrip(":").strip().casefold()
             val_text = td.get_text(" ", strip=True)
             if header_raw and val_text:
                 status_data[header_raw] = val_text
@@ -791,13 +828,25 @@ def parse_assign_view_details(html: str, base_url: str, cmid: int) -> dict[str, 
         # 4. Online text: prefer .full_assignsubmission_onlinetext_<sid> (never read whole <td>!)
         text_containers = full_text_divs or summary_text_divs
         if text_containers:
-            online_text = text_containers[0].decode_contents().strip()
-            online_text_format = 1 if online_text else 0
+            text_el = text_containers[0]
+            visible_txt = text_el.get_text(" ", strip=True).replace("\xa0", "").strip()
+            has_embedded = (
+                text_el.find(["img", "audio", "video", "iframe", "a", "object"])
+                is not None
+            )
+            if visible_txt or has_embedded:
+                online_text = text_el.decode_contents().strip()
+                online_text_format = 1 if online_text else 0
+            else:
+                online_text = ""
+                online_text_format = 0
     else:
         raw_status = "new"
 
     # 5. Server action capabilities & timelimit gate
-    can_edit, can_submit, can_remove, has_timelimit_gate = _extract_view_action_capabilities(root)
+    can_edit, can_submit, can_remove, has_timelimit_gate = _extract_view_action_capabilities(
+        root, cmid
+    )
     submission_drafts = bool(can_submit or raw_status == "draft")
 
     page_text_lower = root.get_text(" ", strip=True).casefold()
@@ -938,11 +987,12 @@ def _parse_filemanager_init_json(html: str, target_itemid: int) -> dict[str, Any
             obj_itemid = int(obj.get("itemid", 0))
         except (TypeError, ValueError):
             obj_itemid = 0
-        if obj_itemid == target_itemid:
-            return obj
-        if fallback_obj is None:
+        if target_itemid > 0:
+            if obj_itemid == target_itemid:
+                return obj
+        elif fallback_obj is None:
             fallback_obj = obj
-    return fallback_obj
+    return None if target_itemid > 0 else fallback_obj
 
 
 def _normalize_filepicker_accepted_types(raw: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -1024,7 +1074,18 @@ def _is_valid_assign_view_redirect(
 
 def _classify_form_rerender_error(html: str) -> str:
     low = (html or "").casefold()
-    if "submissionmodified" in low or "submissionmodifiedgroup" in low:
+    if any(
+        marker in low
+        for marker in (
+            "submissionmodified",
+            "submissionmodifiedgroup",
+            "id_error_lastmodified",
+            "existing submission data",
+            "dữ liệu bài nộp",
+            "modified by somebody else",
+            "chỉnh sửa bởi người khác",
+        )
+    ):
         return "stale_snapshot"
     if "submissionstatement" in low and (
         "invalid-feedback" in low or "id_error_submissionstatement" in low
@@ -1033,6 +1094,31 @@ def _classify_form_rerender_error(html: str) -> str:
     if "submissionempty" in low:
         return "submission_empty"
     return "form_rerendered"
+
+
+_EDIT_TEAM_SUBMISSION_TEXT_MARKERS: tuple[str, ...] = (
+    "for the whole group",
+    "cho cả nhóm",
+    "submission for the group",
+    "nộp bài cho nhóm",
+    "submit on behalf of your group",
+    "thay mặt nhóm",
+)
+
+
+def _detect_team_submission_on_edit_form(root: Tag, target_form: Tag) -> bool:
+    for elem in target_form.find_all(["input", "select", "textarea"]):
+        name = str(elem.get("name") or "").strip().lower()
+        if name in {"submissionstatementteamsubmission", "groupid"}:
+            return True
+    form_text = target_form.get_text(" ", strip=True).casefold()
+    if any(marker in form_text for marker in _EDIT_TEAM_SUBMISSION_TEXT_MARKERS):
+        return True
+    for alert in root.select(".alert, .box, .submissionstatement, #fitem_id_submissionstatement"):
+        txt = alert.get_text(" ", strip=True).casefold()
+        if any(marker in txt for marker in _EDIT_TEAM_SUBMISSION_TEXT_MARKERS):
+            return True
+    return False
 
 
 class WebSubmissionGateway:
@@ -1077,6 +1163,12 @@ class WebSubmissionGateway:
                 break
         if target_form is None:
             raise WebSubmissionGatewayError("not_editable", "Submission edit form not found")
+
+        if _detect_team_submission_on_edit_form(root, target_form):
+            raise WebSubmissionGatewayError(
+                "unsupported_operation",
+                "Team/group submission is not supported natively",
+            )
 
         form_pairs: list[tuple[str, str]] = []
         field_map: dict[str, str] = {}
@@ -1210,6 +1302,10 @@ class WebSubmissionGateway:
             accept="application/json, */*",
         )
         if status != 200:
+            if status == 403 and b"demo mode is read-only" in (raw or b"").lower():
+                raise WebSubmissionGatewayError(
+                    "demo_read_only", "Demo mode is read-only"
+                )
             raise WebSubmissionGatewayError(
                 "upload_failed", f"draftfiles_ajax action={action} returned HTTP {status}"
             )
@@ -1292,7 +1388,11 @@ class WebSubmissionGateway:
 
         _walk(filepath)
         filecount = top_filecount if top_filecount is not None else len(collected)
-        return DraftAreaListing(files=tuple(collected), filecount=filecount)
+        return DraftAreaListing(
+            files=tuple(collected),
+            filecount=filecount,
+            folders=tuple(sorted(visited_dirs)),
+        )
 
     def _delete_tmp_file(
         self,
@@ -1503,6 +1603,7 @@ class WebSubmissionGateway:
         """POST ``action=savesubmission`` enforcing explicit HTTP 303/302 -> ``view.php``."""
         pairs = list(ctx.form_fields)
         if ctx.statement_required and accept_statement:
+            pairs = [(k, v) for k, v in pairs if k != "submissionstatement"]
             pairs.append(("submissionstatement", "1"))
         outcome = self._transport.post_session_form_no_redirect(
             "/mod/assign/view.php", pairs, timeout=30.0
@@ -1596,6 +1697,7 @@ class WebSubmissionGateway:
         """POST ``action=confirmsubmit`` enforcing explicit HTTP 303/302 -> ``view.php``."""
         pairs = list(confirm_ctx.form_fields)
         if confirm_ctx.statement_required and accept_statement:
+            pairs = [(k, v) for k, v in pairs if k != "submissionstatement"]
             pairs.append(("submissionstatement", "1"))
         outcome = self._transport.post_session_form_no_redirect(
             "/mod/assign/view.php", pairs, timeout=30.0

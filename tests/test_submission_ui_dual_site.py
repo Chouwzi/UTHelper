@@ -600,3 +600,159 @@ def test_courses_coordinator_wires_account_epoch_and_open_external_and_pane_disp
     pane = PaneAssignmentView(detail_view=dv, title="W1", on_close=lambda: None)
     pane.dispose()
     assert ev.is_set() is True
+
+
+@pytest.mark.anyio
+async def test_review_finding5_threadsafe_progress_stale_modals_can_submit_false_and_download_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    loop_thread_id = threading.get_ident()
+    progress_thread_ids: list[int] = []
+    commit_thread_ids: list[int] = []
+
+    page = _MockPage()
+    client = SimpleNamespace(
+        moodle_site_origin=COURSES_ORIGIN,
+        can_access_web_session=lambda: True,
+        download_session_file=lambda _url: b"NEW-PDF-BYTES",
+    )
+    final_snap = _make_snapshot(raw_status="submitted", submission_drafts=False, can_submit=False)
+
+    class _ThreadCheckingWorkflow:
+        def mutate_files(
+            self, target, intent, *, selected_files=(), on_progress=None, cancel_event=None, on_committing=None
+        ):
+            del target, intent, selected_files, cancel_event
+            assert threading.get_ident() != loop_thread_id  # Runs on worker thread!
+            if callable(on_progress):
+                on_progress(
+                    UploadProgressEvent(
+                        file_index=1,
+                        total_files=1,
+                        sent_bytes=50,
+                        total_bytes=100,
+                        speed_bps=1_000_000.0,
+                    )
+                )
+            if callable(on_committing):
+                on_committing()
+            return SubmissionMutationResult.success(
+                final_snap, MutationOutcome.SUBMISSION_SAVED
+            )
+
+    view = DetailView(
+        page,
+        lambda: None,
+        get_client=lambda: client,
+        submission_workflow_factory=lambda _c: _ThreadCheckingWorkflow(),
+    )
+    orig_prog = view._handle_upload_progress
+    orig_commit = view._handle_upload_committing
+
+    def spy_prog(ev: UploadProgressEvent) -> None:
+        progress_thread_ids.append(threading.get_ident())
+        orig_prog(ev)
+
+    def spy_commit() -> None:
+        commit_thread_ids.append(threading.get_ident())
+        orig_commit()
+
+    view._handle_upload_progress = spy_prog  # type: ignore[method-assign]
+    view._handle_upload_committing = spy_commit  # type: ignore[method-assign]
+
+    view.update_detail(
+        {
+            "title": "Assign A",
+            "url": f"{COURSES_ORIGIN}/mod/assign/view.php?id=123",
+            "course_id": 456,
+            "type": "assignment",
+            "details": {
+                "prefetched_snapshot": _make_snapshot(
+                    raw_status="new", submission_drafts=False, can_submit=False, remote_files=()
+                )
+            },
+        }
+    )
+    view._selected_files = [
+        SimpleNamespace(name="a.pdf", size=4, path=None, bytes=b"1234", mime_type="application/pdf")
+    ]
+    await view._execute_file_mutation(MutationOperation.ADD, False)
+    await asyncio.sleep(0)  # Flush call_soon_threadsafe callbacks on event loop
+
+    assert progress_thread_ids == [loop_thread_id]
+    assert commit_thread_ids == [loop_thread_id]
+
+    # 5b. update_detail resets pending statement/finalize dialogs & actions
+    view._pending_statement_action = ("finalize", "stale-fp")
+    view._pending_finalize_confirm = (MutationOperation.ADD, True)
+    view._statement_confirm_dialog.open = True
+    view._finalize_confirm_dialog.open = True
+    view.update_detail(
+        {
+            "title": "Assign B",
+            "url": f"{COURSES_ORIGIN}/mod/assign/view.php?id=124",
+            "course_id": 456,
+            "type": "assignment",
+            "details": {
+                "prefetched_snapshot": _make_snapshot(
+                    raw_status="draft",
+                    submission_drafts=True,
+                    can_submit=False,  # Drafts enabled, but finalize NOT allowed!
+                )
+            },
+        }
+    )
+    assert view._pending_statement_action is None
+    assert view._pending_finalize_confirm is None
+    assert view._statement_confirm_dialog.open is False
+    assert view._finalize_confirm_dialog.open is False
+
+    # 5c. When show_save_draft=True and show_finalize=False, do NOT show "Tải lên & Nộp chính thức"
+    view._selected_files = [
+        SimpleNamespace(name="draft.pdf", size=4, path=None, bytes=b"1234", mime_type="application/pdf")
+    ]
+    view._update_file_preview()
+    assert view._save_draft_btn.visible is False
+    assert view._submit_btn.content.controls[1].value == "Lưu bản nháp"
+
+    dispatched_flags: list[bool] = []
+
+    async def spy_req(op: MutationOperation, *, finalize: bool) -> None:
+        del op
+        dispatched_flags.append(finalize)
+
+    view._request_file_mutation = spy_req  # type: ignore[method-assign]
+    await view._on_submit()
+    assert dispatched_flags == [False]
+    assert view._finalize_confirm_dialog.open is False
+
+    # _on_submit / _on_save_draft_only guard against concurrent _is_uploading
+    view._is_uploading = True
+    await view._on_submit()
+    await view._on_save_draft_only()
+    assert dispatched_flags == [False]
+    view._is_uploading = False
+
+    # 5d. Download deduplicates colliding filenames instead of overwriting existing ~/Downloads/report.pdf
+    dl_dir = tmp_path / "Downloads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    (dl_dir / "report.pdf").write_bytes(b"ORIGINAL-CONTENT")
+    await view._async_download_submitted_file(
+        client, f"{COURSES_ORIGIN}/pluginfile.php/1/report.pdf", "report.pdf"
+    )
+    assert (dl_dir / "report.pdf").read_bytes() == b"ORIGINAL-CONTENT"
+    assert (dl_dir / "report (1).pdf").read_bytes() == b"NEW-PDF-BYTES"
+
+    # Stale download after navigating away does NOT overwrite new assignment's _upload_status
+    view._upload_status.value = "KEEP-NEW-VIEW-STATUS"
+
+    def slow_dl(_url: str) -> bytes:
+        view._view_generation += 1
+        return b"STALE"
+
+    stale_client = SimpleNamespace(download_session_file=slow_dl)
+    await view._async_download_submitted_file(
+        stale_client, f"{COURSES_ORIGIN}/pluginfile.php/1/old.pdf", "old.pdf"
+    )
+    assert view._upload_status.value != "Đã tải xuống: old.pdf"

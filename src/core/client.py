@@ -5006,7 +5006,7 @@ class MoodleClient:
             if any(
                 marker in low_html
                 for marker in (
-                    'id="mform1"',
+                    'id="mform1',
                     "invalid-feedback",
                     "alert-danger",
                     "id_error_",
@@ -5014,7 +5014,11 @@ class MoodleClient:
                 )
             ):
                 return False
-            if urllib.parse.urlsplit(post_url).path != "/mod/assign/view.php":
+            parsed_post = urllib.parse.urlsplit(post_url)
+            if parsed_post.path != "/mod/assign/view.php":
+                return False
+            post_qs = dict(urllib.parse.parse_qsl(parsed_post.query, keep_blank_values=True))
+            if str(post_qs.get("action") or "").strip().lower() == "removesubmissionconfirm":
                 return False
             return True
         except Exception as exc:

@@ -433,6 +433,7 @@ class SubmissionWorkflow:
         selected_bytes = {
             (normalize_filepath(item.filepath), item.name): item.bytes
             for item in selected_files
+            if item.source_path is None
         }
         return self._mutate_files(target, intent, selected_bytes, safety_guard)
 
@@ -789,8 +790,30 @@ class SubmissionWorkflow:
         return SubmissionSnapshotResult.success(snapshot)
 
     @staticmethod
+    def _seed_known_draft_dirs(listing: Any) -> set[str]:
+        known: set[str] = {"/"}
+        for raw_dir in getattr(listing, "folders", ()) or ():
+            norm_dir = normalize_filepath(str(raw_dir))
+            segs = [seg for seg in norm_dir.strip("/").split("/") if seg]
+            cur = "/"
+            for seg in segs:
+                cur = normalize_filepath(f"{cur.rstrip('/')}/{seg}/")
+                known.add(cur)
+        for entry in getattr(listing, "files", ()) or ():
+            norm_fp = normalize_filepath(getattr(entry, "filepath", "/"))
+            segs = [seg for seg in norm_fp.strip("/").split("/") if seg]
+            cur = "/"
+            for seg in segs:
+                cur = normalize_filepath(f"{cur.rstrip('/')}/{seg}/")
+                known.add(cur)
+        return known
+
+    @staticmethod
     def _ensure_draft_directory(
-        gateway: SubmissionGatewayPort, ctx: Any, filepath: str
+        gateway: SubmissionGatewayPort,
+        ctx: Any,
+        filepath: str,
+        known_dirs: set[str] | None = None,
     ) -> None:
         norm = normalize_filepath(filepath)
         if norm == "/":
@@ -798,8 +821,12 @@ class SubmissionWorkflow:
         segments = [seg for seg in norm.strip("/").split("/") if seg]
         current_parent = "/"
         for seg in segments:
-            gateway.mkdir_draft(ctx, current_parent, seg)
-            current_parent = normalize_filepath(f"{current_parent.rstrip('/')}/{seg}/")
+            next_dir = normalize_filepath(f"{current_parent.rstrip('/')}/{seg}/")
+            if known_dirs is None or next_dir not in known_dirs:
+                gateway.mkdir_draft(ctx, current_parent, seg)
+                if known_dirs is not None:
+                    known_dirs.add(next_dir)
+            current_parent = next_dir
 
     @staticmethod
     def _resolve_local_file_size(
@@ -1050,6 +1077,7 @@ class SubmissionWorkflow:
                 )
 
             # Execute minimal in-place draft mutation (0 downloads of kept files!).
+            known_dirs = self._seed_known_draft_dirs(listing)
             try:
                 if intent.operation is MutationOperation.ADD:
                     new_items = [p for p in plan if p.remote is None]
@@ -1071,7 +1099,7 @@ class SubmissionWorkflow:
                                 source_path=Path(planned.metadata.source_path),
                             )
                         self._ensure_draft_directory(
-                            self._gateway, ctx, planned.metadata.filepath
+                            self._gateway, ctx, planned.metadata.filepath, known_dirs
                         )
                         up_out = self._gateway.upload_draft_file(
                             ctx,
@@ -1115,7 +1143,7 @@ class SubmissionWorkflow:
                                 source_path=Path(planned.metadata.source_path),
                             )
                         self._ensure_draft_directory(
-                            self._gateway, ctx, planned.metadata.filepath
+                            self._gateway, ctx, planned.metadata.filepath, known_dirs
                         )
                         up_out = self._gateway.upload_draft_file(
                             ctx,
@@ -1151,7 +1179,9 @@ class SubmissionWorkflow:
                     old_fp = normalize_filepath(intent.rename_identity[0])
                     old_fn = intent.rename_identity[1]
                     new_fp = normalize_filepath(intent.new_filepath)
-                    self._ensure_draft_directory(self._gateway, ctx, new_fp)
+                    self._ensure_draft_directory(
+                        self._gateway, ctx, new_fp, known_dirs
+                    )
                     self._gateway.update_draft_file(
                         ctx,
                         filepath=old_fp,
@@ -1312,6 +1342,10 @@ class SubmissionWorkflow:
                 confirm_outcome = self._gateway.confirm_submit(
                     confirm_ctx, accept_statement=intent.accept_statement
                 )
+            except WebSubmissionGatewayError as exc:
+                return SubmissionMutationResult.failure(
+                    _map_gateway_error(exc), refreshed, partial=True
+                )
             except Exception:
                 logger.exception("Confirm submit POST failed")
                 return SubmissionMutationResult.failure(
@@ -1320,6 +1354,21 @@ class SubmissionWorkflow:
                     partial=True,
                 )
             if not confirm_outcome.ok:
+                if confirm_outcome.error_code == "stale_snapshot":
+                    return SubmissionMutationResult.failure(
+                        _error(SubmissionErrorCode.STALE_SNAPSHOT),
+                        refreshed,
+                        partial=True,
+                    )
+                if confirm_outcome.error_code == "statement_not_accepted":
+                    return SubmissionMutationResult.failure(
+                        _error(
+                            SubmissionErrorCode.STATEMENT_NOT_ACCEPTED,
+                            statement_text=confirm_ctx.statement_text,
+                        ),
+                        refreshed,
+                        partial=True,
+                    )
                 return SubmissionMutationResult.failure(
                     _error(SubmissionErrorCode.FINALIZE_REJECTED),
                     refreshed,
@@ -1421,18 +1470,29 @@ class SubmissionWorkflow:
                 confirm_outcome = self._gateway.confirm_submit(
                     confirm_ctx, accept_statement=intent.accept_statement
                 )
+            except WebSubmissionGatewayError as exc:
+                return SubmissionMutationResult.failure(_map_gateway_error(exc), snapshot)
             except Exception:
                 logger.exception("Confirm submit POST failed")
                 return SubmissionMutationResult.failure(
                     _error(SubmissionErrorCode.FINALIZE_REJECTED), snapshot
                 )
             if not confirm_outcome.ok:
-                err_code = (
-                    SubmissionErrorCode.STALE_SNAPSHOT
-                    if confirm_outcome.error_code == "stale_snapshot"
-                    else SubmissionErrorCode.FINALIZE_REJECTED
+                if confirm_outcome.error_code == "stale_snapshot":
+                    return SubmissionMutationResult.failure(
+                        _error(SubmissionErrorCode.STALE_SNAPSHOT), snapshot
+                    )
+                if confirm_outcome.error_code == "statement_not_accepted":
+                    return SubmissionMutationResult.failure(
+                        _error(
+                            SubmissionErrorCode.STATEMENT_NOT_ACCEPTED,
+                            statement_text=confirm_ctx.statement_text,
+                        ),
+                        snapshot,
+                    )
+                return SubmissionMutationResult.failure(
+                    _error(SubmissionErrorCode.FINALIZE_REJECTED), snapshot
                 )
-                return SubmissionMutationResult.failure(_error(err_code), snapshot)
 
             try:
                 final_snapshot = self._gateway.load_snapshot(cmid)
