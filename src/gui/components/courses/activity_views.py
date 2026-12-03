@@ -37,6 +37,7 @@ from gui.components.courses._shared import (
     safe_control_update,
     sync_expand_toggle_button,
 )
+from gui.core.flet_diff_guard import set_switcher_content
 from gui.core.theme import C
 import platform_utils
 
@@ -2593,7 +2594,7 @@ class PaneAssignmentView(ft.Container):
             "Đang tải đề bài, hạn nộp và trạng thái nộp bài từ Moodle...",
             title=item_title,
         )
-        self._body_switcher.content = self._loading_skeleton
+        set_switcher_content(self._body_switcher, self._loading_skeleton)
         self._detail_view.show_loading(data)
         safe_control_update(self)
 
@@ -2602,7 +2603,7 @@ class PaneAssignmentView(ft.Container):
         self._error_strip.visible = False
         self._subtitle_text.value = "Xem đề bài & nộp bài trực tiếp trong môn học"
         self._detail_view.update_detail(full_data)
-        self._body_switcher.content = self._detail_view
+        set_switcher_content(self._body_switcher, self._detail_view)
         safe_control_update(self)
 
     def show_error_banner(self) -> None:
@@ -2610,7 +2611,7 @@ class PaneAssignmentView(ft.Container):
         self._subtitle_text.value = "Không thể đồng bộ đầy đủ dữ liệu"
         self._error_strip.visible = True
         self._detail_view.show_error_banner()
-        self._body_switcher.content = self._detail_view
+        set_switcher_content(self._body_switcher, self._detail_view)
         safe_control_update(self)
 
     def set_expanded(self, expanded: bool, *, visible: bool = True) -> None:

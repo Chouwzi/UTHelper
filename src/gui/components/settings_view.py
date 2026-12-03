@@ -14,6 +14,7 @@ from dataclasses import replace
 from urllib.parse import urlsplit
 from core.demo_sandbox import is_demo_account, normalize_demo_username
 from core.distribution import DistributionProfile, resolve_distribution_channel
+from gui.core.flet_diff_guard import set_switcher_content
 from gui.core.theme import (
     C,
     THEME_ORDER,
@@ -647,7 +648,7 @@ class SettingsView(ft.Container):
                 detail_ctrl = ft.Container()
 
         self._detail_content_holder.controls = [detail_ctrl]
-        self._view_switcher.content = self._detail_container
+        set_switcher_content(self._view_switcher, self._detail_container)
         self._save_status.value = ""
         self._update_save_button_state()
         self.update()
@@ -773,7 +774,7 @@ class SettingsView(ft.Container):
     def _navigate_to_hub(self):
         self._active_category_id = None
         self._current_screen = "hub"
-        self._view_switcher.content = self._hub_container
+        set_switcher_content(self._view_switcher, self._hub_container)
         self._save_status.value = ""
         if hasattr(self, '_unsaved_dot'):
             self._unsaved_dot.visible = self.has_changes()
@@ -3264,7 +3265,7 @@ class SettingsView(ft.Container):
         try:
             self._collapse_setting_groups()
             if hasattr(self, "_view_switcher") and hasattr(self, "_hub_container"):
-                self._view_switcher.content = self._hub_container
+                set_switcher_content(self._view_switcher, self._hub_container)
                 self._current_screen = "hub"
                 self._active_category_id = None
 

@@ -1,5 +1,6 @@
 import asyncio
 import flet as ft
+from gui.core.flet_diff_guard import set_switcher_content
 from gui.core.theme import C
 
 
@@ -125,7 +126,7 @@ class ViewManager:
             self.detail_switcher is not None
             and self.detail_switcher.content is self.detail_view
         ):
-            self.detail_switcher.content = self._empty_detail
+            set_switcher_content(self.detail_switcher, self._empty_detail)
         self._sync_detail_host()
 
     def _dismiss_menu_if_open(self) -> None:
@@ -166,7 +167,7 @@ class ViewManager:
         self.dashboard.opacity = 1.0
         self.dashboard.offset = ft.Offset(0, 0)
         if self.tab_switcher is not None:
-            self.tab_switcher.content = self.dashboard
+            set_switcher_content(self.tab_switcher, self.dashboard)
         self.calendar_view.visible = False
         self.settings_view.visible = False
         self.grade_overview_view.visible = False
@@ -195,8 +196,6 @@ class ViewManager:
         self.courses_view.visible = True
         self.courses_view.opacity = 1.0
         self.courses_view.offset = ft.Offset(0, 0)
-        if self.tab_switcher is not None:
-            self.tab_switcher.content = self.courses_view
         self.dashboard.visible = False
         self.calendar_view.visible = False
         self.settings_view.visible = False
@@ -206,7 +205,9 @@ class ViewManager:
         on_shown = getattr(self.courses_view, "on_tab_shown", None)
         if callable(on_shown):
             on_shown()
-        if self.tab_switcher is None:
+        if self.tab_switcher is not None:
+            set_switcher_content(self.tab_switcher, self.courses_view)
+        else:
             self._show_only(self.courses_view)
         self._sync_detail_host()
         self.page.update()
@@ -220,8 +221,6 @@ class ViewManager:
         self.calendar_view.visible = True
         self.calendar_view.opacity = 1.0
         self.calendar_view.offset = ft.Offset(0, 0)
-        if self.tab_switcher is not None:
-            self.tab_switcher.content = self.calendar_view
         self.dashboard.visible = False
         self.settings_view.visible = False
         self.grade_overview_view.visible = False
@@ -235,7 +234,9 @@ class ViewManager:
             if has_defer:
                 self.calendar_view._defer_page_update = False
         self.calendar_view.visible = True
-        if self.tab_switcher is None:
+        if self.tab_switcher is not None:
+            set_switcher_content(self.tab_switcher, self.calendar_view)
+        else:
             self._show_only(self.calendar_view)
         self._sync_detail_host()
         self._sync_nav_buttons("calendar")
@@ -251,7 +252,7 @@ class ViewManager:
         if self.tab_switcher is not None:
             self.dashboard.visible = True
             self.dashboard.opacity = 1.0
-            self.tab_switcher.content = self.dashboard
+            set_switcher_content(self.tab_switcher, self.dashboard)
             self.calendar_view.visible = False
         else:
             self.dashboard.opacity = 1.0
@@ -279,7 +280,7 @@ class ViewManager:
         self.settings_view.offset = ft.Offset(0, 0)
         self.settings_view.opacity = 1.0
         if self.tab_switcher is not None:
-            self.tab_switcher.content = self.settings_view
+            set_switcher_content(self.tab_switcher, self.settings_view)
         self.dashboard.visible = False
         self.calendar_view.visible = False
         self.grade_overview_view.visible = False
@@ -305,8 +306,6 @@ class ViewManager:
         self.grade_overview_view.visible = True
         self.grade_overview_view.opacity = 1.0
         self.grade_overview_view.offset = ft.Offset(0, 0)
-        if self.tab_switcher is not None:
-            self.tab_switcher.content = self.grade_overview_view
         self.dashboard.visible = False
         self.calendar_view.visible = False
         self.settings_view.visible = False
@@ -316,13 +315,15 @@ class ViewManager:
             self.grade_overview_view._defer_self_update = True
         try:
             self.grade_overview_view.show_loading()
-            if self.tab_switcher is None:
+            # The cached grade view may have been detached while Settings previewed
+            # another theme. Refresh before re-attaching so Flet sends the new
+            # surface colors cleanly without double-diffing stale snapshots.
+            self.grade_overview_view.update_theme()
+            if self.tab_switcher is not None:
+                set_switcher_content(self.tab_switcher, self.grade_overview_view)
+            else:
                 self._show_only(self.grade_overview_view)
             self._sync_detail_host()
-            # The cached grade view may have been detached while Settings previewed
-            # another theme. Refresh after attaching it so Flet sends the new
-            # surface colors with the next page update.
-            self.grade_overview_view.update_theme()
         finally:
             if has_defer:
                 self.grade_overview_view._defer_self_update = False
@@ -346,8 +347,6 @@ class ViewManager:
         target.visible = True
         target.opacity = 1.0
         target.offset = ft.Offset(0, 0)
-        if self.tab_switcher is not None:
-            self.tab_switcher.content = target
         self.dashboard.visible = False
         self.calendar_view.visible = False
         self.settings_view.visible = False
@@ -358,11 +357,13 @@ class ViewManager:
                 on_hidden()
             self.courses_view.visible = False
         target.show_loading()
-        if self.tab_switcher is None:
-            self._show_only(target)
-        self._sync_detail_host()
         if hasattr(target, "update_theme"):
             target.update_theme()
+        if self.tab_switcher is not None:
+            set_switcher_content(self.tab_switcher, target)
+        else:
+            self._show_only(target)
+        self._sync_detail_host()
         if self.course_grades_view is None:
             self._sync_nav_buttons("courses")
         self.page.update()
@@ -406,7 +407,11 @@ class ViewManager:
         if self.tab_switcher is not None:
             destination.visible = True
             destination.opacity = 1.0
-            self.tab_switcher.content = destination
+            if destination is self.grade_overview_view and hasattr(
+                self.grade_overview_view, "update_theme"
+            ):
+                self.grade_overview_view.update_theme()
+            set_switcher_content(self.tab_switcher, destination)
             target.visible = False
         else:
             destination.opacity = 1.0
@@ -417,11 +422,11 @@ class ViewManager:
             await asyncio.sleep(0.18)
             target.visible = False
             self._show_only(destination)
+            if destination is self.grade_overview_view and hasattr(
+                self.grade_overview_view, "update_theme"
+            ):
+                self.grade_overview_view.update_theme()
         self._sync_detail_host()
-        if destination is self.grade_overview_view and hasattr(
-            self.grade_overview_view, "update_theme"
-        ):
-            self.grade_overview_view.update_theme()
         if self.course_grades_view is None:
             self._sync_nav_buttons(active_nav)
         self._emit_screen_telemetry(active_nav, "back")
@@ -487,7 +492,7 @@ class ViewManager:
         if self.tab_switcher is not None:
             self.dashboard.visible = True
             self.dashboard.opacity = 1.0
-            self.tab_switcher.content = self.dashboard
+            set_switcher_content(self.tab_switcher, self.dashboard)
             self.grade_overview_view.visible = False
         else:
             self.dashboard.opacity = 1.0
@@ -540,7 +545,7 @@ class ViewManager:
         self.detail_view.visible = True
         self.detail_view.show_loading(data)
         if self.detail_switcher is not None:
-            self.detail_switcher.content = self.detail_view
+            set_switcher_content(self.detail_switcher, self.detail_view)
         else:
             self._show_only(origin, self.detail_view)
         self._sync_detail_host()
@@ -581,7 +586,7 @@ class ViewManager:
             self.detail_view.visible = False
             destination.visible = True
             destination.opacity = 1.0
-            self.detail_switcher.content = self._empty_detail
+            set_switcher_content(self.detail_switcher, self._empty_detail)
             self._sync_detail_host()
         else:
             destination.visible = True
@@ -613,7 +618,7 @@ class ViewManager:
         if self.tab_switcher is not None:
             self.dashboard.visible = True
             self.dashboard.opacity = 1.0
-            self.tab_switcher.content = self.dashboard
+            set_switcher_content(self.tab_switcher, self.dashboard)
             self.settings_view.visible = False
         else:
             self.dashboard.opacity = 1.0

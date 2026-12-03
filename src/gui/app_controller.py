@@ -2704,9 +2704,11 @@ class AppController:
     # ------------------------------------------------------------------
     def _with_inline_schedule(self, cards: list) -> list:
         """Compact: lịch hôm nay nằm đầu danh sách. Wide: nằm ở cột phải."""
-        if getattr(self, "_wide_layout", False):
-            return list(cards)
-        return [self.today_schedule_panel] + list(cards)
+        schedule_panel = getattr(self, "today_schedule_panel", None)
+        clean_cards = [c for c in cards if c is not schedule_panel]
+        if getattr(self, "_wide_layout", False) or schedule_panel is None:
+            return clean_cards
+        return [schedule_panel, *clean_cards]
 
     def _current_section(self) -> str:
         if getattr(getattr(self, "settings_view", None), "visible", False):
