@@ -7,10 +7,11 @@ import re
 import threading
 import time
 import zlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from http.cookiejar import Cookie, CookieJar
 from html.parser import HTMLParser
+from pathlib import Path
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -44,11 +45,16 @@ from core.moodle.keepalive_handler import (
     is_idempotent_ajax_batch,
 )
 from core.moodle.ports import (
+    FormSubmitOutcome,
     PersistedSiteSession,
     SessionStorePort,
     WsCapabilityPort,
 )
 from core.moodle.session_store import MoodleSessionStore
+from core.moodle.submission_web_gateway import (
+    UploadCancelledError,
+    _MultipartStreamReader,
+)
 from core.moodle_sites import (
     COURSES_MOODLE_SITE,
     MoodleSite,
@@ -160,6 +166,16 @@ class _SameMoodleOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
                 redirected.full_url, code, "Untrusted Moodle redirect", headers, fp
             )
         return redirected
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Return 3xx responses directly without following redirects (preserves 303 vs 200)."""
+
+    def http_error_301(self, req, fp, code, msg, headers):
+        del req, code, msg, headers
+        return fp
+
+    http_error_302 = http_error_303 = http_error_307 = http_error_308 = http_error_301
 
 
 def _normalize_draft_filepath(filepath: str) -> str:
@@ -798,6 +814,8 @@ class MoodleClient:
         self._interactive_web_lease_count: int = 0
         self._session_refreshed_callbacks: list[Callable[[str], None]] = []
         self._html_opener = None
+        self._no_redirect_opener = None
+        self._no_redirect_opener_key: tuple[int, int] | None = None
         self._session_lock = threading.RLock()
         self._login_lock = threading.Lock()
         self._ws_token_lock = threading.Lock()
@@ -1589,6 +1607,23 @@ class MoodleClient:
                 self._html_opener = opener
             return self._html_opener
 
+    def _ensure_no_redirect_opener(self):
+        with self._get_lock("_session_lock", reentrant=True):
+            ka_handler = self._get_keep_alive_handler()
+            key = (id(self._cookie_jar), id(ka_handler))
+            opener = getattr(self, "_no_redirect_opener", None)
+            if opener is None or getattr(self, "_no_redirect_opener_key", None) != key:
+                opener = urllib.request.build_opener(
+                    ka_handler,
+                    urllib.request.HTTPCookieProcessor(self._cookie_jar),
+                    _NoRedirectHandler(),
+                )
+                if hasattr(opener, "addheaders"):
+                    opener.addheaders = [("User-Agent", _DEFAULT_UA)]
+                self._no_redirect_opener = opener
+                self._no_redirect_opener_key = key
+            return opener
+
     def _open_html(
         self,
         path: str,
@@ -2311,6 +2346,333 @@ class MoodleClient:
                     self._session_authenticated_at = time.monotonic()
             return final_url, html_text, False
         raise RuntimeError("Moodle session expired")
+
+    def post_session_multipart(
+        self,
+        url: str,
+        fields: Sequence[tuple[str, str]],
+        file_field: str,
+        filename: str,
+        *,
+        source_path: Path | str | None = None,
+        raw_bytes: bytes | None = None,
+        file_bytes: bytes | None = None,
+        content_type: str = "application/octet-stream",
+        cancel_event: threading.Event | None = None,
+        on_progress: Callable[[int, int, float], None] | None = None,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        """Stream a same-origin multipart upload over the warm authenticated session.
+
+        Uses FD-pinned ``_MultipartStreamReader`` with explicit ``Content-Length``
+        (``encode_chunked=False``), fails closed in Demo Mode, never retries a consumed
+        stream, and always closes ``reader`` in ``finally``.
+        """
+        if self._is_demo_mode():
+            return {"error": "Demo mode is read-only", "errorcode": "demo_read_only"}
+        if raw_bytes is not None and file_bytes is not None:
+            raise ValueError("Provide either raw_bytes or file_bytes, not both")
+        payload_bytes = raw_bytes if raw_bytes is not None else file_bytes
+
+        path = self._resolve_same_origin_path(url)
+        origin = self.moodle_site_origin
+        if not origin:
+            return {"error": "Untrusted Moodle origin", "errorcode": "untrusted_site"}
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise UploadCancelledError("Upload cancelled by user")
+
+        with self._get_lock("_session_lock", reentrant=True):
+            self._reset_session_if_account_changed()
+            needs_login = not self._sesskey
+        if needs_login and not self.login_session():
+            return {
+                "error": "Moodle session login failed",
+                "errorcode": "servicerequireslogin",
+            }
+
+        with self._get_lock("_session_lock", reentrant=True):
+            self._reset_session_if_account_changed()
+            if not self._sesskey:
+                return {
+                    "error": "Moodle session login failed",
+                    "errorcode": "servicerequireslogin",
+                }
+            gen = int(getattr(self, "_session_generation", 0))
+            opener = self._ensure_html_opener()
+
+        full_url = urllib.parse.urljoin(f"{origin}/", path.lstrip("/"))
+        reader = _MultipartStreamReader(
+            fields=fields,
+            file_field=file_field,
+            filename=filename,
+            source_path=source_path,
+            raw_bytes=payload_bytes,
+            content_type=content_type,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+        try:
+            request = urllib.request.Request(
+                full_url,
+                data=reader,
+                method="POST",
+                headers={
+                    "User-Agent": _DEFAULT_UA,
+                    "Content-Type": f"multipart/form-data; boundary={reader.boundary}",
+                    "Content-Length": str(reader.content_length),
+                    "Accept": "application/json, */*",
+                    "Accept-Encoding": "gzip",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+            )
+            try:
+                with opener.open(request, timeout=timeout) as response:
+                    status = int(getattr(response, "status", 200) or 200)
+                    final_url = response.geturl()
+                    parsed_url = urllib.parse.urlsplit(final_url)
+                    final_origin = (
+                        f"{parsed_url.scheme.lower()}://{parsed_url.netloc.lower()}"
+                    )
+                    if final_origin != origin:
+                        return {
+                            "error": "Moodle upload response changed origin",
+                            "errorcode": "off_origin_redirect",
+                        }
+                    resp_headers = (
+                        response.info()
+                        if hasattr(response, "info")
+                        else getattr(response, "headers", None)
+                    )
+                    resp_ct = (
+                        str(resp_headers.get("Content-Type") or "")
+                        if resp_headers is not None and hasattr(resp_headers, "get")
+                        else ""
+                    )
+                    raw_body = _read_html_response_bytes(
+                        response, max_bytes=_MAX_API_RESPONSE_BYTES
+                    )
+            except UploadCancelledError:
+                raise
+            except urllib.error.HTTPError as exc:
+                try:
+                    notice = self._inspect_http_error_for_maintenance(exc, full_url)
+                    if notice is not None:
+                        raise UthMaintenanceError(notice) from exc
+                    return {
+                        "error": f"HTTP {exc.code}",
+                        "errorcode": f"http_{exc.code}",
+                        "http_status": int(exc.code),
+                    }
+                finally:
+                    _close_response_quietly(exc)
+
+            notice = self._inspect_payload_for_maintenance(
+                status=status,
+                body=raw_body,
+                content_type=resp_ct,
+                url=final_url,
+            )
+            if notice is not None:
+                raise UthMaintenanceError(notice)
+
+            body_text = raw_body.decode("utf-8", errors="replace")
+            if self._is_html_session_expired(final_url, body_text):
+                return {
+                    "error": "Moodle session expired",
+                    "errorcode": "servicerequireslogin",
+                }
+            try:
+                parsed = json.loads(body_text)
+            except (json.JSONDecodeError, ValueError):
+                return {
+                    "error": "Invalid JSON response from upload endpoint",
+                    "errorcode": "invalidresponse",
+                    "http_status": status,
+                }
+            if not isinstance(parsed, dict):
+                return {
+                    "error": "Unexpected upload JSON structure",
+                    "errorcode": "invalidresponse",
+                    "http_status": status,
+                }
+            if not self._is_ajax_session_error(parsed):
+                with self._get_lock("_session_lock", reentrant=True):
+                    if int(getattr(self, "_session_generation", 0)) == gen and self._sesskey:
+                        self._session_authenticated_at = time.monotonic()
+            return parsed
+        finally:
+            reader.close()
+
+    def post_session_form_no_redirect(
+        self,
+        url: str,
+        form_data: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        *,
+        fields: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        timeout: float = 30.0,
+    ) -> FormSubmitOutcome:
+        """POST a Moodle form without auto-following 3xx redirects.
+
+        Distinguishes Moodle's explicit HTTP 303/302 redirect on mutation success from an
+        HTTP 200 form re-render (validation failure / stale ``lastmodified``). Fails closed
+        in Demo Mode and never auto-retries mutation POSTs.
+        """
+        if self._is_demo_mode():
+            return FormSubmitOutcome(
+                ok=False,
+                status=403,
+                error_code="demo_read_only",
+                redirected=False,
+            )
+
+        data_source = form_data if form_data is not None else fields
+        if data_source is None:
+            pairs: list[tuple[str, str]] = []
+        elif isinstance(data_source, Mapping):
+            pairs = [(str(k), str(v)) for k, v in data_source.items()]
+        else:
+            pairs = [(str(k), str(v)) for k, v in data_source]
+
+        path = self._resolve_same_origin_path(url)
+        origin = self.moodle_site_origin
+        if not origin:
+            return FormSubmitOutcome(
+                ok=False,
+                status=0,
+                error_code="untrusted_site",
+                redirected=False,
+            )
+
+        with self._get_lock("_session_lock", reentrant=True):
+            self._reset_session_if_account_changed()
+            needs_login = not self._sesskey
+        if needs_login and not self.login_session():
+            return FormSubmitOutcome(
+                ok=False,
+                status=401,
+                error_code="login_failed",
+                redirected=False,
+            )
+
+        with self._get_lock("_session_lock", reentrant=True):
+            self._reset_session_if_account_changed()
+            if not self._sesskey:
+                return FormSubmitOutcome(
+                    ok=False,
+                    status=401,
+                    error_code="login_failed",
+                    redirected=False,
+                )
+            gen = int(getattr(self, "_session_generation", 0))
+            opener = self._ensure_no_redirect_opener()
+
+        full_url = urllib.parse.urljoin(f"{origin}/", path.lstrip("/"))
+        encoded = urllib.parse.urlencode(pairs).encode("utf-8")
+        request = urllib.request.Request(
+            full_url,
+            data=encoded,
+            method="POST",
+            headers={
+                "User-Agent": _DEFAULT_UA,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "text/html,application/xhtml+xml,*/*",
+                "Accept-Encoding": "gzip",
+            },
+        )
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                status = int(getattr(response, "status", 200) or 200)
+                resp_headers = (
+                    response.info()
+                    if hasattr(response, "info")
+                    else getattr(response, "headers", None)
+                )
+                location = (
+                    str(resp_headers.get("Location") or "").strip()
+                    if resp_headers is not None and hasattr(resp_headers, "get")
+                    else ""
+                )
+                resp_ct = (
+                    str(resp_headers.get("Content-Type") or "")
+                    if resp_headers is not None and hasattr(resp_headers, "get")
+                    else ""
+                )
+                raw_body = _read_html_response_bytes(response, max_bytes=2 * 1024 * 1024)
+        except urllib.error.HTTPError as exc:
+            try:
+                notice = self._inspect_http_error_for_maintenance(exc, full_url)
+                if notice is not None:
+                    raise UthMaintenanceError(notice) from exc
+                err_body, _ = read_bounded_error_body(exc, max_bytes=256 * 1024)
+                return FormSubmitOutcome(
+                    ok=False,
+                    status=int(exc.code),
+                    location="",
+                    final_url=full_url,
+                    html=err_body.decode("utf-8", errors="replace"),
+                    error_code=f"http_{exc.code}",
+                    redirected=False,
+                )
+            finally:
+                _close_response_quietly(exc)
+
+        notice = self._inspect_payload_for_maintenance(
+            status=status,
+            body=raw_body,
+            content_type=resp_ct,
+            url=full_url,
+        )
+        if notice is not None:
+            raise UthMaintenanceError(notice)
+
+        body_html = raw_body.decode("utf-8", errors="replace")
+        is_redirect = status in (301, 302, 303, 307, 308) and bool(location)
+        if is_redirect:
+            resolved_loc = urllib.parse.urljoin(full_url, location)
+            if not _is_same_moodle_origin_url(resolved_loc, origin):
+                return FormSubmitOutcome(
+                    ok=False,
+                    status=status,
+                    location=location,
+                    final_url=resolved_loc,
+                    html=body_html,
+                    error_code="off_origin_redirect",
+                    redirected=True,
+                )
+            if urllib.parse.urlsplit(resolved_loc).path.endswith("/login/index.php"):
+                return FormSubmitOutcome(
+                    ok=False,
+                    status=status,
+                    location=location,
+                    final_url=resolved_loc,
+                    html=body_html,
+                    error_code="session_expired",
+                    redirected=True,
+                )
+            with self._get_lock("_session_lock", reentrant=True):
+                if int(getattr(self, "_session_generation", 0)) == gen and self._sesskey:
+                    self._session_authenticated_at = time.monotonic()
+            return FormSubmitOutcome(
+                ok=status in (302, 303),
+                status=status,
+                location=location,
+                final_url=resolved_loc,
+                html=body_html,
+                error_code="" if status in (302, 303) else f"http_{status}",
+                redirected=True,
+            )
+
+        session_expired = self._is_html_session_expired(full_url, body_html)
+        return FormSubmitOutcome(
+            ok=False,
+            status=status,
+            location=location,
+            final_url=full_url,
+            html=body_html,
+            error_code="session_expired" if session_expired else "form_rerendered",
+            redirected=False,
+        )
 
     @staticmethod
     def _extract_sesskey_from_html(html: str) -> str:
@@ -3340,6 +3702,8 @@ class MoodleClient:
             ka = getattr(self, "_keep_alive_handler", None)
             self._keep_alive_handler = None
             self._html_opener = None
+            self._no_redirect_opener = None
+            self._no_redirect_opener_key = None
         if ka is not None:
             try:
                 ka.close()

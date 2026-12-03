@@ -39,6 +39,18 @@ class FormSubmitOutcome:
     error_code: str = ""
     redirected: bool = False
 
+    @property
+    def status_code(self) -> int:
+        return self.status
+
+    @property
+    def body_html(self) -> str:
+        return self.html
+
+    @property
+    def is_redirect_303(self) -> bool:
+        return bool(self.status in (302, 303) and (self.redirected or bool(self.location)))
+
 
 @dataclass(frozen=True, slots=True)
 class UploadProgressEvent:
@@ -108,24 +120,27 @@ class MoodleTransportPort(Protocol):
     def post_session_form_no_redirect(
         self,
         url: str,
-        fields: Mapping[str, str] | Sequence[tuple[str, str]],
+        form_data: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
         *,
-        timeout: float = 20.0,
+        fields: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        timeout: float = 30.0,
     ) -> FormSubmitOutcome: ...
 
     def post_session_multipart(
         self,
         url: str,
         fields: Sequence[tuple[str, str]],
-        *,
         file_field: str,
         filename: str,
+        *,
         source_path: Path | None = None,
+        raw_bytes: bytes | None = None,
         file_bytes: bytes | None = None,
-        timeout: float = 60.0,
-        on_progress: Callable[[UploadProgressEvent], None] | None = None,
+        content_type: str = "application/octet-stream",
+        timeout: float = 120.0,
+        on_progress: Callable[..., None] | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> tuple[int, Any]: ...
+    ) -> dict[str, Any]: ...
 
     def download_session_file(
         self,
