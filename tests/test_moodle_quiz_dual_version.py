@@ -1018,6 +1018,11 @@ def test_guarded_open_quiz_activity_routes_thnn_and_post_close_does_single_get(
             activity["url"],
             "graded",
             expected_epoch=7,
+            site_identity="thnn",
+            cmid=164518,
+            course_id=202,
+            invalidate_detail=False,
+            record_pending=True,
         )
 
     asyncio.run(_run_close())

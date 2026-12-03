@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 import flet as ft
 import platform_utils
 
+from core.activity_status import normalize_submission_status
 from core.today_schedule import ClassSession
 from gui.components.calendar_navigation import (
     MonthAnchor,
@@ -48,7 +49,7 @@ from gui.core.theme import (
     semantic_palette,
 )
 from gui.core.utils import (
-    get_countdown,
+    get_card_countdown,
     get_urgency_color,
     parse_datetime,
 )
@@ -1714,6 +1715,38 @@ class CalendarView(ft.Container):
         else:
             self._apply_schedule_header()
 
+    def patch_activity_status(self, url: str, status: str) -> bool:
+        """Patch one activity's submission status in place without resetting scroll or pager."""
+        clean_url = str(url or "").strip()
+        if not clean_url:
+            return False
+        canonical = normalize_submission_status(status)
+        changed = False
+        updated_all: List[Dict[str, Any]] = []
+        for act in self._all_data:
+            if str(act.get("url") or "").strip() == clean_url:
+                if normalize_submission_status(act.get("submission_status")) != canonical:
+                    patched = dict(act)
+                    patched["submission_status"] = canonical
+                    updated_all.append(patched)
+                    changed = True
+                else:
+                    updated_all.append(act)
+            else:
+                updated_all.append(act)
+        if not changed:
+            return False
+        self._all_data = updated_all
+        self._build_deadline_map()
+        if self._view_mode in ("month", "week"):
+            self._update_day_panel()
+            if self.visible and not getattr(self, "_defer_page_update", False):
+                try:
+                    self._page_ref.update()
+                except Exception:
+                    pass
+        return True
+
     def _resolve_page_width(
         self, explicit_width: Optional[float] = None
     ) -> float:
@@ -2619,11 +2652,10 @@ class CalendarView(ft.Container):
         course = act.get("course", "")
         act_type = act.get("type", "other")
         urgency = act.get("urgency", "safe")
-        deadline_str = act.get("deadline", "")
         submission = act.get("submission_status", "")
 
         urg_color = get_urgency_color(urgency)
-        countdown_text, is_overdue = get_countdown(deadline_str, act_type)
+        countdown_text, is_overdue, cd_color, _ = get_card_countdown(act)
 
         # Type label
         from gui.core.theme import _TYPE_LABELS, _TYPE_COLORS
@@ -2694,7 +2726,11 @@ class CalendarView(ft.Container):
                                         ),
                                         ft.Text(
                                             countdown_text, size=10,
-                                            color=C.CRITICAL if is_overdue else urg_color,
+                                            color=(
+                                                cd_color
+                                                if countdown_text
+                                                else (C.CRITICAL if is_overdue else urg_color)
+                                            ),
                                             weight=ft.FontWeight.W_600,
                                             italic=is_overdue,
                                         ),

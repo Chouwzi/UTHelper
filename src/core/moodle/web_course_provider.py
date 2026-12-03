@@ -576,6 +576,69 @@ def _parse_course_page_enrichment(
     return section_summaries, cm_enrichments
 
 
+def build_course_summary_from_ajax_dict(
+    raw: dict[str, Any],
+    *,
+    source: CourseSource,
+    base_url: str,
+) -> Optional[CourseSummary]:
+    """Convert one ``allincludinghidden`` course dict into a normalized ``CourseSummary``."""
+    if not isinstance(raw, dict):
+        return None
+    cid = _as_int(raw.get("id"))
+    if cid <= 0:
+        return None
+    fullname = _unescape_text(raw.get("fullname"))
+    shortname = _unescape_text(raw.get("shortname"))
+    coursecategory = _unescape_text(raw.get("coursecategory"))
+    idnumber = _unescape_text(raw.get("idnumber"))
+    parsed = parse_course_identity(
+        shortname, fullname, coursecategory=coursecategory
+    )
+    summary_html = _sanitize_course_html(raw.get("summary"))
+    summary_text = (
+        BeautifulSoup(summary_html, BS4_PARSER).get_text(" ", strip=True)
+        if summary_html
+        else ""
+    )
+    contact = extract_teacher_and_meet_info([summary_html]) if summary_html else None
+
+    progress: Optional[float] = None
+    has_progress = raw.get("hasprogress")
+    progress_val = raw.get("progress")
+    if (
+        has_progress is not False
+        and isinstance(progress_val, (int, float))
+        and not isinstance(progress_val, bool)
+    ):
+        numeric_progress = float(progress_val)
+        if math.isfinite(numeric_progress):
+            progress = min(1.0, max(0.0, numeric_progress / 100.0))
+
+    base = str(base_url or "").rstrip("/")
+    fallback_view = _safe_http_url(f"{base}/course/view.php?id={cid}") if base else ""
+    program_tag = parsed.program_tag or ("THNN" if source == "thnn" else "")
+    return CourseSummary(
+        id=cid,
+        source=source,
+        fullname=fullname,
+        shortname=shortname,
+        display_name=parsed.display_name,
+        course_code=parsed.course_code,
+        semester_label=parsed.semester_label,
+        semester_sort_key=parsed.semester_sort_key,
+        program_tag=program_tag,
+        teacher_name=contact.teacher_name if contact else "",
+        teacher_email=contact.teacher_email if contact else "",
+        teacher_phone=contact.teacher_phone if contact else "",
+        meet_url=contact.meet_url if contact else "",
+        progress=progress,
+        summary_text=summary_text,
+        web_url=_safe_http_url(raw.get("viewurl"), fallback=fallback_view),
+        idnumber=idnumber,
+    )
+
+
 class MoodleWebCourseProvider:
     """Unified non-WS CourseCatalogProvider for both Moodle 4.3 ``courses`` and 4.5 ``thnn``."""
 
@@ -656,56 +719,11 @@ class MoodleWebCourseProvider:
                 if cid <= 0 or cid in seen_ids:
                     continue
                 seen_ids.add(cid)
-                fullname = _unescape_text(raw.get("fullname"))
-                shortname = _unescape_text(raw.get("shortname"))
-                coursecategory = _unescape_text(raw.get("coursecategory"))
-                idnumber = _unescape_text(raw.get("idnumber"))
-                parsed = parse_course_identity(
-                    shortname, fullname, coursecategory=coursecategory
+                summary = build_course_summary_from_ajax_dict(
+                    raw, source=self.source, base_url=base
                 )
-                summary_html = _sanitize_course_html(raw.get("summary"))
-                summary_text = (
-                    BeautifulSoup(summary_html, BS4_PARSER).get_text(" ", strip=True)
-                    if summary_html
-                    else ""
-                )
-                contact = extract_teacher_and_meet_info([summary_html]) if summary_html else None
-
-                progress: Optional[float] = None
-                has_progress = raw.get("hasprogress")
-                progress_val = raw.get("progress")
-                if (
-                    has_progress is not False
-                    and isinstance(progress_val, (int, float))
-                    and not isinstance(progress_val, bool)
-                ):
-                    numeric_progress = float(progress_val)
-                    if math.isfinite(numeric_progress):
-                        progress = min(1.0, max(0.0, numeric_progress / 100.0))
-
-                fallback_view = _safe_http_url(f"{base}/course/view.php?id={cid}")
-                program_tag = parsed.program_tag or ("THNN" if self.source == "thnn" else "")
-                summaries.append(
-                    CourseSummary(
-                        id=cid,
-                        source=self.source,
-                        fullname=fullname,
-                        shortname=shortname,
-                        display_name=parsed.display_name,
-                        course_code=parsed.course_code,
-                        semester_label=parsed.semester_label,
-                        semester_sort_key=parsed.semester_sort_key,
-                        program_tag=program_tag,
-                        teacher_name=contact.teacher_name if contact else "",
-                        teacher_email=contact.teacher_email if contact else "",
-                        teacher_phone=contact.teacher_phone if contact else "",
-                        meet_url=contact.meet_url if contact else "",
-                        progress=progress,
-                        summary_text=summary_text,
-                        web_url=_safe_http_url(raw.get("viewurl"), fallback=fallback_view),
-                        idnumber=idnumber,
-                    )
-                )
+                if summary is not None:
+                    summaries.append(summary)
 
             next_offset = _as_int(
                 data.get("nextoffset") if isinstance(data, dict) else None, -1

@@ -248,13 +248,17 @@ class QuizWindowsEnvironmentCache<T> {
 
   Future<void> disposeInactive({
     Future<void> Function(T environment)? disposeEnvironment,
+    bool force = false,
   }) async {
-    final inactiveKeys = _entries.keys
-        .where((key) => _entries[key]!.activeMountCount == 0)
+    final targetKeys = _entries.keys
+        .where((key) => force || _entries[key]!.activeMountCount == 0)
         .toList(growable: false);
-    for (final key in inactiveKeys) {
+    for (final key in targetKeys) {
       final entry = _entries.remove(key);
       if (entry == null) continue;
+      if (force) {
+        entry.activeMountCount = 0;
+      }
       await _disposeEntry(entry, disposeEnvironment: disposeEnvironment);
     }
   }
@@ -306,9 +310,10 @@ final QuizWindowsEnvironmentCache<WebViewEnvironment>
     sharedQuizWindowsEnvironmentCache =
     QuizWindowsEnvironmentCache<WebViewEnvironment>();
 
-Future<void> disposeCachedQuizWebViewEnvironments() async {
+Future<void> disposeCachedQuizWebViewEnvironments({bool force = false}) async {
   await sharedQuizWindowsEnvironmentCache.disposeInactive(
     disposeEnvironment: (environment) => environment.dispose(),
+    force: force,
   );
 }
 

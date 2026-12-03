@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Sequence
 from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup, CData, NavigableString
@@ -146,10 +147,13 @@ def compute_course_origin(course: CourseSummary) -> str:
     )
 
 
-def extract_readable_html_and_links(raw_html: str) -> tuple[str, list[tuple[str, str]]]:
-    """Strip unsafe tags from Moodle HTML and extract readable text plus safe links."""
+@functools.lru_cache(maxsize=512)
+def _extract_readable_html_and_links_cached(
+    raw_html: str,
+) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Cached HTML-to-readable-text/links parser backing ``extract_readable_html_and_links``."""
     if not raw_html:
-        return "", []
+        return "", ()
     soup = BeautifulSoup(raw_html, BS4_PARSER)
     for tag in soup.find_all(("script", "style", "noscript", "template", "iframe", "object")):
         tag.decompose()
@@ -183,7 +187,36 @@ def extract_readable_html_and_links(raw_html: str) -> tuple[str, list[tuple[str,
         for line in soup.get_text().splitlines()
     ]
     text = "\n".join(line for line in lines if line)
-    return text, links
+    return text, tuple(links)
+
+
+def extract_readable_html_and_links(raw_html: str) -> tuple[str, list[tuple[str, str]]]:
+    """Strip unsafe tags from Moodle HTML and extract readable text plus safe links."""
+    cleaned = raw_html.strip() if isinstance(raw_html, str) else ""
+    if not cleaned:
+        return "", []
+    text, links = _extract_readable_html_and_links_cached(cleaned)
+    return text, list(links)
+
+
+extract_readable_html_and_links.cache_info = (  # type: ignore[attr-defined]
+    _extract_readable_html_and_links_cached.cache_info
+)
+extract_readable_html_and_links.cache_clear = (  # type: ignore[attr-defined]
+    _extract_readable_html_and_links_cached.cache_clear
+)
+
+
+def prewarm_sections_html_cache(sections: Sequence[CourseSection]) -> int:
+    """Pre-parse section/module HTML off the UI thread so label filtering & rendering hit LRU at 0ms."""
+    warmed = 0
+    for sec in sections:
+        for mod in sec.modules:
+            raw_html = (mod.inline_html or mod.description_html or "").strip()
+            if raw_html:
+                _extract_readable_html_and_links_cached(raw_html)
+                warmed += 1
+    return warmed
 
 
 def _attachment_ext(att: CourseAttachment) -> str:

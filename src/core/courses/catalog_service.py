@@ -11,7 +11,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, NoReturn, Optional, TypeVar, get_args
+from typing import Any, Callable, NoReturn, Optional, Sequence, TypeVar, get_args
 from urllib.parse import urlsplit
 
 from core.courses.cache_store import (
@@ -334,6 +334,13 @@ class _InflightDownload:
     error: Optional[BaseException] = None
 
 
+@dataclass
+class _InflightGrades:
+    event: threading.Event
+    grades: list[CourseGradeItem] = None  # type: ignore[assignment]
+    error: Optional[BaseException] = None
+
+
 class CourseCatalogService:
     """Thread-safe coordinator for cached course catalogs, delta sync, and THNN lock."""
 
@@ -361,10 +368,16 @@ class CourseCatalogService:
         self._error_lock = threading.Lock()
         self._inflight_lock = threading.Lock()
         self._inflight_downloads: dict[tuple[Any, ...], _InflightDownload] = {}
+        self._inflight_grades: dict[tuple[int, str, int], _InflightGrades] = {}
         self._last_delta_check: dict[str, int] = {}
         self._last_delta_gen: int = self._cache_generation()
         self._last_thnn_error: str = ""
         self._last_courses_error: str = ""
+
+    @property
+    def cache_generation(self) -> int:
+        """Current monotonic namespace generation of the backing CourseCacheStore."""
+        return self._cache_generation()
 
     def _cache_generation(self) -> int:
         return int(getattr(self._cache, "generation", 0) or 0)
@@ -451,10 +464,18 @@ class CourseCatalogService:
         """True when Portal current-semester registration sync is wired or cached."""
         if callable(self._portal_courses_fetcher):
             return True
-        snap = self._cache.load_catalog()
+        peek_fn = getattr(self._cache, "peek_cached_catalog", None)
+        snap = peek_fn() if callable(peek_fn) else None
+        if snap is None:
+            snap = self._cache.load_catalog()
         return bool(snap.current_term_label or snap.portal_course_specs)
 
-    def load_cached_catalog(self) -> tuple[list[CourseSummary], list[RecentMaterialEntry], int]:
+    def load_cached_catalog(
+        self, *, include_portal: bool = False
+    ) -> (
+        tuple[list[CourseSummary], list[RecentMaterialEntry], int]
+        | tuple[list[CourseSummary], list[RecentMaterialEntry], int, bool]
+    ):
         """Return cached courses with pin/unseen/Portal flags, recent items, and last sync time."""
         snap: CatalogCacheSnapshot = self._cache.load_catalog()
         courses = _apply_course_flags(
@@ -464,7 +485,105 @@ class CourseCatalogService:
             current_term_label=snap.current_term_label,
             portal_specs=snap.portal_course_specs,
         )
+        if include_portal:
+            has_portal = callable(self._portal_courses_fetcher) or bool(
+                snap.current_term_label or snap.portal_course_specs
+            )
+            return courses, snap.recent_items, snap.catalog_synced_at, has_portal
         return courses, snap.recent_items, snap.catalog_synced_at
+
+    def ingest_catalog_from_sync(
+        self,
+        source: CourseSource,
+        summaries: Sequence[CourseSummary],
+        synced_at: float,
+        *,
+        generation: int,
+    ) -> bool:
+        """Cross-warm the course catalog from a Tier-1 Dashboard sync without losing pins/Portal flags."""
+        valid_source = _validate_source(source)
+        incoming = [
+            item
+            for item in summaries
+            if isinstance(item, CourseSummary) and item.source == valid_source
+        ]
+        if not incoming:
+            return False
+        synced_ts = max(0, _safe_finite_int(synced_at, fallback=self._now_seconds()))
+        with self._catalog_lock:
+            if self._cache_generation() != generation:
+                return False
+            snap = self._cache.load_catalog()
+            existing_map = {course.course_key: course for course in snap.courses}
+            merged: list[CourseSummary] = []
+            for item in incoming:
+                merged.append(_merge_course_with_cached(item, existing_map.get(item.course_key)))
+            for course in snap.courses:
+                if course.source != valid_source:
+                    merged.append(course)
+            merged = _apply_portal_enrichment(
+                merged, snap.current_term_label, snap.portal_course_specs
+            )
+            saved = self._cache.save_catalog(
+                merged,
+                synced_at=max(synced_ts, snap.catalog_synced_at),
+                expected_generation=generation,
+            )
+            return bool(saved)
+
+    def patch_module_completion_local(
+        self,
+        source: CourseSource,
+        course_id: int,
+        cmid: int,
+        completed: bool,
+        *,
+        generation: int,
+    ) -> bool:
+        """Atomically patch one module's local completion state and recompute course progress."""
+        valid_source = _validate_source(source)
+        valid_id = _validate_course_id(course_id)
+        if isinstance(cmid, bool) or not isinstance(cmid, int) or cmid <= 0:
+            return False
+        new_state = 1 if completed else 0
+        course_key = f"{valid_source}:{valid_id}"
+        with self._catalog_lock:
+            if self._cache_generation() != generation:
+                return False
+            latest = self._cache.load_course_detail(valid_source, valid_id)
+            if not latest.sections or not any(
+                mod.cmid == cmid for sec in latest.sections for mod in sec.modules
+            ):
+                return False
+            updated_sections = [
+                replace(
+                    sec,
+                    modules=tuple(
+                        replace(mod, completion_state=new_state)
+                        if mod.cmid == cmid
+                        else mod
+                        for mod in sec.modules
+                    ),
+                )
+                for sec in latest.sections
+            ]
+            saved = self._cache.save_course_detail(
+                valid_source,
+                valid_id,
+                updated_sections,
+                latest.grades,
+                synced_at=latest.last_synced_at,
+                known_cmids=latest.known_cmids,
+                expected_generation=generation,
+            )
+            if saved is False:
+                return False
+            self._update_catalog_course_locked(
+                course_key,
+                lambda course: _apply_progress_to_course(course, updated_sections),
+                expected_generation=generation,
+            )
+            return True
 
     def is_catalog_stale(self, max_age_hours: int) -> bool:
         """Return True if the catalog is missing, expired, or clock-skewed backward."""
@@ -791,10 +910,39 @@ class CourseCatalogService:
             last_synced_at=now,
         )
 
+    def invalidate_course_grades(
+        self,
+        source: CourseSource,
+        course_id: int,
+        *,
+        generation: Optional[int] = None,
+    ) -> bool:
+        """Clear cached grades for one course so the next view fetches fresh grade data."""
+        valid_source = _validate_source(source)
+        valid_id = _validate_course_id(course_id)
+        with self._catalog_lock:
+            cur_gen = self._cache_generation()
+            if generation is not None and cur_gen != generation:
+                return False
+            latest = self._cache.load_course_detail(valid_source, valid_id)
+            if not latest.grades:
+                return False
+            return bool(
+                self._cache.save_course_detail(
+                    valid_source,
+                    valid_id,
+                    latest.sections,
+                    [],
+                    synced_at=latest.last_synced_at,
+                    known_cmids=latest.known_cmids,
+                    expected_generation=generation if generation is not None else cur_gen,
+                )
+            )
+
     def load_course_grades(
         self, source: CourseSource, course_id: int, force: bool = False
     ) -> list[CourseGradeItem]:
-        """Return cached course grades or fetch fresh grade items when forced or empty."""
+        """Return cached course grades or fetch fresh grade items under SingleFlight."""
         valid_source = _validate_source(source)
         valid_id = _validate_course_id(course_id)
         start_gen = self._cache_generation()
@@ -806,42 +954,77 @@ class CourseCatalogService:
         if provider is None:
             return cached.grades
 
-        try:
-            grades = list(
-                self._call_provider(
-                    valid_source,
-                    lambda: provider.fetch_course_grades(valid_id),
-                    context="fetch_course_grades",
-                )
-            )
-        except CourseProviderError:
+        inflight_key = (start_gen, valid_source, valid_id)
+        with self._inflight_lock:
+            existing_flight = self._inflight_grades.get(inflight_key)
+            if existing_flight is None:
+                flight = _InflightGrades(event=threading.Event())
+                self._inflight_grades[inflight_key] = flight
+                is_leader = True
+            else:
+                flight = existing_flight
+                is_leader = False
+
+        if not is_leader:
+            completed = flight.event.wait(timeout=35.0)
             if self._cache_generation() != start_gen:
                 return []
+            if completed and flight.grades is not None:
+                return list(flight.grades)
             return cached.grades
 
-        with self._catalog_lock:
-            if self._cache_generation() != start_gen:
-                return []
-            latest = self._cache.load_course_detail(valid_source, valid_id)
-            if not grades and latest.grades:
-                logger.warning(
-                    "%s fetch_course_grades returned empty for course %s; preserving cached grades",
-                    valid_source.upper(),
-                    valid_id,
+        try:
+            try:
+                grades = list(
+                    self._call_provider(
+                        valid_source,
+                        lambda: provider.fetch_course_grades(valid_id),
+                        context="fetch_course_grades",
+                    )
                 )
-                return latest.grades
-            saved = self._cache.save_course_detail(
-                valid_source,
-                valid_id,
-                latest.sections,
-                grades,
-                synced_at=latest.last_synced_at,
-                known_cmids=latest.known_cmids,
-                expected_generation=start_gen,
-            )
-            if saved is False:
-                return []
-        return grades
+            except CourseProviderError as exc:
+                flight.error = exc
+                if self._cache_generation() != start_gen:
+                    flight.grades = []
+                    return []
+                flight.grades = list(cached.grades)
+                return cached.grades
+
+            with self._catalog_lock:
+                if self._cache_generation() != start_gen:
+                    flight.grades = []
+                    return []
+                latest = self._cache.load_course_detail(valid_source, valid_id)
+                if not grades and latest.grades:
+                    logger.warning(
+                        "%s fetch_course_grades returned empty for course %s; preserving cached grades",
+                        valid_source.upper(),
+                        valid_id,
+                    )
+                    flight.grades = list(latest.grades)
+                    return latest.grades
+                saved = self._cache.save_course_detail(
+                    valid_source,
+                    valid_id,
+                    latest.sections,
+                    grades,
+                    synced_at=latest.last_synced_at,
+                    known_cmids=latest.known_cmids,
+                    expected_generation=start_gen,
+                )
+                if saved is False:
+                    flight.grades = []
+                    return []
+            flight.grades = list(grades)
+            return grades
+        except BaseException as exc:
+            flight.error = exc
+            raise
+        finally:
+            with self._inflight_lock:
+                if self._inflight_grades.get(inflight_key) is flight:
+                    self._inflight_grades.pop(inflight_key, None)
+            flight.event.set()
 
     def toggle_pin(self, course_key: str) -> list[CourseSummary]:
         """Toggle a course's pinned state and return the newly sorted catalog."""

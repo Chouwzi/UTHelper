@@ -142,8 +142,14 @@ class UthQuizPlayer(LayoutControl):
 class UthQuizSessionCleaner(Service):
     """Purges persisted WebView quiz profiles and shared mobile stores."""
 
-    async def clear_sessions(self) -> bool:
+    async def clear_sessions(self, *, force: bool = False) -> bool:
         try:
+            if force:
+                return bool(
+                    await self._invoke_method(
+                        "clear_sessions", {"force": True}, timeout=10
+                    )
+                )
             return bool(await self._invoke_method("clear_sessions", timeout=10))
         except Exception:
             return False

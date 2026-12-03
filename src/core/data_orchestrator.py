@@ -67,6 +67,7 @@ class DataOrchestrator:
         self._thnn_generation: int = 0
         self._courses_cache_by_account: dict[str, List[Dict[str, Any]]] = {}
         self._thnn_cache_by_account: dict[str, List[Dict[str, Any]]] = {}
+        self.last_enrolled_courses_by_source: dict[str, list[Any]] = {}
         self._last_thnn_fetch_ts_by_account: dict[str, float] = {}
         self._last_server_ts_by_site: dict[tuple[str, str], int] = {}
         self._last_full_tier2_at_by_site: dict[tuple[str, str], float] = {}
@@ -286,6 +287,8 @@ class DataOrchestrator:
                         self._thnn_cache_by_account.clear()
                     if hasattr(self, "_courses_cache_by_account"):
                         self._courses_cache_by_account.clear()
+                    if hasattr(self, "last_enrolled_courses_by_source"):
+                        self.last_enrolled_courses_by_source.clear()
                     if hasattr(self, "_last_thnn_fetch_ts_by_account"):
                         self._last_thnn_fetch_ts_by_account.clear()
                     for adapter_pair in getattr(self, "_web_sync_adapters", {}).values():
@@ -651,6 +654,37 @@ class DataOrchestrator:
                     )
                     if isinstance(getattr(self, "_force_full_tier2_sites", None), set):
                         self._force_full_tier2_sites.discard(site_key)
+                if site_result.courses:
+                    try:
+                        from core.moodle.web_course_provider import (
+                            build_course_summary_from_ajax_dict,
+                        )
+
+                        cli_obj = self.thnn_client if site_key == "thnn" else self.client
+                        base_origin = str(getattr(cli_obj, "moodle_site_origin", "") or "")
+                        built_summaries = []
+                        seen_cids: set[int] = set()
+                        for raw_c in site_result.courses:
+                            if not isinstance(raw_c, dict):
+                                continue
+                            summary = build_course_summary_from_ajax_dict(
+                                raw_c, source=site_key, base_url=base_origin
+                            )
+                            if summary is not None and summary.id not in seen_cids:
+                                seen_cids.add(summary.id)
+                                built_summaries.append(summary)
+                        if built_summaries:
+                            if not isinstance(
+                                getattr(self, "last_enrolled_courses_by_source", None), dict
+                            ):
+                                self.last_enrolled_courses_by_source = {}
+                            self.last_enrolled_courses_by_source[site_key] = built_summaries
+                    except Exception:
+                        logger.debug(
+                            "Could not build cross-warm summaries for %s",
+                            site_key,
+                            exc_info=True,
+                        )
                 if site_key == "courses":
                     if site_result.courses:
                         self._courses_cache = list(site_result.courses)
