@@ -522,26 +522,27 @@ class ViewManager:
         self.page.update()
 
     async def close_roadmap(self):
-        """Đóng Lộ trình học tập và quay lại màn hình chính."""
+        """Đóng Lộ trình học tập và quay lại Bảng điểm."""
         self.roadmap_view.hide()
         self._hide_courses_view()
+        self.grade_overview_view.offset = ft.Offset(0, 0)
         if self.tab_switcher is not None:
-            self.dashboard.visible = True
-            self.dashboard.opacity = 1.0
-            self.tab_switcher.content = self.dashboard
+            self.grade_overview_view.visible = True
+            self.grade_overview_view.opacity = 1.0
+            self.tab_switcher.content = self.grade_overview_view
             self.roadmap_view.visible = False
         else:
-            self.dashboard.opacity = 1.0
-            self.dashboard.visible = True
-            self._show_only(self.dashboard, self.roadmap_view)
+            self.grade_overview_view.opacity = 1.0
+            self.grade_overview_view.visible = True
+            self._show_only(self.grade_overview_view, self.roadmap_view)
             self.roadmap_view.opacity = 0.0
             self.page.update()
             await asyncio.sleep(0.18)
             self.roadmap_view.visible = False
-            self._show_only(self.dashboard)
+            self._show_only(self.grade_overview_view)
         self._sync_detail_host()
-        self._sync_nav_buttons("home")
-        self._notify_destination("home")
+        self._sync_nav_buttons("grades")
+        self._notify_destination("grades")
         self.page.update()
 
     async def close_grades(self):

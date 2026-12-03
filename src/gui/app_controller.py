@@ -55,6 +55,7 @@ except ImportError:
     _core_classify_uth_webview_url = None
     _core_normalize_uth_webview_target_url = None
 from config import (
+    get_data_dir,
     get_sync_interval_minutes,
     hydrate_secrets,
     pop_pending_plaintext_migration,
@@ -1345,6 +1346,15 @@ class AppController:
         )
         if should_advance_account_epoch:
             self._account_epoch = getattr(self, "_account_epoch", 0) + 1
+            roadmap_service = getattr(self, "_roadmap_service", None)
+            if roadmap_service is not None:
+                roadmap_service.clear_cache()
+            self._roadmap_service = None
+            self._roadmap_service_account_key = None
+            roadmap_view = getattr(self, "roadmap_view", None)
+            if roadmap_view is not None:
+                roadmap_view.reset()
+                roadmap_view.set_plan_owner("")
             self._detail_request_epoch = (
                 getattr(self, "_detail_request_epoch", 0) + 1
             )
@@ -2644,6 +2654,9 @@ class AppController:
             await self._close_courses()
         elif current == "roadmap":
             await self._close_roadmap()
+            if target == "home":
+                self.view_manager.show_dashboard()
+                self._diag_screen("home")
         if target == "calendar":
             await self._show_calendar()
         elif target == "grades":
@@ -3775,7 +3788,7 @@ class AppController:
             on_close=lambda: self._safe_run_task(self._close_roadmap),
             on_refresh=lambda: self._safe_run_task(lambda: self._show_roadmap(force_refresh=True)),
             page=self.page,
-            plan_store=PlanStore(),
+            plan_store=PlanStore(Path(get_data_dir())),
         )
 
         from core.courses.activity_service import CourseActivityService
@@ -7476,6 +7489,8 @@ class AppController:
         account_epoch = getattr(self, "_account_epoch", 0)
 
         self._diag_screen("roadmap")
+        self._roadmap_request_epoch = getattr(self, "_roadmap_request_epoch", 0) + 1
+        request_epoch = self._roadmap_request_epoch
         self._diag_breadcrumb("navigation", "succeeded", "user", screen="roadmap")
         self.view_manager.show_roadmap_loading()
         self._sync_rail_active()
@@ -7509,16 +7524,19 @@ class AppController:
             result = RoadmapLoadResult(None, SOURCE_NONE, None, "Lỗi không xác định")
         if account_epoch != getattr(self, "_account_epoch", 0):
             # The account changed while the request was in flight: discard it.
-            if service is not None:
-                service.clear_cache()
+            return
+        if (
+            request_epoch != self._roadmap_request_epoch
+            or not self.roadmap_view.visible
+        ):
             return
         self.roadmap_view.set_plan_owner(username)
         self.view_manager.show_roadmap_result(result)
 
     async def _close_roadmap(self):
-        """Close the Learning Roadmap and return to the dashboard."""
+        """Close the Learning Roadmap and return to the grade overview."""
         await self.view_manager.close_roadmap()
-        self._diag_screen("home")
+        self._diag_screen("grades")
         self._sync_rail_active()
 
     def _rebuild_colors(self, *, sync_nav: bool = True, update_page: bool = True):

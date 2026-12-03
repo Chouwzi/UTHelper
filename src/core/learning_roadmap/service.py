@@ -16,6 +16,7 @@ apply to already-cached data without another network round trip.
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Any, Callable, Optional
 
 from core.learning_roadmap.builder import build_snapshot
 from core.learning_roadmap.models import RoadmapSnapshot
+from core.portal_client import PortalAuthenticationError
 from core.safe_file_io import SafeFileIO
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,8 @@ class LearningRoadmapService:
         self._cache_file = Path(cache_file)
         self._ttl = timedelta(hours=ttl_hours)
         self._clock = clock
+        self._cache_lock = threading.RLock()
+        self._generation = 0
 
     # ------------------------------------------------------------------ cache
     def _read_cache(self) -> Optional[dict[str, Any]]:
@@ -74,24 +78,29 @@ class LearningRoadmapService:
             return data
         return None
 
-    def _write_cache(self, bundle: dict[str, Any], fetched_at: datetime) -> None:
+    def _write_cache(self, bundle: dict[str, Any], fetched_at: datetime, generation: int) -> None:
         payload = {
             "schema": CACHE_SCHEMA,
             "fetched_at": fetched_at.isoformat(),
             "bundle": bundle,
         }
         try:
-            if not SafeFileIO.write_json_atomic(self._cache_file, payload):
-                logger.warning("Roadmap cache write reported failure")
+            with self._cache_lock:
+                if generation != self._generation:
+                    return
+                if not SafeFileIO.write_json_atomic(self._cache_file, payload):
+                    logger.warning("Roadmap cache write reported failure")
         except Exception as exc:  # cache is best-effort
             logger.warning("Roadmap cache write failed: %s", exc)
 
     def clear_cache(self) -> None:
         """Remove this account's persisted roadmap snapshot on logout/switch."""
-        try:
-            self._cache_file.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning("Roadmap cache removal failed: %s", exc)
+        with self._cache_lock:
+            self._generation += 1
+            try:
+                self._cache_file.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Roadmap cache removal failed: %s", exc)
 
     @staticmethod
     def _parse_time(raw: str) -> Optional[datetime]:
@@ -138,7 +147,9 @@ class LearningRoadmapService:
         password: str = "",
         force_refresh: bool = False,
     ) -> RoadmapLoadResult:
-        cache = self._read_cache()
+        with self._cache_lock:
+            generation = self._generation
+            cache = self._read_cache()
         if cache and not force_refresh:
             fetched = self._parse_time(cache["fetched_at"])
             if fetched and self._clock() - fetched < self._ttl:
@@ -152,8 +163,12 @@ class LearningRoadmapService:
                     bundle = self._keep_cached_for_failures(bundle, cache["bundle"])
                 fetched_at = self._clock()
                 snapshot = build_snapshot(bundle, now=fetched_at)
-                self._write_cache(bundle, fetched_at)
+                self._write_cache(bundle, fetched_at, generation)
                 return RoadmapLoadResult(snapshot, SOURCE_NETWORK, fetched_at)
+            except PortalAuthenticationError as exc:
+                # Invalid credentials/session must never reveal a cached transcript.
+                self.clear_cache()
+                return RoadmapLoadResult(None, SOURCE_NONE, None, str(exc))
             except Exception as exc:
                 error = str(exc) or exc.__class__.__name__
                 logger.warning("Roadmap fetch failed (%s); trying cache", error)

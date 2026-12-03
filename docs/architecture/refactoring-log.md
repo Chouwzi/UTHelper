@@ -2873,3 +2873,13 @@ rg -n "Wait-Process" scripts/test_windows_single_instance_e2e.ps1
 - **Additional verification**: 150 academic radar/controller/remediation tests passed; `ruff check src tests` passed, including empty-Moodle, missing-user-ID, and Portal/Moodle class-code merge cases.
 - Moodle grade results now remain grouped by their parsed term; only the term matching the active Portal registration receives its fallback grade, independent of Moodle result ordering. Old-term-only data remains visible under its original term while the active registration stays ungraded.
 - **Additional verification**: service and controller suites passed (116 tests); `ruff check src tests` passed, including both Moodle term orders and old-term-only fallback.
+
+
+## PR #137 follow-up: roadmap account lifecycle and navigation (2026-12-03)
+
+- Updated the existing feature branch with the current `develop` changes without replacing its grade-service fixes. Removed the three duplicate roadmap test modules under `src/tests`; the maintained tests remain under `tests`.
+- Injected the plan persistence directory from `AppController` and removed roadmap modules from the architecture test's legacy core-to-config exceptions.
+- Account teardown clears the roadmap cache, rendered transcript, plan state and open dialog. Cache invalidation also blocks an already-running fetch from writing the old account's cache back after logout. A rejected Portal session (HTTP or JSON 401/403) stops loading and does not fall back to private cached grades.
+- Roadmap bundle collection checks the Portal invalidation generation before and after each endpoint, so logout/account switches stop the remaining requests without logging the previous account back in. Late or superseded UI results cannot replace the current view.
+- Kept five primary navigation destinations. Learning Roadmap opens from Grade Overview and its Back action returns there; both desktop and mobile navigation highlight Grades while the roadmap is open. Updated the store demo instructions accordingly.
+- Regression coverage includes account-separated cache files, logout during an in-flight load, 401/403 envelopes, local-only demo loading, boolean/string semester expansion events, detached and mounted view reset, and navigation/back behavior. Focused roadmap/controller/Portal/navigation tests and repository Ruff checks passed before pushing.

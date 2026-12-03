@@ -956,6 +956,9 @@ class PortalClient:
                     "Portal session expired or was rejected", status=exc.status
                 ) from exc
             raise
+        if str(payload.get("status")) in ("401", "403"):
+            self._discard_token(generation)
+            raise PortalAuthenticationError(int(payload["status"]))
         self._store_refreshed_token(payload, username, generation)
         return payload
 
@@ -967,8 +970,12 @@ class PortalClient:
         password: str,
         bodies: dict[str, Any],
         errors: dict[str, str],
+        *,
+        expected_clear_generation: int,
     ) -> None:
         """Fetch one endpoint, aborting the full bundle on authentication errors."""
+        if expected_clear_generation != self._current_clear_generation():
+            raise PortalAuthenticationError("Portal account changed during roadmap load")
         try:
             payload = self._authed_get(path, username, password)
         except PortalAuthenticationError:
@@ -979,6 +986,8 @@ class PortalClient:
         except PortalProtocolError as exc:
             errors[key] = str(exc)
             return
+        if expected_clear_generation != self._current_clear_generation():
+            raise PortalAuthenticationError("Portal account changed during roadmap load")
         if payload.get("success") is False:
             errors[key] = str(
                 payload.get("message") or f"status {payload.get('status')}"
@@ -1036,16 +1045,23 @@ class PortalClient:
 
         generation = self._current_generation()
         if not self._cached_token(username):
-            self._login(username, password, generation)
+            _, generation = self._login_with_generation(username, password, generation)
+            if generation != self._current_generation():
+                raise PortalAuthenticationError("Portal account changed during roadmap login")
+        clear_generation = self._current_clear_generation()
 
         bodies: dict[str, Any] = {}
         errors: dict[str, str] = {}
         for key, path in self._ROADMAP_ENDPOINTS:
-            self._collect_body(key, path, username, password, bodies, errors)
+            self._collect_body(
+                key, path, username, password, bodies, errors,
+                expected_clear_generation=clear_generation,
+            )
         semester_bodies: dict[str, Any] = {}
         self._collect_body(
             "semesters", "hoctap/hocky", username, password,
             semester_bodies, errors,
+            expected_clear_generation=clear_generation,
         )
         current_semester: dict[str, Any] = {}
 
@@ -1075,6 +1091,7 @@ class PortalClient:
                     password,
                     course_bodies,
                     errors,
+                    expected_clear_generation=clear_generation,
                 )
                 if "current_semester" in course_bodies:
                     current_semester = {
@@ -1087,6 +1104,7 @@ class PortalClient:
         self._collect_body(
             "transcript", "hoctap/bangdiem2", username, password,
             transcript_body, errors,
+            expected_clear_generation=clear_generation,
         )
         raw_transcript = transcript_body.get("transcript")
         if isinstance(raw_transcript, list):

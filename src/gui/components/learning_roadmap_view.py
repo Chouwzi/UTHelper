@@ -319,6 +319,13 @@ class LearningRoadmapView(ft.Container):
 
     def reset(self) -> None:
         """Forget the previous account's roadmap when the account changes."""
+        self._close_dialog()
+        self._plan_state = PlanState()
+        self._plan = None
+        self._plan_notice = ""
+        self._tab = TAB_PLAN
+        self._plan_box.controls.clear()
+        self._tab_row.controls.clear()
         self._result = None
         self._snapshot = None
         self._query = ""
@@ -333,7 +340,8 @@ class LearningRoadmapView(ft.Container):
         self._body.visible = False
         self._empty_state.visible = False
         self._loading_row.visible = False
-        self.visible = False
+        # Keep a mounted AnimatedSwitcher child visible until navigation replaces
+        # it. All account data is removed; hiding its current child breaks Flet.
 
     def update_theme(self) -> None:
         current = semantic_palette()

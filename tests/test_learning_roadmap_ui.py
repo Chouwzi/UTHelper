@@ -194,13 +194,13 @@ class ViewManagerTests(unittest.TestCase):
             call(vm)
             self.assertFalse(v["roadmap"].visible)
 
-    def test_close_roadmap_returns_to_dashboard(self):
+    def test_close_roadmap_returns_to_grades(self):
         vm, v, ctl, sw = self.make()
         vm.show_roadmap_loading()
         asyncio.run(vm.close_roadmap())
         self.assertFalse(v["roadmap"].visible)
-        self.assertTrue(v["dashboard"].visible)
-        self.assertIs(sw.content, v["dashboard"])
+        self.assertTrue(v["grades"].visible)
+        self.assertIs(sw.content, v["grades"])
 
     def test_grades_close_path_is_unchanged(self):
         vm, v, ctl, sw = self.make()
