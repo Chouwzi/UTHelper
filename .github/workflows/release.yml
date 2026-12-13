@@ -733,7 +733,7 @@ jobs:
           gh release edit "$TAG" --draft=false --latest
           CREATED_RELEASE_ID=""
       - name: Link Sentry release to the exact Git commit
-        uses: getsentry/action-release@ff07929a6537bac57790c3451cf4d364aca38528
+        uses: getsentry/action-release@83a53cd388fe80bdcb17f99958e3639774b6df01
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           SENTRY_ORG: ${{ vars.SENTRY_ORG }}
